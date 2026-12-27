@@ -25,12 +25,15 @@ METAFILE="$ROOT/private/daily-window.meta"
 LOG="$ROOT/private/logs/daily-window.log"
 WINNER="$ROOT/private/acquire-gpu.winner"
 LOCKDIR="$ROOT/private/.ninfer-selfheal.lock"
+EXPLICIT_STOP_FILE="$ROOT/private/.explicit-stop-release"
+RESUME_FILE="$ROOT/private/.resume-on-boot"
+PAUSEFILE="$ROOT/private/daily-window.paused"
 SELF="${BASH_SOURCE[0]}"
 workers=""
 deploy_pid=""
 keep_pid=""
 
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+export PATH="${PATH:+${PATH}:}$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 mkdir -p "$ROOT/private/logs"
 
 DOMAIN="$(grep -E '^LLM_SUBDOMAIN=' "$ROOT/private/credentials/ninfer.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'[:space:]")"
@@ -43,6 +46,16 @@ report() { echo "$1 $(stamp) ${2:-}" >"$STATUS"; }
 
 write_meta() {
   local tmp="${METAFILE}.tmp.$$"
+  # 保留 server.py 运行中补写回磁盘的算力计量字段，防止被脚本内存空值抹除（仅 cmd_start 新轮显式清空）
+  if [ "${META_FORCE_RESET_USAGE:-0}" != "1" ] && [ -f "$METAFILE" ]; then
+    local _disk_sb _disk_lr _disk_fc
+    _disk_sb="$(grep -E '^START_BALANCE=' "$METAFILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    _disk_lr="$(grep -E '^LAST_RATE=' "$METAFILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    _disk_fc="$(grep -E '^FINAL_CONSUMED_CU=' "$METAFILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    [ -z "${META_START_BALANCE:-}" ] && [ -n "$_disk_sb" ] && META_START_BALANCE="$_disk_sb"
+    [ -n "$_disk_lr" ] && META_LAST_RATE="$_disk_lr"
+    [ -z "${META_FINAL_CONSUMED_CU:-}" ] && [ -n "$_disk_fc" ] && META_FINAL_CONSUMED_CU="$_disk_fc"
+  fi
   cat >"$tmp" <<EOF
 RUN_STARTED_AT=${META_RUN_STARTED_AT:-0}
 ACQUIRE_STARTED_AT=${META_ACQUIRE_STARTED_AT:-${META_RUN_STARTED_AT:-0}}
@@ -66,8 +79,59 @@ REAPPLY_ON_DEPLOY_RECYCLE=${META_REAPPLY_ON_DEPLOY_RECYCLE:-true}
 ROUND=${META_ROUND:-1}
 ONLINE_SINCE=${META_ONLINE_SINCE:-0}
 ACCUMULATED_USAGE_SECONDS=${META_ACCUMULATED_USAGE_SECONDS:-0}
+START_BALANCE=${META_START_BALANCE:-}
+LAST_RATE=${META_LAST_RATE:-}
+FINAL_CONSUMED_CU=${META_FINAL_CONSUMED_CU:-}
 EOF
   mv -f "$tmp" "$METAFILE"
+}
+
+# 显式停止标记带 120s TTL 校验：防止历史异常残留文件导致未来热发版误调 colab stop
+is_explicit_stop_active() {
+  [ -f "$EXPLICIT_STOP_FILE" ] || return 1
+  local now ts age
+  now="$(date +%s)"
+  ts="$(head -n 1 "$EXPLICIT_STOP_FILE" 2>/dev/null | tr -dc '0-9')"
+  if [[ "$ts" =~ ^[1-9][0-9]{8,}$ ]]; then
+    age=$((now - ts))
+    if [ "$age" -ge -10 ] && [ "$age" -le 120 ]; then
+      return 0
+    fi
+    rm -f "$EXPLICIT_STOP_FILE"
+    return 1
+  fi
+  local mtime
+  mtime="$(stat -f %m "$EXPLICIT_STOP_FILE" 2>/dev/null || stat -c %Y "$EXPLICIT_STOP_FILE" 2>/dev/null || echo 0)"
+  if [[ "$mtime" =~ ^[1-9][0-9]*$ ]] && [ $((now - mtime)) -le 120 ]; then
+    return 0
+  fi
+  rm -f "$EXPLICIT_STOP_FILE"
+  return 1
+}
+
+write_resume_marker() {
+  local tmp="${RESUME_FILE}.tmp.$$"
+  local is_paused=0
+  [ -f "$PAUSEFILE" ] && is_paused=1
+  cat >"$tmp" <<EOF
+DETACHED_AT=$(date +%s)
+END_EPOCH=${META_END_EPOCH:-0}
+MODE=${META_MODE:-auto}
+TARGET_MACHINES=${META_TARGET_MACHINES:-1}
+PAUSED=${is_paused}
+EOF
+  mv -f "$tmp" "$RESUME_FILE"
+}
+
+# 容器热重启/发版无损脱离：仅停本地子进程与保活，严禁调用 colab stop 释放云端机器
+detach_for_restart() {
+  note "收到容器重启信号，执行无损脱离（保留云端会话与计费上下文，不释放显卡）"
+  flush_usage_segment
+  stop_children
+  write_resume_marker
+  rm -f "$PIDFILE"
+  report PHASE "热重启保留云端会话，等待新容器自动续接"
+  exit 0
 }
 
 resolve_pool_from_args() {
@@ -278,7 +342,7 @@ shutdown_window() {
     write_meta
     return 2
   fi
-  rm -f "$WINNER" "$PIDFILE"
+  rm -f "$WINNER" "$PIDFILE" "$EXPLICIT_STOP_FILE" "$RESUME_FILE"
   rmdir "$LOCKDIR" 2>/dev/null || true
   META_RUN_STOPPED_AT="$(date +%s)"
   write_meta
@@ -338,8 +402,10 @@ cmd_start() {
     echo "上次停止未确认，请先检查 colab usage 并重试 stop"
     exit 1
   fi
-  # 清理上一场残留的胜负记录、锁与旧抢卡/保活/集群槽位状态文件，避免串显旧日期记录
+  # 清理上一场残留的胜负记录、锁、热重启标记与旧抢卡/保活/集群槽位状态文件，避免串显旧日期记录
   rm -f "$WINNER" \
+    "$EXPLICIT_STOP_FILE" \
+    "$RESUME_FILE" \
     "$ROOT"/private/acquire-*.status \
     "$ROOT"/private/keepalive-*-ninfer*.status \
     "$ROOT/private/cluster-slots.json"
@@ -367,7 +433,10 @@ cmd_start() {
   META_REAPPLY_ON_RECYCLE="${REAPPLY_ON_RECYCLE:-true}"
   META_REAPPLY_ON_DEPLOY_RECYCLE="${REAPPLY_ON_DEPLOY_RECYCLE:-true}"
   META_ROUND=1
-  write_meta
+  META_START_BALANCE="${START_BALANCE:-}"
+  META_LAST_RATE="${LAST_RATE:-}"
+  META_FINAL_CONSUMED_CU=""
+  META_FORCE_RESET_USAGE=1 write_meta
 
   nohup bash "$SELF" _run "$end_epoch" "$mode" </dev/null >>"$LOG" 2>&1 &
   pid=$!
@@ -375,6 +444,39 @@ cmd_start() {
   report RUNNING "pid=$pid 结束=$end_day $end"
   note "窗口启动 pid=$pid 结束=$end_day $end 机型=$resolved_pool 时长上限=${META_MAX_USAGE_SECONDS}s"
   echo "已启动（pid ${pid}，机型 ${resolved_pool}，结束 $end_day ${end}）"
+}
+
+# 容器热重启后无损续接既有运行态（不清空 winner / meta / cluster-slots）
+cmd_resume() {
+  local pid
+  pid="$(running_pid)" && { echo "已在运行（pid ${pid}）"; exit 0; }
+  if [ ! -f "$METAFILE" ]; then
+    echo "缺少元数据文件，无法续接"
+    rm -f "$RESUME_FILE"
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  . "$METAFILE"
+  local end_epoch="${END_EPOCH:-0}"
+  local mode="${MODE:-auto}"
+  local resolved_pool
+  resolved_pool="$(resolve_pool_from_args "$mode" "${GPU_POOL:-}")"
+  META_MAX_USAGE_SECONDS="${MAX_USAGE_SECONDS:-0}"
+  META_ACCUMULATED_USAGE_SECONDS="${ACCUMULATED_USAGE_SECONDS:-0}"
+  META_ONLINE_SINCE="${ONLINE_SINCE:-0}"
+  META_TARGET_MACHINES="${TARGET_MACHINES:-1}"
+  if ! window_open; then
+    echo "窗口已过截止时间或时长上限，跳过续接"
+    rm -f "$RESUME_FILE"
+    exit 1
+  fi
+  rm -f "$EXPLICIT_STOP_FILE" "$RESUME_FILE" "$PAUSEFILE"
+  RESUME_EXISTING=1 nohup bash "$SELF" _run "$end_epoch" "$mode" </dev/null >>"$LOG" 2>&1 &
+  pid=$!
+  echo "$pid" >"$PIDFILE"
+  report RUNNING "pid=${pid} 热重启自动续接"
+  note "热重启自动续接窗口 pid=${pid} 机型=${resolved_pool} 目标台数=${META_TARGET_MACHINES}"
+  echo "已无损续接（pid ${pid}，机型 ${resolved_pool}）"
 }
 
 # 内部：常驻主循环，由 start 用 nohup 拉起
@@ -406,6 +508,9 @@ cmd_run() {
     META_ROUND="${ROUND:-1}"
     META_ONLINE_SINCE="${ONLINE_SINCE:-0}"
     META_ACCUMULATED_USAGE_SECONDS="${ACCUMULATED_USAGE_SECONDS:-0}"
+    META_START_BALANCE="${START_BALANCE:-}"
+    META_LAST_RATE="${LAST_RATE:-}"
+    META_FINAL_CONSUMED_CU="${FINAL_CONSUMED_CU:-}"
   else
     META_RUN_STARTED_AT="$(date +%s)"
     META_ACQUIRE_STARTED_AT="$META_RUN_STARTED_AT"
@@ -429,15 +534,19 @@ cmd_run() {
     META_ROUND=1
     META_ONLINE_SINCE=0
     META_ACCUMULATED_USAGE_SECONDS=0
+    META_START_BALANCE="${START_BALANCE:-}"
+    META_LAST_RATE="${LAST_RATE:-}"
+    META_FINAL_CONSUMED_CU=""
     write_meta
   fi
 
   # 目标台数 >= 2 时交由多槽位并发编排器运行（保持 PID 为 daily-window.sh _run，兼容全部启停与暂停信号）
   if [[ "${META_TARGET_MACHINES:-1}" =~ ^[2-5]$ ]] && [ -f "$ROOT/scripts/ninfer/slot_orchestrator.py" ]; then
     local orch_pid=""
-    trap '[ -n "${orch_pid:-}" ] && kill -TERM "$orch_pid" 2>/dev/null || true; [ -n "${orch_pid:-}" ] && wait "$orch_pid" 2>/dev/null || true; rm -f "$PIDFILE"; exit 0' TERM INT
-    note "常驻进程开始（多机模式，目标 ${META_TARGET_MACHINES} 台），pid $$"
-    TARGET_MACHINES="$META_TARGET_MACHINES" \
+    trap 'if ! is_explicit_stop_active; then write_resume_marker; fi; [ -n "${orch_pid:-}" ] && kill -TERM "$orch_pid" 2>/dev/null || true; [ -n "${orch_pid:-}" ] && wait "$orch_pid" 2>/dev/null || true; rm -f "$PIDFILE"; exit 0' TERM INT
+    note "常驻进程开始（多机模式，目标 ${META_TARGET_MACHINES} 台，resume=${RESUME_EXISTING:-0}），pid $$"
+    RESUME_EXISTING="${RESUME_EXISTING:-0}" \
+      TARGET_MACHINES="$META_TARGET_MACHINES" \
       GPU_POOL="$META_GPU_POOL" \
       META_RUN_STARTED_AT="$META_RUN_STARTED_AT" \
       META_END_EPOCH="$META_END_EPOCH" \
@@ -458,9 +567,9 @@ cmd_run() {
     return 0
   fi
 
-  trap 'shutdown_window "收到停止信号"; exit $?' TERM INT
-  note "常驻进程开始，pid $$"
-  local sess="" deployed=0 unhealthy=0 state backend attempt=0
+  trap 'if is_explicit_stop_active; then shutdown_window "收到停止信号"; exit $?; else detach_for_restart; fi' TERM INT
+  note "常驻进程开始（resume=${RESUME_EXISTING:-0}），pid $$"
+  local sess="" deployed=0 unhealthy=0 state backend attempt=0 resume_fastpath="${RESUME_EXISTING:-0}"
 
   while window_open; do
     # ---- 1. 保证有会话 ----
@@ -568,6 +677,35 @@ cmd_run() {
     if [ -n "$sess" ] && ! keepalive_alive_for "$sess"; then
       note "抢到即拉起保活：$sess"
       start_keepalive_detached "$sess"
+    fi
+
+    # ---- 热重启无感续接快路径：会话在线且推理服务已健康时跳过重部署（UNKNOWN 时复探 2 次防误重部署） ----
+    if [ "$deployed" -eq 0 ] && [ "$attempt" -eq 0 ] && [ "$resume_fastpath" = "1" ] && [ -n "$sess" ]; then
+      resume_fastpath=0
+      local _rb_ok=0 _rb_try _rb_st=""
+      if health_ok; then
+        _rb_ok=1
+      else
+        for _rb_try in 1 2 3; do
+          _rb_st="$(probe backend "$sess")"
+          if [ "$_rb_st" = "HEALTHY" ]; then
+            _rb_ok=1
+            break
+          elif [ "$_rb_st" = "UNHEALTHY" ]; then
+            break
+          fi
+          [ "$_rb_try" -lt 3 ] && { sleep 5 & wait $!; }
+        done
+      fi
+      if [ "$_rb_ok" -eq 1 ]; then
+        deployed=1
+        if [ "${META_ONLINE_SINCE:-0}" -le 0 ]; then
+          META_ONLINE_SINCE="$(date +%s)"
+          write_meta
+        fi
+        note "热重启无感续接成功：${sess} 已在线且推理服务健康，跳过重部署并已恢复双保险保活"
+        report PHASE "${sess} 服务正常 $(date '+%H:%M')"
+      fi
     fi
 
     # ---- 2. 按机型部署 ----
@@ -710,6 +848,9 @@ for raw in sys.stdin:
 }
 
 cmd_stop() {
+  # 仅用户显式调用 stop 时写入带时间戳的显式释放标记（120s TTL），允许常驻进程执行 colab stop 释放显卡
+  date +%s >"$EXPLICIT_STOP_FILE"
+  rm -f "$RESUME_FILE"
   local pid pgid
   pid="$(running_pid)"
   if [ -n "$pid" ]; then
@@ -727,6 +868,7 @@ cmd_stop() {
       sleep 2
     done
     if running_pid >/dev/null; then
+      rm -f "$EXPLICIT_STOP_FILE"
       echo '仍在等待在途请求结束，请稍后查看 status 和 colab usage'
       return 1
     fi
@@ -741,12 +883,12 @@ cmd_stop() {
   done
   # 常驻进程已自行收盘时这里是空操作；没有常驻进程时由这里兜底
   if [ -f "$WINNER" ]; then
-    shutdown_window "手动收盘" || { echo "停止结果待核对"; return 1; }
+    shutdown_window "手动收盘" || { rm -f "$EXPLICIT_STOP_FILE"; echo "停止结果待核对"; return 1; }
   else
     local active name remaining failed=0
     active="$(list_active_sessions)" || {
       report STOP_PENDING "无法查询云端会话，停止结果未确认"
-      rm -f "$PIDFILE"
+      rm -f "$PIDFILE" "$EXPLICIT_STOP_FILE"
       echo '无法查询云端会话，请核对 colab usage 与日志'
       return 1
     }
@@ -763,18 +905,18 @@ cmd_stop() {
       done <<< "$active"
       remaining="$(list_active_sessions)" || {
         report STOP_PENDING "释放后无法复查云端会话"
-        rm -f "$PIDFILE"
+        rm -f "$PIDFILE" "$EXPLICIT_STOP_FILE"
         echo '释放后无法复查云端会话，请核对 colab usage 与日志'
         return 1
       }
       if [ "$failed" -ne 0 ] || [ -n "$remaining" ]; then
         report STOP_PENDING "已有机器释放未确认，请核对 colab usage"
-        rm -f "$PIDFILE"
+        rm -f "$PIDFILE" "$EXPLICIT_STOP_FILE"
         echo '已有机器释放未确认，请核对 colab usage 与日志'
         return 1
       fi
     fi
-    rm -f "$PIDFILE"
+    rm -f "$PIDFILE" "$EXPLICIT_STOP_FILE" "$RESUME_FILE"
     rmdir "$LOCKDIR" 2>/dev/null || true
     if [ -n "$active" ]; then
       report STOPPED "手动收盘并释放已有机器"
@@ -782,6 +924,7 @@ cmd_stop() {
       report STOPPED "手动收盘"
     fi
   fi
+  rm -f "$EXPLICIT_STOP_FILE" "$RESUME_FILE"
   echo "已停止。若申请时中断，请用 colab usage 核对云端分配。"
 }
 
@@ -802,12 +945,13 @@ cmd_status() {
 
 case "${1:-}" in
   start) cmd_start "${2:-20:00}" "${3:-auto}" "${4:-today}" ;;
+  resume) cmd_resume ;;
   stop) cmd_stop ;;
   status) cmd_status ;;
   _running) running_pid ;;
   _run) cmd_run "${2:?缺少结束时刻}" "${3:-auto}" ;;
   *)
-    echo "用法：$0 {start [HH:MM] | stop | status}"
+    echo "用法：$0 {start [HH:MM] | resume | stop | status}"
     exit 1
     ;;
 esac
