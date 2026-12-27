@@ -1773,14 +1773,17 @@ body.island-mounted .toast { bottom: 76px; }
 
 .island-kv-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 14px;
+  justify-content: flex-end;
+  gap: 6px 12px;
   font-size: 11.5px;
   color: #94a3b8;
   flex-shrink: 0;
 }
-.island-kv-item { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
-.island-kv-val { font-size: 13.5px; font-weight: 700; color: #f8fafc; }
+.island-kv-item { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; white-space: nowrap; }
+.island-kv-val { font-size: 13px; font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }
+.island-kv-val.is-consumed { color: #fbbf24; }
 
 /* 极简无框双生命线状态胶囊行 */
 .island-health-row {
@@ -2188,6 +2191,7 @@ body.island-mounted .toast { bottom: 76px; }
               <span class="pill mono" id="cockpitStopPill">停止策略加载中</span>
               <span class="pill mono" id="roundPill">第 1 轮</span>
               <span class="pill mono" id="onlineDurationPill">在线 0分 00秒</span>
+              <span class="pill mono" id="roundCuPill" style="display:none;">本轮已耗 0.00 CU</span>
               <span class="pill accent" id="substagePill" style="display:none;"></span>
               <span class="pill warn" id="cockpitDirtyPill" style="display:none;">配置已改 · 待保存/重启生效</span>
             </div>
@@ -2874,18 +2878,22 @@ body.island-mounted .toast { bottom: 76px; }
       </div>
 
       <div class="island-expand" id="islandExpandBody">
+        <div class="island-sess-line">
+          <span class="orb-session-tag mono" id="orbSessionTag">g4-ninfer</span>
+          <span aria-hidden="true">·</span>
+          <span class="orb-model-sub" id="orbModelNameSub">-</span>
+        </div>
         <div class="island-stat-row">
           <div class="island-stat-left">
-            <div class="island-sess-line">
-              <span class="orb-session-tag mono" id="orbSessionTag">g4-ninfer</span>
-              <span aria-hidden="true">·</span>
-              <span class="orb-model-sub" id="orbModelNameSub">-</span>
-            </div>
             <div class="orb-uptime mono" id="orbUptimeText">00:00:00</div>
             <div class="island-stop-sub" id="orbStopPolicySub">-</div>
             <div class="orb-quota-track" id="orbQuotaTrack"><div class="orb-quota-fill" id="orbQuotaFill"></div></div>
           </div>
           <div class="island-kv-group mono">
+            <div class="island-kv-item" id="orbRoundCuWrap">
+              <span>本轮消耗</span>
+              <span class="island-kv-val is-consumed" id="orbRoundCuVal">- CU</span>
+            </div>
             <div class="island-kv-item">
               <span>算力余额</span>
               <span class="island-kv-val" id="orbBalanceVal">- CU</span>
@@ -3133,6 +3141,7 @@ const App = {
   pollTick: 0,
 
   usage: null,
+  roundUsage: null,
   publicHealth: null,
   vpsTunnel: null,
   driveCache: null,
@@ -3579,8 +3588,12 @@ function updateStatusOrbContent() {
   const compactClock = document.getElementById("islandCompactClock");
   if (compactClock) compactClock.textContent = clockStr;
   const compactBal = document.getElementById("islandCompactBal");
+  const ru = App.roundUsage;
+  const ruHasVal = Boolean(ru && ru.available && ru.consumed_cu !== null && ru.consumed_cu !== undefined);
+  const ruShortStr = ruHasVal ? `${ru.is_estimated ? "约 " : ""}${Number(ru.consumed_cu).toFixed(2)} CU` : "";
   if (compactBal) {
     compactBal.textContent = App.usage?.known ? `· ${App.usage.balance} CU` : "";
+    compactBal.title = ruHasVal ? `本轮已耗 ${ruShortStr}（${ru.detail || ""}）` : "";
   }
 
   const activeModel = App.activePlan?.selectedModel?.name || App.draftModel?.name || App.endpoint.model_id || "未指定模型";
@@ -3607,6 +3620,15 @@ function updateStatusOrbContent() {
     } else {
       qTrack.classList.remove("show");
     }
+  }
+
+  const roundCuVal = document.getElementById("orbRoundCuVal");
+  const roundCuWrap = document.getElementById("orbRoundCuWrap");
+  if (roundCuVal) {
+    roundCuVal.textContent = ruHasVal ? ruShortStr : "待统计";
+  }
+  if (roundCuWrap) {
+    roundCuWrap.title = ru?.detail || "统计本轮累计消耗的 Colab 算力（CU）";
   }
 
   const balVal = document.getElementById("orbBalanceVal");
@@ -4721,11 +4743,18 @@ function updateEnvironmentStrip() {
   } else if (App.authHealth && !App.authHealth.ok) {
     setEnvCard("envCardColab", "err", "envColabStatus", "● 授权异常", "envColabVal", "需重新登录", "envColabSub", App.authHealth.msg || "Colab 凭据不可用");
   } else if (App.usage?.known) {
+    const ru = App.roundUsage;
+    const ruOk = Boolean(ru && ru.available && ru.consumed_cu !== null && ru.consumed_cu !== undefined);
+    const ruPrefix = ruOk ? `已耗 ${ru.is_estimated ? "约 " : ""}${Number(ru.consumed_cu).toFixed(2)} CU · ` : "授权正常 · ";
+    const colabCard = document.getElementById("envCardColab");
+    if (colabCard) {
+      colabCard.title = ruOk && ru.detail ? `${ru.detail}（点击打开 Colab 连通自检）` : "点击打开 Colab 官方 API 连通性自检";
+    }
     setEnvCard(
       "envCardColab", "ok",
       "envColabStatus", "● 已连接",
       "envColabVal", `${Number(App.usage.balance).toFixed(1)} CU`,
-      "envColabSub", `授权正常 · 活跃 ${App.usage.assignments ?? 0} 台 (${App.usage.rate || "0"}/hr)`
+      "envColabSub", `${ruPrefix}${App.usage.assignments ?? 0} 台 (${App.usage.rate || "0"}/hr)`
     );
   } else {
     setEnvCard("envCardColab", "warn", "envColabStatus", "● 检测中", "envColabVal", "余额读取中", "envColabSub", App.usage?.error || "点击可做连通自检");
@@ -5102,6 +5131,15 @@ function renderCockpit() {
   const isOnlyOrphan = Boolean(App.hasOrphan && !(App.managedMachineNames && App.managedMachineNames.length));
   const roundEl = document.getElementById("roundPill");
   const durEl = document.getElementById("onlineDurationPill");
+  const roundCuEl = document.getElementById("roundCuPill");
+  const ru = App.roundUsage;
+  const showRoundCu = Boolean(
+    !(isOnlyOrphan && !App.running)
+    && ru
+    && ru.available
+    && ru.consumed_cu !== null
+    && ru.consumed_cu !== undefined
+  );
   if (isOnlyOrphan && !App.running) {
     roundEl.style.display = "none";
     durEl.style.display = "none";
@@ -5110,6 +5148,15 @@ function renderCockpit() {
     durEl.style.display = "inline-flex";
     roundEl.textContent = `第 ${App.round} 轮`;
     durEl.textContent = `在线 ${formatDuration(App.usedSeconds)}`;
+  }
+  if (roundCuEl) {
+    if (showRoundCu) {
+      roundCuEl.style.display = "inline-flex";
+      roundCuEl.textContent = `本轮已耗 ${ru.is_estimated ? "约 " : ""}${Number(ru.consumed_cu).toFixed(2)} CU`;
+      roundCuEl.title = ru.detail || "本轮已消耗的 Colab 算力单位（CU）";
+    } else {
+      roundCuEl.style.display = "none";
+    }
   }
 
   // 顶部醒目保活胶囊 + 底部日志条保活胶囊同步更新
@@ -5765,6 +5812,7 @@ async function syncStatus() {
     App.elapsedSeconds = Number(s.runtime_meta?.elapsed_seconds || 0);
     App.maxUsageSeconds = Number(s.runtime_meta?.max_usage_seconds || 0);
     App.usage = s.usage || null;
+    App.roundUsage = s.round_usage || null;
     App.publicHealth = s.public_health || null;
     App.vpsTunnel = s.vps_tunnel || null;
     App.driveCache = s.drive_cache || null;

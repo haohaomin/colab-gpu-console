@@ -54,8 +54,13 @@ META_FILE = PRIVATE_DIR / "daily-window.meta"
 STATUS_FILE = PRIVATE_DIR / "daily-window.status"
 WINNER_FILE = PRIVATE_DIR / "acquire-gpu.winner"
 STOPPING_FILE = PRIVATE_DIR / "console.stop-requested"
+EXPLICIT_STOP_FILE = PRIVATE_DIR / ".explicit-stop-release"
+EXPLICIT_STOP_TTL_SECONDS = 120
+RESUME_FILE = PRIVATE_DIR / ".resume-on-boot"
+RESUME_MAX_AGE_SECONDS = 900
 SLOTS_FILE = PRIVATE_DIR / "cluster-slots.json"
 HOST_RUNTIME_DIR = Path(os.environ.get("COLAB_HOST_RUNTIME_DIR", "/host-runtime"))
+META_PATCH_LOCK = threading.Lock()
 
 GPU_SLUGS = model_catalog.VALID_GPU_IDS
 GPU_SLUG_PATTERN = "|".join(re.escape(s) for s in GPU_SLUGS)
@@ -847,6 +852,136 @@ def save_active_deploy_plan(cfg):
     return plan
 
 
+def _parse_opt_float(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        return v if v >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def patch_runtime_meta(updates):
+    """线程安全地增量更新 daily-window.meta 中的指定键值（不覆盖脚本维护的其它字段）。"""
+    if not updates or not META_FILE.is_file():
+        return False
+    with META_PATCH_LOCK:
+        try:
+            lines = META_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
+            kv = {}
+            order = []
+            for ln in lines:
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    if k not in kv:
+                        order.append(k)
+                    kv[k] = v
+            changed = False
+            for k, v in updates.items():
+                sv = "" if v is None else str(v)
+                if kv.get(k) != sv:
+                    if k not in kv:
+                        order.append(k)
+                    kv[k] = sv
+                    changed = True
+            if not changed:
+                return False
+            tmp = META_FILE.parent / f".{META_FILE.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            tmp.write_text("\n".join(f"{k}={kv[k]}" for k in order) + "\n", encoding="utf-8")
+            tmp.replace(META_FILE)
+            return True
+        except OSError:
+            return False
+
+
+def compute_round_usage(runtime_meta, usage, running=False):
+    """计算本轮消耗算力（CU）：优先实测余额差值，无起点或中途充值自动回退速率估算，停机冻结。"""
+    base = {
+        "available": False,
+        "consumed_cu": None,
+        "source": "none",
+        "is_estimated": False,
+        "start_balance": None,
+        "current_balance": None,
+        "rate": None,
+        "used_seconds": 0,
+        "recharged_detected": False,
+        "detail": "暂无本轮算力消耗记录",
+    }
+    if not isinstance(runtime_meta, dict):
+        return base
+
+    used_seconds = max(0, int(runtime_meta.get("used_seconds") or 0))
+    start_bal = runtime_meta.get("start_balance")
+    last_rate = runtime_meta.get("last_rate")
+    frozen_cu = runtime_meta.get("final_consumed_cu")
+
+    usage = usage if isinstance(usage, dict) else {}
+    cur_bal = usage.get("balance") if (usage.get("known") and usage.get("balance") is not None) else None
+    cur_rate = usage.get("rate") if (usage.get("known") and (usage.get("rate") or 0) > 0) else None
+    eff_rate = cur_rate if (cur_rate and cur_rate > 0) else (last_rate if (last_rate and last_rate > 0) else None)
+
+    base.update({
+        "start_balance": round(start_bal, 2) if start_bal is not None else None,
+        "current_balance": round(cur_bal, 2) if cur_bal is not None else None,
+        "rate": round(eff_rate, 2) if eff_rate is not None else None,
+        "used_seconds": used_seconds,
+    })
+
+    if not running and frozen_cu is not None:
+        val = round(max(0.0, float(frozen_cu)), 2)
+        base.update({
+            "available": True,
+            "consumed_cu": val,
+            "source": "frozen",
+            "is_estimated": False,
+            "detail": f"本轮已收盘冻结：{val:.2f} CU",
+        })
+        return base
+
+    if start_bal is not None and cur_bal is not None:
+        if cur_bal > start_bal + 0.05:
+            base["recharged_detected"] = True
+        else:
+            diff = round(max(0.0, start_bal - cur_bal), 2)
+            base.update({
+                "available": True,
+                "consumed_cu": diff,
+                "source": "balance_diff",
+                "is_estimated": False,
+                "detail": f"按实测余额差值计算：本轮起始 {start_bal:.2f} → 当前 {cur_bal:.2f} CU",
+            })
+            return base
+
+    if used_seconds > 0 and eff_rate and eff_rate > 0:
+        est = round((used_seconds / 3600.0) * eff_rate, 2)
+        reason = "检测到本轮中途余额增加（可能已充值），已自动按在线时长 × 速率估算" if base["recharged_detected"] else "按本轮累计在线时长 × 消耗速率估算"
+        base.update({
+            "available": True,
+            "consumed_cu": est,
+            "source": "rate_estimate",
+            "is_estimated": True,
+            "detail": f"{reason}（{eff_rate:.2f} CU/hr）",
+        })
+        return base
+
+    if running and start_bal is not None and used_seconds == 0:
+        base.update({
+            "available": True,
+            "consumed_cu": 0.0,
+            "source": "balance_diff",
+            "is_estimated": False,
+            "detail": f"本轮起始余额 {start_bal:.2f} CU，等待计费中",
+        })
+        return base
+
+    return base
+
+
 def read_runtime_meta(running=True, stopped_at_ts=0):
     """读取 daily-window.sh 落盘的真实运行期元数据。"""
     raw = read_env_kv(META_FILE)
@@ -904,6 +1039,9 @@ def read_runtime_meta(running=True, stopped_at_ts=0):
         ka_mode_meta = "dual"
     ka_torch_enabled_meta = str(raw.get("KEEPALIVE_TORCH_ENABLED", "true")).lower() == "true"
     ka_torch_interval_meta = clamp_int(raw.get("KEEPALIVE_TORCH_INTERVAL", 300), 60, 1800, 300)
+    start_balance = _parse_opt_float(raw.get("START_BALANCE"))
+    last_rate = _parse_opt_float(raw.get("LAST_RATE"))
+    final_consumed_cu = _parse_opt_float(raw.get("FINAL_CONSUMED_CU"))
     active_plan = load_active_deploy_plan()
     return {
         "run_started_at": run_started_at,
@@ -913,6 +1051,9 @@ def read_runtime_meta(running=True, stopped_at_ts=0):
         "online_since": online_since,
         "used_seconds": used_seconds,
         "max_usage_seconds": max_usage,
+        "start_balance": start_balance,
+        "last_rate": last_rate,
+        "final_consumed_cu": final_consumed_cu,
         "round": clamp_int(raw.get("ROUND", 1), 1, 9999, 1),
         "target_machines": target_machines_meta,
         "active_plan": active_plan,
@@ -2937,6 +3078,11 @@ def start_window_with_config(cfg):
     env["REAPPLY_ON_RECYCLE"] = "true" if cfg.get("reapply", True) else "false"
     env["REAPPLY_ON_DEPLOY_RECYCLE"] = "true" if cfg.get("reapplyOnDeployRecycle", True) else "false"
     env["MAX_USAGE_SECONDS"] = str(max_usage_seconds)
+    with USAGE_CACHE_LOCK:
+        if USAGE_CACHE.get("known") and USAGE_CACHE.get("balance") is not None:
+            env["START_BALANCE"] = f"{float(USAGE_CACHE['balance']):.4f}"
+        if USAGE_CACHE.get("known") and (USAGE_CACHE.get("rate") or 0) > 0:
+            env["LAST_RATE"] = f"{float(USAGE_CACHE['rate']):.4f}"
 
     cmd = ["bash", str(ROOT / "scripts" / "ninfer" / "daily-window.sh"), "start", close_time, mode, end_day]
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -3337,6 +3483,139 @@ def _graceful_shutdown_in_flight_acquirers():
             subprocess.run(["pkill", "-TERM", "-f", pat], stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
         except Exception:
             pass
+
+
+def _write_resume_marker_fallback(paused=False):
+    """在容器收到 SIGTERM 时写入兜底热重启续接标记，确保新容器启动后可自动接管保活。"""
+    try:
+        raw = read_env_kv(META_FILE)
+        lines = [
+            f"DETACHED_AT={int(time.time())}",
+            f"END_EPOCH={raw.get('END_EPOCH', '0')}",
+            f"MODE={raw.get('MODE', 'auto')}",
+            f"TARGET_MACHINES={raw.get('TARGET_MACHINES', '1')}",
+            f"PAUSED={'1' if (paused or PAUSE_FILE.exists()) else '0'}",
+        ]
+        RESUME_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = RESUME_FILE.parent / f".{RESUME_FILE.name}.tmp.{os.getpid()}"
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(RESUME_FILE)
+    except OSError:
+        pass
+
+
+def _is_explicit_stop_active():
+    """检查显式释放标记是否在 120s 有效期内，过期自动清理防止误伤热发版。"""
+    if not EXPLICIT_STOP_FILE.is_file():
+        return False
+    now = time.time()
+    try:
+        first = EXPLICIT_STOP_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+        if first.isdigit() and len(first) >= 9:
+            age = now - int(first)
+            if -10 <= age <= EXPLICIT_STOP_TTL_SECONDS:
+                return True
+            EXPLICIT_STOP_FILE.unlink(missing_ok=True)
+            return False
+    except Exception:
+        pass
+    try:
+        if (now - EXPLICIT_STOP_FILE.stat().st_mtime) <= EXPLICIT_STOP_TTL_SECONDS:
+            return True
+    except OSError:
+        return False
+    EXPLICIT_STOP_FILE.unlink(missing_ok=True)
+    return False
+
+
+def _write_explicit_stop_marker(meta_note=""):
+    """写入带当前 epoch 时间戳的显式释放标记。"""
+    content = f"{int(time.time())}\n{meta_note}\n" if meta_note else f"{int(time.time())}\n"
+    EXPLICIT_STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    EXPLICIT_STOP_FILE.write_text(content, encoding="utf-8")
+
+
+def _prepare_hot_restart_detach():
+    """容器热重启/发版停机编排：若存在活跃调度且非显式停止，通知其无损脱离（严禁释放显卡）。"""
+    pid, is_paused = get_running_process()
+    if pid and not is_stopping() and not _is_explicit_stop_active():
+        wake_paused_process(pid)
+        _write_resume_marker_fallback(paused=is_paused)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            alive_pid, _ = get_running_process()
+            if not alive_pid:
+                break
+            time.sleep(0.2)
+    _graceful_shutdown_in_flight_acquirers()
+
+
+def _has_preserved_session_for_resume():
+    """检查本地是否存在热重启前保留的在线/部署中会话记录。"""
+    if WINNER_FILE.is_file() and WINNER_FILE.read_text(encoding="utf-8", errors="ignore").strip():
+        return True
+    if SLOTS_FILE.is_file():
+        try:
+            data = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+            for item in data.get("slots") or []:
+                if (item.get("session") or "").strip() and (item.get("state") or "") in ("online", "deploying"):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _auto_resume_after_restart(max_age_seconds=RESUME_MAX_AGE_SECONDS):
+    """新容器启动时检测热重启标记：在有效窗口内自动无损续接调度与保活，绝不漏接被回收。"""
+    if not RESUME_FILE.is_file():
+        return {"resumed": False, "reason": "no_marker"}
+    marker = read_env_kv(RESUME_FILE)
+    if is_stopping() or _is_explicit_stop_active():
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": "explicit_stop"}
+    now = int(time.time())
+    detached_at = clamp_int(marker.get("DETACHED_AT", 0), 0, 2**31 - 1, 0)
+    if detached_at <= 0 or (now - detached_at) > max(1, int(max_age_seconds)):
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": "expired"}
+    existing_pid, _ = get_running_process()
+    if existing_pid:
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": "already_running"}
+    end_epoch = clamp_int(marker.get("END_EPOCH", 0), 0, 2**31 - 1, 0)
+    if end_epoch > 0 and now >= end_epoch:
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": "window_closed"}
+    was_paused = str(marker.get("PAUSED", "0")).strip() == "1"
+    if was_paused and not _has_preserved_session_for_resume():
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": "was_paused_idle"}
+    if not META_FILE.is_file():
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": "no_meta"}
+    try:
+        res = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "ninfer" / "daily-window.sh"), "resume"],
+            cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        RESUME_FILE.unlink(missing_ok=True)
+        msg = (res.stdout or res.stderr or "").strip()
+        if res.returncode == 0:
+            print(f"[hot-resume] 热重启自动接管成功：{msg}", flush=True)
+            return {"resumed": True, "reason": "ok", "msg": msg}
+        print(f"[hot-resume] 热重启续接未拉起（rc={res.returncode}）：{msg}", flush=True)
+        return {"resumed": False, "reason": "resume_failed", "msg": msg}
+    except Exception as exc:
+        RESUME_FILE.unlink(missing_ok=True)
+        return {"resumed": False, "reason": f"error:{type(exc).__name__}"}
 
 
 def wake_paused_process(pid):
@@ -4669,13 +4948,18 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     wake_paused_process(pid)
                     if PAUSE_FILE.exists():
                         PAUSE_FILE.unlink(missing_ok=True)
-                    stop_res = subprocess.run(
-                        ["bash", str(ROOT / "scripts" / "ninfer" / "daily-window.sh"), "stop"],
-                        cwd=str(ROOT),
-                        capture_output=True,
-                        text=True,
-                        timeout=90,
-                    )
+                    _write_explicit_stop_marker("action=save_and_restart")
+                    RESUME_FILE.unlink(missing_ok=True)
+                    try:
+                        stop_res = subprocess.run(
+                            ["bash", str(ROOT / "scripts" / "ninfer" / "daily-window.sh"), "stop"],
+                            cwd=str(ROOT),
+                            capture_output=True,
+                            text=True,
+                            timeout=90,
+                        )
+                    finally:
+                        EXPLICIT_STOP_FILE.unlink(missing_ok=True)
                     if stop_res.returncode != 0:
                         tail = (stop_res.stdout or stop_res.stderr or "").strip().splitlines()
                         hint = tail[-1][:140] if tail else f"退出码 {stop_res.returncode}"
@@ -4731,6 +5015,15 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     return
                 # 若此前处于暂停状态，先 SIGCONT 唤醒进程组，确保 daily-window.sh stop 立刻生效
                 wake_paused_process(pid)
+                try:
+                    rm_pre = read_runtime_meta(running=bool(pid))
+                    ru_pre = compute_round_usage(rm_pre, get_colab_usage(force=False), running=bool(pid))
+                    if ru_pre.get("available") and ru_pre.get("consumed_cu") is not None:
+                        patch_runtime_meta({"FINAL_CONSUMED_CU": f"{float(ru_pre['consumed_cu']):.2f}"})
+                except Exception:
+                    pass
+                _write_explicit_stop_marker(f"action=stop pid={pid or '-'}")
+                RESUME_FILE.unlink(missing_ok=True)
                 STOPPING_FILE.write_text(
                     f"{datetime.now().isoformat(timespec='seconds')} pid={pid or '-'}",
                     encoding="utf-8",
@@ -5339,6 +5632,46 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             circuit_msg=acquire_alert.get("msg", ""),
         )
 
+        if isinstance(runtime_meta, dict):
+            meta_updates = {}
+            if pid and usage.get("known"):
+                if (
+                    runtime_meta.get("start_balance") is None
+                    and usage.get("balance") is not None
+                    and int(runtime_meta.get("used_seconds") or 0) <= 60
+                ):
+                    bal_val = float(usage["balance"])
+                    runtime_meta["start_balance"] = bal_val
+                    meta_updates["START_BALANCE"] = f"{bal_val:.4f}"
+                if (usage.get("rate") or 0) > 0:
+                    rate_val = float(usage["rate"])
+                    if runtime_meta.get("last_rate") is None or abs(rate_val - float(runtime_meta["last_rate"])) >= 0.01:
+                        runtime_meta["last_rate"] = rate_val
+                        meta_updates["LAST_RATE"] = f"{rate_val:.4f}"
+            if meta_updates:
+                patch_runtime_meta(meta_updates)
+
+        round_usage = compute_round_usage(runtime_meta, usage, running=bool(pid))
+        if (
+            not pid
+            and isinstance(runtime_meta, dict)
+            and runtime_meta.get("final_consumed_cu") is None
+            and (
+                int(runtime_meta.get("used_seconds") or 0) > 0
+                or status_head == "STOPPED"
+                or int(runtime_meta.get("run_stopped_at") or 0) > 0
+            )
+        ):
+            frozen_val = None
+            if round_usage.get("available") and round_usage.get("consumed_cu") is not None:
+                frozen_val = float(round_usage["consumed_cu"])
+            elif int(runtime_meta.get("used_seconds") or 0) == 0:
+                frozen_val = 0.0
+            if frozen_val is not None:
+                runtime_meta["final_consumed_cu"] = frozen_val
+                patch_runtime_meta({"FINAL_CONSUMED_CU": f"{frozen_val:.2f}"})
+                round_usage = compute_round_usage(runtime_meta, usage, running=False)
+
         preflight = evaluate_preflight_gate(
             cfg, auth_health, usage, drive_scan_now, vps_tunnel, model_match, endpoint_info
         )
@@ -5378,6 +5711,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "probe": probe_info,
             "external": external,
             "usage": usage,
+            "round_usage": round_usage,
             "public_health": public_health,
             "vps_tunnel": vps_tunnel,
             "drive_cache": drive_cache,
@@ -5724,10 +6058,13 @@ if __name__ == "__main__":
     ensure_ssh_keypair()
     with ReusableThreadingTCPServer((HOST, PORT), ConsoleHandler) as httpd:
         def _on_sigterm(_signum, _frame):
-            _graceful_shutdown_in_flight_acquirers()
-            threading.Thread(target=httpd.shutdown, daemon=True).start()
+            def _shutdown_worker():
+                _prepare_hot_restart_detach()
+                httpd.shutdown()
+            threading.Thread(target=_shutdown_worker, daemon=True).start()
 
         signal.signal(signal.SIGTERM, _on_sigterm)
+        threading.Thread(target=_auto_resume_after_restart, daemon=True).start()
         threading.Thread(target=fetch_status_probes, daemon=True).start()
         threading.Thread(target=model_catalog.scan_drive_files, args=(PRIVATE_DIR, True), daemon=True).start()
         threading.Thread(target=_auto_start_daemon, daemon=True).start()

@@ -34,6 +34,8 @@ STATUS_FILE = PRIVATE_DIR / "daily-window.status"
 META_FILE = PRIVATE_DIR / "daily-window.meta"
 SLOTS_FILE = PRIVATE_DIR / "cluster-slots.json"
 RATE_STATE = PRIVATE_DIR / ".colab-api-rate.json"
+EXPLICIT_STOP_FILE = PRIVATE_DIR / ".explicit-stop-release"
+RESUME_FILE = PRIVATE_DIR / ".resume-on-boot"
 
 GPU_SPECS = {
     "g4": ("G4", False),
@@ -79,6 +81,31 @@ def atomic_write_text(path: Path, text: str):
     tmp.replace(path)
 
 
+def is_explicit_stop_active(ttl_seconds=120):
+    """检查是否存在有效期内（默认 120s）的显式释放标记，过期残留自动清理防误释放显卡。"""
+    if not EXPLICIT_STOP_FILE.is_file():
+        return False
+    now = time.time()
+    try:
+        first_line = EXPLICIT_STOP_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+        if first_line.isdigit() and len(first_line) >= 9:
+            age = now - int(first_line)
+            if -10 <= age <= ttl_seconds:
+                return True
+            EXPLICIT_STOP_FILE.unlink(missing_ok=True)
+            return False
+    except Exception:
+        pass
+    try:
+        age = now - EXPLICIT_STOP_FILE.stat().st_mtime
+        if age <= ttl_seconds:
+            return True
+    except OSError:
+        return False
+    EXPLICIT_STOP_FILE.unlink(missing_ok=True)
+    return False
+
+
 class ClusterOrchestrator:
     def __init__(self):
         self.stop_event = threading.Event()
@@ -119,6 +146,8 @@ class ClusterOrchestrator:
 
         now = int(time.time())
         self.run_started_at = env_int("META_RUN_STARTED_AT", now, 0, 2**31 - 1) or now
+        self.resume_existing = env_bool("RESUME_EXISTING", False)
+        self._resumed_slots = {}
         self.accumulated_usage_seconds = 0
         self.slots = {}
         for sid in range(1, self.target_machines + 1):
@@ -141,6 +170,47 @@ class ClusterOrchestrator:
                 "deploy_log": str(LOG_DIR / f"deploy-slot-{sid}.log"),
                 "updated_at": stamp(),
             }
+        if self.resume_existing:
+            self._load_resume_state()
+
+    def _load_resume_state(self):
+        """热重启续接时从磁盘恢复累计在线时长与各槽位会话信息。"""
+        try:
+            if META_FILE.is_file():
+                for ln in META_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("ACCUMULATED_USAGE_SECONDS="):
+                        self.accumulated_usage_seconds = max(0, int(ln.split("=", 1)[1].strip() or "0"))
+                        break
+        except Exception:
+            pass
+        try:
+            if not SLOTS_FILE.is_file():
+                return
+            data = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+            for item in data.get("slots") or []:
+                sid = int(item.get("slot_id") or 0)
+                if sid not in self.slots:
+                    continue
+                prev_sess = str(item.get("session") or "").strip()
+                prev_gpu = str(item.get("gpu") or "").strip().lower()
+                prev_state = str(item.get("state") or "").strip().lower()
+                if prev_sess and prev_state in ("online", "deploying"):
+                    s = self.slots[sid]
+                    s["session"] = prev_sess
+                    s["gpu"] = prev_gpu or s["preferred_gpu"]
+                    s["state"] = prev_state
+                    s["round"] = max(1, int(item.get("round") or 1))
+                    s["acquire_started_at"] = int(item.get("acquire_started_at") or s["acquire_started_at"])
+                    s["acquired_at"] = int(item.get("acquired_at") or 0)
+                    s["online_since"] = int(item.get("online_since") or 0)
+                    self.known_sessions.add(prev_sess)
+                    self._resumed_slots[sid] = {
+                        "session": prev_sess,
+                        "gpu": s["gpu"],
+                        "state": prev_state,
+                    }
+        except Exception:
+            pass
 
     def log_window(self, msg):
         LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -438,15 +508,51 @@ class ClusterOrchestrator:
         self.write_snapshot()
 
     def slot_worker(self, slot_id):
-        if slot_id > 1:
+        with self.lock:
+            resumed = self._resumed_slots.pop(slot_id, None)
+        if slot_id > 1 and not resumed:
             self.stop_event.wait(min(6, (slot_id - 1) * 3))
 
         while self.window_open():
-            # 阶段 1：独立抢卡（每次重入时 acquire_started_at 已归零、fail_streak=0 立刻首试）
+            # 阶段 1：独立抢卡（热重启续接且原会话仍在线时直接跳过抢卡）
             rotated = self.gpu_pool[(slot_id - 1) % len(self.gpu_pool):] + self.gpu_pool[:(slot_id - 1) % len(self.gpu_pool)]
             acquired_slug = ""
             acquired_sess = ""
+            skip_deploy_after_resume = False
             cand_idx = 0
+
+            if resumed and resumed.get("session"):
+                prev_sess = resumed["session"]
+                prev_gpu = resumed.get("gpu") or rotated[0]
+                prev_state = resumed.get("state") or ""
+                resumed = None
+                st = "UNKNOWN"
+                for probe_try in range(3):
+                    st = self.probe_session(prev_sess, mode="session")
+                    if st in ("ONLINE", "OFFLINE"):
+                        break
+                    # 瞬时 UNKNOWN 时绝不丢弃在线机：立刻拉起保活兜底并短退避复探
+                    self.start_keepalive(prev_sess)
+                    if probe_try < 2 and self.window_open():
+                        self.stop_event.wait(8)
+                if st == "ONLINE" or (st != "OFFLINE" and prev_state == "online"):
+                    acquired_slug, acquired_sess = prev_gpu, prev_sess
+                    with self.lock:
+                        self.known_sessions.add(prev_sess)
+                    if prev_state == "online":
+                        skip_deploy_after_resume = True
+                        self.log_window(f"槽位 {slot_id} 热重启无感续接：{prev_sess} 云端状态={st}，跳过重部署并立即恢复双保险保活")
+                    else:
+                        self.log_window(f"槽位 {slot_id} 热重启续接：{prev_sess} 云端状态={st}（原处于部署态），继续完成部署并恢复保活")
+                elif st == "OFFLINE":
+                    self.log_window(f"槽位 {slot_id} 热重启续接发现 {prev_sess} 已确认下线，回退重新抢卡")
+                    self.reset_slot_for_reacquire(slot_id, inc_round=False)
+                else:
+                    # 原部署态遇到持续 UNKNOWN：保留会话先拉保活再继续部署复查，不制造孤儿
+                    acquired_slug, acquired_sess = prev_gpu, prev_sess
+                    with self.lock:
+                        self.known_sessions.add(prev_sess)
+                    self.log_window(f"槽位 {slot_id} 热重启续接探测 {prev_sess} 暂不可知（UNKNOWN），保守保留会话与保活")
 
             while self.window_open() and not acquired_sess:
                 slug = rotated[cand_idx % len(rotated)]
@@ -568,54 +674,58 @@ class ClusterOrchestrator:
                 break
 
             # 阶段 2：抢到即拉起双保险真保活，并在同一台机器上最多重试 3 次部署（绝不抛弃在线机重抢！）
-            self.log_window(f"槽位 {slot_id} 抢到 {acquired_sess}（{acquired_slug.upper()}），立即拉起双保险保活并部署")
             self.start_keepalive(acquired_sess)
-            with self.lock:
-                s = self.slots[slot_id]
-                s["state"] = "deploying"
-                s["session"] = acquired_sess
-                s["gpu"] = acquired_slug
-                s["acquired_at"] = int(time.time())
-                s["fail_streak"] = 0
-                s["next_retry_at"] = 0
-                s["last_error"] = ""
-                s["updated_at"] = stamp()
-            self.write_snapshot()
-
             deployed_ok = False
             recycled_during_deploy = False
-            for deploy_attempt in range(1, 4):
-                if not self.window_open():
-                    break
-                deploy_env = os.environ.copy()
-                deploy_env["NINFER_SESSION"] = acquired_sess
-                deploy_env["NINFER_GPU_ID"] = acquired_slug
-                deploy_env["NINFER_SLOT_ID"] = str(slot_id)
-                deploy_env["NINFER_DEPLOY_LOG"] = str(LOG_DIR / f"deploy-slot-{slot_id}.log")
-                deploy_rc, _ = self._run_cancellable(
-                    ["bash", str(ROOT / "scripts" / "ninfer" / "deploy-unified.sh")],
-                    env=deploy_env,
-                    timeout=3600,
-                    log_file=WINDOW_LOG,
-                )
-                if self.stop_event.is_set():
-                    return
-                if deploy_rc == 0:
-                    deployed_ok = True
-                    break
 
-                post_state = "OFFLINE" if deploy_rc == 42 else self.probe_session(acquired_sess, mode="session")
-                if post_state == "OFFLINE":
-                    recycled_during_deploy = True
-                    self.stop_keepalive(acquired_sess)
-                    with self.lock:
-                        self.known_sessions.discard(acquired_sess)
-                    self.log_window(f"槽位 {slot_id} 部署途中 {acquired_sess} 被回收（rc={deploy_rc}）")
-                    break
+            if skip_deploy_after_resume:
+                deployed_ok = True
+            else:
+                self.log_window(f"槽位 {slot_id} 抢到 {acquired_sess}（{acquired_slug.upper()}），立即拉起双保险保活并部署")
+                with self.lock:
+                    s = self.slots[slot_id]
+                    s["state"] = "deploying"
+                    s["session"] = acquired_sess
+                    s["gpu"] = acquired_slug
+                    s["acquired_at"] = int(time.time())
+                    s["fail_streak"] = 0
+                    s["next_retry_at"] = 0
+                    s["last_error"] = ""
+                    s["updated_at"] = stamp()
+                self.write_snapshot()
 
-                self.log_window(f"槽位 {slot_id}（{acquired_sess}）第 {deploy_attempt}/3 次部署未确认（rc={deploy_rc}），仍在同机复查重试")
-                if deploy_attempt < 3:
-                    self.stop_event.wait(30)
+                for deploy_attempt in range(1, 4):
+                    if not self.window_open():
+                        break
+                    deploy_env = os.environ.copy()
+                    deploy_env["NINFER_SESSION"] = acquired_sess
+                    deploy_env["NINFER_GPU_ID"] = acquired_slug
+                    deploy_env["NINFER_SLOT_ID"] = str(slot_id)
+                    deploy_env["NINFER_DEPLOY_LOG"] = str(LOG_DIR / f"deploy-slot-{slot_id}.log")
+                    deploy_rc, _ = self._run_cancellable(
+                        ["bash", str(ROOT / "scripts" / "ninfer" / "deploy-unified.sh")],
+                        env=deploy_env,
+                        timeout=3600,
+                        log_file=WINDOW_LOG,
+                    )
+                    if self.stop_event.is_set():
+                        return
+                    if deploy_rc == 0:
+                        deployed_ok = True
+                        break
+
+                    post_state = "OFFLINE" if deploy_rc == 42 else self.probe_session(acquired_sess, mode="session")
+                    if post_state == "OFFLINE":
+                        recycled_during_deploy = True
+                        self.stop_keepalive(acquired_sess)
+                        with self.lock:
+                            self.known_sessions.discard(acquired_sess)
+                        self.log_window(f"槽位 {slot_id} 部署途中 {acquired_sess} 被回收（rc={deploy_rc}）")
+                        break
+
+                    self.log_window(f"槽位 {slot_id}（{acquired_sess}）第 {deploy_attempt}/3 次部署未确认（rc={deploy_rc}），仍在同机复查重试")
+                    if deploy_attempt < 3:
+                        self.stop_event.wait(30)
 
             if not self.window_open():
                 break
@@ -737,13 +847,57 @@ class ClusterOrchestrator:
             pass
         self.log_window("多机集群已全部停止")
 
+    def detach_all(self, threads, reason="容器热重启无损脱离"):
+        """热重启/发版无损脱离：先立刻刷盘状态与累计时长，再在 2.5s 内停本地子进程与保活，绝不调用 colab stop。"""
+        self.stop_event.set()
+        self.log_window(f"多机集群执行无损脱离（保留云端会话，不释放显卡）：{reason}")
+        # 1) 信号到达第一时间先结算累计时长并原子落盘，彻底规避容器 SIGKILL 前未落盘竞态
+        now = int(time.time())
+        with self.lock:
+            for s in self.slots.values():
+                if s["state"] == "online" and s["online_since"] > 0:
+                    self.accumulated_usage_seconds += max(0, now - s["online_since"])
+                    s["online_since"] = 0
+                s["updated_at"] = stamp()
+            procs = list(self.active_procs)
+        self.write_snapshot(stopped_at=0)
+
+        # 2) 终止在途抢卡/部署子进程，并用共享 2.5s 总截止时间收敛工作线程
+        for p in procs:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        join_deadline = time.monotonic() + 2.5
+        for t in threads:
+            rem = max(0.05, join_deadline - time.monotonic())
+            t.join(timeout=rem)
+
+        with self.lock:
+            ka_names = set(self.keepalive_procs.keys()) | set(self.known_sessions)
+            for s in self.slots.values():
+                if s["session"]:
+                    ka_names.add(s["session"])
+        for sess in ka_names:
+            self.stop_keepalive(sess)
+        self.write_snapshot(stopped_at=0)
+        try:
+            with self.io_lock:
+                atomic_write_text(STATUS_FILE, f"PHASE {stamp()} 热重启保留云端会话，等待新容器自动续接\n")
+        except OSError:
+            pass
+        self.log_window("多机集群无损脱离完成（已保留 cluster-slots.json 供新容器自动接管）")
+
     def run(self):
         def _sig(_signum, _frame):
             self.stop_event.set()
 
         signal.signal(signal.SIGTERM, _sig)
         signal.signal(signal.SIGINT, _sig)
-        self.log_window(f"多机槽位编排器启动：目标 {self.target_machines} 台，机型池 {','.join(self.gpu_pool)}，保活 {self.keepalive_mode}")
+        self.log_window(f"多机槽位编排器启动：目标 {self.target_machines} 台，机型池 {','.join(self.gpu_pool)}，保活 {self.keepalive_mode}，resume={self.resume_existing}")
         self.write_snapshot()
 
         threads = []
@@ -758,14 +912,15 @@ class ClusterOrchestrator:
             time.sleep(1)
 
         if self.all_circuit_open:
-            reason = "连续抢卡失败触发熔断"
+            self.shutdown_all(threads, reason="连续抢卡失败触发熔断")
         elif self.end_epoch > 0 and int(time.time()) >= self.end_epoch:
-            reason = "到结束时刻"
+            self.shutdown_all(threads, reason="到结束时刻")
         elif self.max_usage_seconds > 0 and self.current_usage_seconds() >= self.max_usage_seconds:
-            reason = "达到累计使用时长上限"
+            self.shutdown_all(threads, reason="达到累计使用时长上限")
+        elif is_explicit_stop_active():
+            self.shutdown_all(threads, reason="收到停止信号")
         else:
-            reason = "收到停止信号"
-        self.shutdown_all(threads, reason=reason)
+            self.detach_all(threads, reason="收到容器重启信号")
 
 
 if __name__ == "__main__":

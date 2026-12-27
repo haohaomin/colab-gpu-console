@@ -64,6 +64,9 @@ class ConsoleServerTestBase(unittest.TestCase):
             mock.patch.object(server, "STATUS_FILE", self.private_dir / "daily-window.status"),
             mock.patch.object(server, "WINNER_FILE", self.private_dir / "acquire-gpu.winner"),
             mock.patch.object(server, "STOPPING_FILE", self.private_dir / "console.stop-requested"),
+            mock.patch.object(server, "EXPLICIT_STOP_FILE", self.private_dir / ".explicit-stop-release"),
+            mock.patch.object(server, "RESUME_FILE", self.private_dir / ".resume-on-boot"),
+            mock.patch.object(server, "SLOTS_FILE", self.private_dir / "cluster-slots.json"),
             mock.patch.object(server, "HOST_RUNTIME_DIR", self.host_dir),
         ]
         for p in self.patchers:
@@ -3342,6 +3345,239 @@ class TestSetupCenterCleanInitAndDynamicEndpoint(ConsoleServerTestBase):
         self.assertFalse(fin_obj["ok"])
         self.assertTrue(fin_obj["saved"])
         self.assertFalse(fin_obj["verified"])
+
+    def test_v62_round_cu_consumption_balance_diff_recharge_fallback_and_freeze(self):
+        """v6.2：本轮算力消耗支持实测余额差值、中途充值自动回退估算、旧轮次无起点估算与停机冻结。"""
+        rm1 = {"used_seconds": 15240, "start_balance": 2400.63, "last_rate": 12.35, "final_consumed_cu": None}
+        usage1 = {"known": True, "balance": 2348.25, "rate": 12.35}
+        ru1 = server.compute_round_usage(rm1, usage1, running=True)
+        self.assertTrue(ru1["available"])
+        self.assertEqual(ru1["source"], "balance_diff")
+        self.assertFalse(ru1["is_estimated"])
+        self.assertAlmostEqual(ru1["consumed_cu"], 52.38, places=2)
+
+        usage_recharged = {"known": True, "balance": 2900.00, "rate": 12.00}
+        rm2 = {"used_seconds": 3600, "start_balance": 2400.00, "last_rate": 12.00, "final_consumed_cu": None}
+        ru2 = server.compute_round_usage(rm2, usage_recharged, running=True)
+        self.assertTrue(ru2["available"])
+        self.assertTrue(ru2["recharged_detected"])
+        self.assertEqual(ru2["source"], "rate_estimate")
+        self.assertTrue(ru2["is_estimated"])
+        self.assertAlmostEqual(ru2["consumed_cu"], 12.00, places=2)
+
+        rm3 = {"used_seconds": 7200, "start_balance": None, "last_rate": 12.35, "final_consumed_cu": None}
+        ru3 = server.compute_round_usage(rm3, {"known": True, "balance": 2348.25, "rate": 12.35}, running=True)
+        self.assertTrue(ru3["available"])
+        self.assertEqual(ru3["source"], "rate_estimate")
+        self.assertAlmostEqual(ru3["consumed_cu"], 24.70, places=2)
+
+        rm4 = {"used_seconds": 7200, "start_balance": 2400.00, "last_rate": 12.35, "final_consumed_cu": 24.85}
+        ru4 = server.compute_round_usage(rm4, {"known": True, "balance": 1999.00, "rate": 0.0}, running=False)
+        self.assertTrue(ru4["available"])
+        self.assertEqual(ru4["source"], "frozen")
+        self.assertAlmostEqual(ru4["consumed_cu"], 24.85, places=2)
+
+        now = int(time.time())
+        (self.private_dir / "daily-window.meta").write_text(
+            f"RUN_STARTED_AT={now - 7200}\nACQUIRE_STARTED_AT={now - 7200}\nRUN_STOPPED_AT=0\n"
+            f"MODE=g4\nGPU_POOL=g4\nTARGET_MACHINES=1\nEND_SPEC=forever\nEND_DAY=today\nEND_EPOCH=0\n"
+            f"MAX_USAGE_SECONDS=0\nROUND=1\nONLINE_SINCE={now - 3600}\nACCUMULATED_USAGE_SECONDS=0\n"
+            f"START_BALANCE=\nLAST_RATE=\nFINAL_CONSUMED_CU=\n",
+            encoding="utf-8",
+        )
+        fake_probes = {
+            "cloud": {"known": True, "items": [{"name": "g4-ninfer", "hardware": "G4"}], "checked_at": "16:30:00", "error": ""},
+            "usage": {"known": True, "balance": 2348.25, "rate": 12.35, "assignments": 1, "checked_at": "16:30:00", "error": ""},
+            "public_health": {"known": True, "ok": True, "code": 200, "url": "https://llm.test.local/health", "checked_at": "16:30:00", "error": ""},
+            "vps_tunnel": {"known": True, "ok": True, "host": "127.0.0.1", "port": 7000, "latency_ms": 1.2, "checked_at": "16:30:00", "error": ""},
+        }
+        fake_drive = {"available": True, "stale": False, "refreshing": False, "checked_at": "16:30:00", "error": "", "files": [], "quota": {"known": False}}
+        with mock.patch.object(server, "get_running_process", return_value=(os.getpid(), False)), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_drive):
+            st, _, raw = self.request("GET", "/api/status")
+        self.assertEqual(st, 200)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertTrue(body["round_usage"]["available"])
+        self.assertEqual(body["round_usage"]["source"], "rate_estimate")
+        self.assertAlmostEqual(body["round_usage"]["consumed_cu"], 12.35, delta=0.1)
+        meta_after = server.read_env_kv(self.private_dir / "daily-window.meta")
+        self.assertEqual(meta_after.get("START_BALANCE", ""), "")
+        self.assertEqual(meta_after.get("LAST_RATE", ""), "12.3500")
+
+    def test_v62_hot_restart_detach_no_colab_stop_and_auto_resume(self):
+        """v6.2：无显式停止或过期标记收到 SIGTERM 必须无损脱离（0 次 colab stop）并写 .resume-on-boot，显式停止才释放。"""
+        import signal as _sig
+        import subprocess as sp
+
+        repo_root = Path(__file__).resolve().parent.parent
+        fake_root = self.root / "hot_restart_root"
+        fake_priv = fake_root / "private"
+        fake_scripts = fake_root / "scripts" / "ninfer"
+        (fake_priv / "logs").mkdir(parents=True, exist_ok=True)
+        (fake_priv / "credentials").mkdir(parents=True, exist_ok=True)
+        fake_scripts.mkdir(parents=True, exist_ok=True)
+
+        dst_dw = fake_scripts / "daily-window.sh"
+        dst_dw.write_text((repo_root / "scripts" / "ninfer" / "daily-window.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        dst_dw.chmod(0o755)
+        (fake_priv / "credentials" / "ninfer.env").write_text('LLM_SUBDOMAIN="llm.test.local"\n', encoding="utf-8")
+        (fake_scripts / "colab_state.py").write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            "print('HEALTHY' if (len(sys.argv)>1 and sys.argv[1]=='backend') else 'ONLINE')\n",
+            encoding="utf-8",
+        )
+        (fake_scripts / "keepalive.sh").write_text(
+            "#!/bin/bash\n"
+            "echo \"$$\" > \"$(cd \"$(dirname \"$0\")/../..\" && pwd)/private/keepalive-$1.pid\"\n"
+            "trap 'exit 0' TERM INT\n"
+            "while true; do sleep 1; done\n",
+            encoding="utf-8",
+        )
+        (fake_scripts / "keepalive.sh").chmod(0o755)
+
+        fake_bin = self.root / "fake_hot_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        colab_calls = fake_root / "colab_calls.log"
+        cli = fake_bin / "colab"
+        cli.write_text(
+            f"#!/bin/sh\necho \"$*\" >> \"{colab_calls}\"\n"
+            "if [ \"$1\" = \"sessions\" ]; then echo '[g4-ninfer] vm-1 | Hardware: G4 | Shape: Standard | Variant: GPU'; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_curl.chmod(0o755)
+
+        now = int(time.time())
+        (fake_priv / "acquire-gpu.winner").write_text("g4\n", encoding="utf-8")
+        (fake_priv / "daily-window.meta").write_text(
+            f"RUN_STARTED_AT={now - 300}\nACQUIRE_STARTED_AT={now - 300}\nRUN_STOPPED_AT=0\n"
+            f"MODE=g4\nGPU_POOL=g4\nTARGET_MACHINES=1\nEND_SPEC=forever\nEND_DAY=today\nEND_EPOCH=0\n"
+            f"MAX_USAGE_SECONDS=0\nRETRY_WAIT=90\nMAX_RETRY_WAIT=600\nCIRCUIT_BREAKER=20\n"
+            f"KEEPALIVE_INTERVAL=120\nKEEPALIVE_MODE=dual\nKEEPALIVE_TORCH_ENABLED=true\nKEEPALIVE_TORCH_INTERVAL=300\n"
+            f"REAPPLY_ON_RECYCLE=true\nREAPPLY_ON_DEPLOY_RECYCLE=true\nROUND=1\n"
+            f"ONLINE_SINCE={now - 120}\nACCUMULATED_USAGE_SECONDS=60\nSTART_BALANCE=2400.00\nLAST_RATE=12.35\nFINAL_CONSUMED_CU=\n",
+            encoding="utf-8",
+        )
+        fake_home = self.root / "fake_hot_home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env["PATH"] = f"{fake_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+        env["RESUME_EXISTING"] = "1"
+
+        ka_pid_file = fake_priv / "keepalive-g4-ninfer.pid"
+        proc_a = sp.Popen(
+            ["bash", str(dst_dw), "_run", "0", "g4"],
+            cwd=str(fake_root), env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
+        )
+        (fake_priv / "daily-window.pid").write_text(f"{proc_a.pid}\n", encoding="utf-8")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and not ka_pid_file.is_file():
+            time.sleep(0.1)
+        self.assertTrue(ka_pid_file.is_file())
+        proc_a.send_signal(_sig.SIGTERM)
+        rc_a = proc_a.wait(timeout=6)
+        if proc_a.stdout:
+            proc_a.stdout.close()
+        self.assertEqual(rc_a, 0)
+        calls_txt = colab_calls.read_text(encoding="utf-8") if colab_calls.is_file() else ""
+        self.assertNotIn("stop", calls_txt)
+        self.assertTrue((fake_priv / "acquire-gpu.winner").is_file())
+        self.assertTrue((fake_priv / ".resume-on-boot").is_file())
+
+        # 过期残留标记不误杀
+        (fake_priv / ".explicit-stop-release").write_text(f"{now - 600}\nstale\n", encoding="utf-8")
+        proc_s = sp.Popen(
+            ["bash", str(dst_dw), "_run", "0", "g4"],
+            cwd=str(fake_root), env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
+        )
+        (fake_priv / "daily-window.pid").write_text(f"{proc_s.pid}\n", encoding="utf-8")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and not ka_pid_file.is_file():
+            time.sleep(0.1)
+        proc_s.send_signal(_sig.SIGTERM)
+        proc_s.wait(timeout=6)
+        if proc_s.stdout:
+            proc_s.stdout.close()
+        calls_after_s = colab_calls.read_text(encoding="utf-8") if colab_calls.is_file() else ""
+        self.assertNotIn("stop", calls_after_s)
+        self.assertFalse((fake_priv / ".explicit-stop-release").exists())
+
+        # 有效期内显式停止必须释放并保留 FINAL_CONSUMED_CU
+        (fake_priv / ".explicit-stop-release").write_text(f"{int(time.time())}\nexplicit\n", encoding="utf-8")
+        (fake_priv / "daily-window.meta").write_text(
+            (fake_priv / "daily-window.meta").read_text(encoding="utf-8").replace("FINAL_CONSUMED_CU=", "FINAL_CONSUMED_CU=18.45"),
+            encoding="utf-8",
+        )
+        proc_b = sp.Popen(
+            ["bash", str(dst_dw), "_run", "0", "g4"],
+            cwd=str(fake_root), env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
+        )
+        (fake_priv / "daily-window.pid").write_text(f"{proc_b.pid}\n", encoding="utf-8")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and not ka_pid_file.is_file():
+            time.sleep(0.1)
+        proc_b.send_signal(_sig.SIGTERM)
+        proc_b.wait(timeout=6)
+        if proc_b.stdout:
+            proc_b.stdout.close()
+        self.assertIn("stop -s g4-ninfer", colab_calls.read_text(encoding="utf-8"))
+        self.assertEqual(server.read_env_kv(fake_priv / "daily-window.meta").get("FINAL_CONSUMED_CU"), "18.45")
+
+        # 重启自动续接 15 分钟守卫
+        (self.private_dir / "daily-window.meta").write_text("END_EPOCH=0\nMODE=g4\n", encoding="utf-8")
+        (self.private_dir / ".resume-on-boot").write_text(f"DETACHED_AT={now - 1200}\nEND_EPOCH=0\nMODE=g4\nTARGET_MACHINES=1\nPAUSED=0\n", encoding="utf-8")
+        self.assertEqual(server._auto_resume_after_restart(max_age_seconds=900)["reason"], "expired")
+        (self.private_dir / ".resume-on-boot").write_text(f"DETACHED_AT={now - 5}\nEND_EPOCH=0\nMODE=g4\nTARGET_MACHINES=1\nPAUSED=0\n", encoding="utf-8")
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="已无损续接", stderr="")) as r_run:
+            self.assertTrue(server._auto_resume_after_restart(max_age_seconds=900)["resumed"])
+            self.assertEqual(r_run.call_args.args[0][-1], "resume")
+
+    def test_v62_slot_orchestrator_detach_and_resume(self):
+        """v6.2：多机编排器无损脱离（0 次 colab stop）与 RESUME_EXISTING=1 状态恢复。"""
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parent.parent
+        spec = importlib.util.spec_from_file_location("slot_orch_v62_os", repo_root / "scripts" / "ninfer" / "slot_orchestrator.py")
+        so = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(so)
+
+        now = int(time.time())
+        meta_file = self.private_dir / "daily-window.meta"
+        slots_file = self.private_dir / "cluster-slots.json"
+        status_file = self.private_dir / "daily-window.status"
+        meta_file.write_text("ROUND=1\nTARGET_MACHINES=2\nACCUMULATED_USAGE_SECONDS=60\nONLINE_SINCE=0\n", encoding="utf-8")
+
+        env_patch = {"TARGET_MACHINES": "2", "GPU_POOL": "g4", "RESUME_EXISTING": "0"}
+        with mock.patch.object(so, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(so, "LOG_DIR", self.log_dir), \
+             mock.patch.object(so, "WINDOW_LOG", self.log_dir / "daily-window.log"), \
+             mock.patch.object(so, "STATUS_FILE", status_file), \
+             mock.patch.object(so, "META_FILE", meta_file), \
+             mock.patch.object(so, "SLOTS_FILE", slots_file), \
+             mock.patch.object(so, "EXPLICIT_STOP_FILE", self.private_dir / ".explicit-stop-release"), \
+             mock.patch.dict(os.environ, env_patch, clear=False), \
+             mock.patch.object(so.subprocess, "run") as sp_run:
+            orch = so.ClusterOrchestrator()
+            orch.accumulated_usage_seconds = 60
+            orch.slots[1]["state"] = "online"
+            orch.slots[1]["session"] = "g4-ninfer"
+            orch.slots[1]["gpu"] = "g4"
+            orch.slots[1]["online_since"] = now - 120
+            orch.known_sessions.add("g4-ninfer")
+            orch.detach_all([], reason="热重启测试")
+            self.assertEqual(sp_run.call_count, 0)
+            with mock.patch.dict(os.environ, {**env_patch, "RESUME_EXISTING": "1"}, clear=False):
+                orch2 = so.ClusterOrchestrator()
+                self.assertGreaterEqual(orch2.accumulated_usage_seconds, 175)
+                self.assertEqual(orch2.slots[1]["session"], "g4-ninfer")
+                self.assertEqual(orch2._resumed_slots[1]["state"], "online")
 
 
 if __name__ == "__main__":
