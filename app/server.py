@@ -37,9 +37,10 @@ _APP_DIR = str(Path(__file__).resolve().parent)
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
+import gateway  # noqa: E402
 import model_catalog  # noqa: E402
 
-APP_VERSION = "6.1.0"
+APP_VERSION = "6.2.0"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -411,6 +412,20 @@ def _clone_config_dict(cfg):
     sm = cfg.get("selectedModel")
     if isinstance(sm, dict):
         cloned["selectedModel"] = model_catalog._clone_model_dict(sm)
+    ms = cfg.get("machines")
+    if isinstance(ms, list):
+        cloned_ms = []
+        for item in ms:
+            if not isinstance(item, dict):
+                continue
+            ci = dict(item)
+            if isinstance(item.get("gpuPool"), list):
+                ci["gpuPool"] = list(item["gpuPool"])
+            m_sm = item.get("selectedModel")
+            if isinstance(m_sm, dict):
+                ci["selectedModel"] = model_catalog._clone_model_dict(m_sm)
+            cloned_ms.append(ci)
+        cloned["machines"] = cloned_ms
     return cloned
 
 
@@ -543,6 +558,7 @@ DEFAULT_CONFIG = {
     "mode": "both",
     "gpuPool": ["g4", "a100"],
     "targetMachines": 1,
+    "machines": [],
     "selectedModel": None,
     "driveModelsDir": "",
     "autoCacheDrive": True,
@@ -666,10 +682,55 @@ def normalize_config(raw):
         keepalive_mode = "dual"
     keepalive_torch_interval = clamp_int(src.get("keepaliveTorchInterval", 300), 60, 1800, 300)
 
+    # 异构多机清单规范化（最多 3 台，每台可独立配置机型池、模型与仅保活模式）
+    raw_machines = src.get("machines")
+    machines = []
+    if isinstance(raw_machines, list) and raw_machines:
+        for idx, item in enumerate(raw_machines[:3], start=1):
+            if not isinstance(item, dict):
+                continue
+            m_pool = []
+            seen_mp = set()
+            r_mp = item.get("gpuPool")
+            if isinstance(r_mp, list):
+                for g in r_mp:
+                    gid = str(g or "").strip().lower()
+                    if gid == "a100_hm":
+                        gid = "a100"
+                    if gid in model_catalog.GPU_BY_ID and gid not in seen_mp:
+                        seen_mp.add(gid)
+                        m_pool.append(gid)
+            if not m_pool:
+                m_pool = list(gpu_pool) or ["g4"]
+            r_mod = item.get("selectedModel")
+            m_model = model_catalog.normalize_selected_model(r_mod) if (isinstance(r_mod, dict) and r_mod) else None
+            m_label = str(item.get("label") or f"机器 #{idx}").strip()[:32] or f"机器 #{idx}"
+            m_ka_only = bool(item.get("keepaliveOnly", False))
+            m_auto_cache = bool(item.get("autoCacheDrive", src.get("autoCacheDrive", True)))
+            machines.append({
+                "slot_id": idx,
+                "label": m_label,
+                "gpuPool": m_pool,
+                "selectedModel": None if m_ka_only else m_model,
+                "keepaliveOnly": m_ka_only,
+                "autoCacheDrive": m_auto_cache,
+            })
+
+    if machines:
+        target_machines = len(machines)
+        # 顶层字段与首台机器保持向后兼容同步
+        gpu_pool = list(machines[0]["gpuPool"])
+        mode = _derive_mode_from_pool(gpu_pool)
+        if not machines[0]["keepaliveOnly"] and machines[0]["selectedModel"] is not None:
+            selected_model = machines[0]["selectedModel"]
+        elif len(machines) == 1 and machines[0]["keepaliveOnly"]:
+            selected_model = None
+
     return {
         "mode": mode,
         "gpuPool": gpu_pool,
         "targetMachines": target_machines,
+        "machines": machines,
         "selectedModel": selected_model,
         "driveModelsDir": drive_models_dir,
         "autoCacheDrive": bool(src.get("autoCacheDrive", True)),
@@ -816,26 +877,142 @@ def load_active_deploy_plan():
         return None
 
 
+def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=False):
+    """逐台校验异构多机清单的模型与显卡池兼容性，返回 (all_valid, errors, normalized_machines)。"""
+    errors = []
+    normalized = []
+    for idx, m in enumerate(machines[:3], start=1):
+        label = str(m.get("label") or f"机器 #{idx}").strip() or f"机器 #{idx}"
+        pool = [g for g in (m.get("gpuPool") or []) if g in model_catalog.GPU_BY_ID]
+        ka_only = bool(m.get("keepaliveOnly", False))
+        auto_cache = bool(m.get("autoCacheDrive", True))
+        if not pool:
+            errors.append(f"{label}：请至少选择 1 张目标显卡")
+            normalized.append({
+                "slot_id": idx,
+                "label": label,
+                "gpuPool": [],
+                "selectedModel": None if ka_only else m.get("selectedModel"),
+                "keepaliveOnly": ka_only,
+                "autoCacheDrive": auto_cache,
+                "valid": False,
+                "errors": ["请至少选择 1 张目标显卡"],
+            })
+            continue
+        if ka_only:
+            normalized.append({
+                "slot_id": idx,
+                "label": label,
+                "gpuPool": pool,
+                "selectedModel": None,
+                "keepaliveOnly": True,
+                "autoCacheDrive": auto_cache,
+                "valid": True,
+                "errors": [],
+            })
+            continue
+        raw_model = m.get("selectedModel")
+        if raw_model is None:
+            errors.append(f"{label}：尚未选择模型（或开启「仅保活不部署」）")
+            normalized.append({
+                "slot_id": idx,
+                "label": label,
+                "gpuPool": pool,
+                "selectedModel": None,
+                "keepaliveOnly": False,
+                "autoCacheDrive": auto_cache,
+                "valid": False,
+                "errors": ["尚未选择模型"],
+            })
+            continue
+        match = model_catalog.evaluate_strict_match(
+            raw_model,
+            pool,
+            drive_files_by_name=drive_map,
+            strict=strict,
+            verify_remote_hf=verify_remote_hf,
+        )
+        if not match["valid"]:
+            m_errs = match.get("errors") or ["模型与所选显卡不兼容"]
+            errors.append(f"{label}：{'；'.join(m_errs)}")
+        normalized.append({
+            "slot_id": idx,
+            "label": label,
+            "gpuPool": list(match.get("gpu_pool") or pool),
+            "selectedModel": match.get("model"),
+            "keepaliveOnly": False,
+            "autoCacheDrive": auto_cache,
+            "valid": bool(match["valid"]),
+            "errors": list(match.get("errors") or []),
+            "match": match,
+        })
+    return len(errors) == 0, errors, normalized
+
+
 def save_active_deploy_plan(cfg):
-    """启动时冻结本次运行的模型、机型池与回传配置，运行中改配置绝不污染活跃任务。"""
+    """启动时冻结本次运行的模型、机型池（含异构多机清单）与回传配置，运行中改配置绝不污染活跃任务。"""
     drive_files = model_catalog.scan_drive_files(PRIVATE_DIR, force=False).get("files") or []
     drive_map = {f["name"]: f for f in drive_files}
-    match = model_catalog.evaluate_strict_match(
-        cfg.get("selectedModel"),
-        cfg.get("gpuPool"),
-        drive_files_by_name=drive_map,
-        strict=True,
-        verify_remote_hf=True,
-    )
-    if not match["valid"]:
-        raise ValueError("；".join(match["errors"]))
-    plan = {
-        "schema_version": 1,
-        "gpuPool": list(match["gpu_pool"]),
-        "selectedModel": match["model"],
-        "autoCacheDrive": bool(cfg.get("autoCacheDrive", True)),
-        "frozen_at": datetime.now().isoformat(timespec="seconds"),
-    }
+    cfg_machines = cfg.get("machines") if isinstance(cfg.get("machines"), list) else []
+
+    if cfg_machines and (len(cfg_machines) >= 2 or any(m.get("keepaliveOnly") for m in cfg_machines)):
+        all_ok, m_errs, norm_machines = evaluate_machines_config(
+            cfg_machines, drive_map, strict=True, verify_remote_hf=True
+        )
+        if not all_ok:
+            raise ValueError("；".join(m_errs))
+        frozen_machines = []
+        union_pool = []
+        for idx, nm in enumerate(norm_machines, start=1):
+            for g in nm["gpuPool"]:
+                if g not in union_pool:
+                    union_pool.append(g)
+            specs_by_gpu = {}
+            if not nm["keepaliveOnly"] and nm["selectedModel"]:
+                slot_cfg = dict(cfg)
+                slot_cfg["gpuPool"] = list(nm["gpuPool"])
+                slot_cfg["selectedModel"] = nm["selectedModel"]
+                slot_cfg["autoCacheDrive"] = nm["autoCacheDrive"]
+                for gid in nm["gpuPool"]:
+                    specs_by_gpu[gid] = model_catalog.build_deploy_spec(
+                        gid, slot_cfg, drive_files_by_name=drive_map
+                    )
+            frozen_machines.append({
+                "slot_id": idx,
+                "label": nm["label"],
+                "gpuPool": list(nm["gpuPool"]),
+                "selectedModel": nm["selectedModel"],
+                "keepaliveOnly": nm["keepaliveOnly"],
+                "autoCacheDrive": nm["autoCacheDrive"],
+                "internalPort": 18100 + idx,
+                "specs_by_gpu": specs_by_gpu,
+            })
+        first_model = next((m["selectedModel"] for m in frozen_machines if m["selectedModel"]), None)
+        plan = {
+            "schema_version": 2,
+            "gpuPool": union_pool or ["g4"],
+            "selectedModel": first_model,
+            "machines": frozen_machines,
+            "autoCacheDrive": bool(cfg.get("autoCacheDrive", True)),
+            "frozen_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    else:
+        match = model_catalog.evaluate_strict_match(
+            cfg.get("selectedModel"),
+            cfg.get("gpuPool"),
+            drive_files_by_name=drive_map,
+            strict=True,
+            verify_remote_hf=True,
+        )
+        if not match["valid"]:
+            raise ValueError("；".join(match["errors"]))
+        plan = {
+            "schema_version": 1,
+            "gpuPool": list(match["gpu_pool"]),
+            "selectedModel": match["model"],
+            "autoCacheDrive": bool(cfg.get("autoCacheDrive", True)),
+            "frozen_at": datetime.now().isoformat(timespec="seconds"),
+        }
     PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = ACTIVE_PLAN_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -845,6 +1022,565 @@ def save_active_deploy_plan(cfg):
         pass
     tmp.replace(ACTIVE_PLAN_FILE)
     return plan
+
+
+# ===== 统一模型路由网关管理（对外固定单端口 :18080/v1，按 model 字段流式路由） =====
+_MODEL_GATEWAY_LOCK = threading.Lock()
+_MODEL_GATEWAY = None
+_MODEL_GATEWAY_LAST_ERROR = ""
+GATEWAY_AUTO_START = os.environ.get("COLAB_DISABLE_GATEWAY", "").strip().lower() not in ("1", "true", "yes")
+
+
+def _pid_cmdline_matches(pid_val, keywords):
+    """核验目标 PID 的命令行是否包含预期关键字，防止 PID 复用误杀无关进程。"""
+    if not pid_val or pid_val <= 1:
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid_val)],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=1.5,
+        )
+        cmd = (proc.stdout or "").strip().lower()
+        if not cmd:
+            return False
+        return any(str(k).lower() in cmd for k in keywords)
+    except Exception:
+        return False
+
+
+def build_gateway_routes():
+    """从独立单槽 status.json、cluster-slots.json 与 active-deploy-plan.json 动态合成统一网关路由表（支持逐台热插拔）。"""
+    routes = []
+    seen_slots = set()
+    active_workers = list_active_slot_workers()
+    # 1. 优先读取存活中的独立单槽工作进程（slot-1..3.status.json），跳过已崩溃死进程的残留状态
+    for sid in (1, 2, 3):
+        if sid not in active_workers:
+            continue
+        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+        if not st_path.is_file():
+            continue
+        try:
+            s = json.loads(st_path.read_text(encoding="utf-8"))
+            if not isinstance(s, dict) or s.get("keepalive_only"):
+                continue
+            st_val = str(s.get("state") or "stopped")
+            if st_val not in ("online", "deploying", "acquiring"):
+                continue
+            mid = str(s.get("model_id") or "").strip()
+            mname = str(s.get("model_name") or mid).strip()
+            if not mid and not mname:
+                continue
+            seen_slots.add(sid)
+            routes.append({
+                "slot_id": sid,
+                "label": str(s.get("label") or f"机器 #{sid}"),
+                "session": str(s.get("session") or ""),
+                "gpu": str(s.get("gpu") or s.get("preferred_gpu") or ""),
+                "model_id": mid or mname,
+                "model_name": mname or mid,
+                "host": "127.0.0.1",
+                "internal_port": int(s.get("internal_port") or (18100 + sid)),
+                "state": st_val,
+            })
+        except Exception:
+            pass
+    # 2. 兼容传统多机编排器 cluster-slots.json
+    if SLOTS_FILE.is_file():
+        try:
+            raw = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+            for s in (raw.get("slots") or []):
+                if not isinstance(s, dict) or s.get("keepalive_only"):
+                    continue
+                sid = int(s.get("slot_id") or 0)
+                if sid <= 0 or sid in seen_slots:
+                    continue
+                port = int(s.get("internal_port") or (18100 + sid))
+                mid = str(s.get("model_id") or "").strip()
+                mname = str(s.get("model_name") or mid).strip()
+                if not mid and not mname:
+                    continue
+                seen_slots.add(sid)
+                routes.append({
+                    "slot_id": sid,
+                    "label": str(s.get("label") or f"机器 #{sid}"),
+                    "session": str(s.get("session") or ""),
+                    "gpu": str(s.get("gpu") or s.get("preferred_gpu") or ""),
+                    "model_id": mid or mname,
+                    "model_name": mname or mid,
+                    "host": "127.0.0.1",
+                    "internal_port": port,
+                    "state": str(s.get("state") or "stopped"),
+                })
+        except Exception:
+            pass
+    if not routes:
+        plan = load_active_deploy_plan()
+        if isinstance(plan, dict) and isinstance(plan.get("machines"), list):
+            for idx, m in enumerate(plan["machines"], start=1):
+                if m.get("keepaliveOnly") or idx in seen_slots:
+                    continue
+                mod = m.get("selectedModel") or {}
+                mid = str(mod.get("model_id") or mod.get("id") or "").strip()
+                mname = str(mod.get("name") or mid).strip()
+                if not mid and not mname:
+                    continue
+                routes.append({
+                    "slot_id": idx,
+                    "label": str(m.get("label") or f"机器 #{idx}"),
+                    "session": "",
+                    "gpu": (m.get("gpuPool") or [""])[0],
+                    "model_id": mid or mname,
+                    "model_name": mname or mid,
+                    "host": "127.0.0.1",
+                    "internal_port": int(m.get("internalPort") or (18100 + idx)),
+                    "state": "planned",
+                })
+    return routes
+
+
+# ===== 独立单槽工作进程管理（支持先申请 1 台、再随时单加第 2/3 台，或同时启动 2/3 台） =====
+SLOT_OP_LOCK = threading.Lock()
+
+
+def _is_pid_alive(pid_val):
+    if not pid_val or pid_val <= 1:
+        return False
+    try:
+        waited, _ = os.waitpid(pid_val, os.WNOHANG)
+        if waited == pid_val:
+            return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid_val, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def get_slot_worker_pid(slot_id):
+    sid = clamp_int(slot_id, 1, 3, 0)
+    if sid <= 0:
+        return None
+    pf = PRIVATE_DIR / f"slot-{sid}.pid"
+    if not pf.is_file():
+        return None
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if _is_pid_alive(pid):
+        return pid
+    try:
+        pf.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
+def list_active_slot_workers():
+    active = {}
+    for sid in (1, 2, 3):
+        p = get_slot_worker_pid(sid)
+        if p:
+            active[sid] = p
+    return active
+
+
+def _resolve_slot_config_from_cfg(slot_id, cfg, slot_override=None):
+    sid = clamp_int(slot_id, 1, 3, 1)
+    if isinstance(slot_override, dict) and slot_override:
+        base = dict(slot_override)
+    else:
+        ms = cfg.get("machines") if isinstance(cfg.get("machines"), list) else []
+        found = next((m for m in ms if int(m.get("slot_id") or 0) == sid), None)
+        if found is None and sid - 1 < len(ms):
+            found = ms[sid - 1]
+        if found is not None:
+            base = dict(found)
+        else:
+            base = {
+                "slot_id": sid,
+                "label": f"机器 #{sid}",
+                "gpuPool": list(cfg.get("gpuPool") or ["g4", "a100"]),
+                "selectedModel": cfg.get("selectedModel"),
+                "keepaliveOnly": False,
+                "autoCacheDrive": bool(cfg.get("autoCacheDrive", True)),
+            }
+    base["slot_id"] = sid
+    base["label"] = str(base.get("label") or f"机器 #{sid}").strip()[:32] or f"机器 #{sid}"
+    return base
+
+
+def _compute_stop_window_params(cfg):
+    stop_mode = cfg.get("stopMode", "at")
+    max_usage_seconds = 0
+    end_epoch = 0
+    if stop_mode == "at":
+        sh = clamp_int(cfg.get("stopHour", 20), 0, 23, 20)
+        sm = clamp_int(cfg.get("stopMinute", 0), 0, 59, 0)
+        now_dt = datetime.now()
+        target_dt = now_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+        if cfg.get("stopDay") == "tomorrow" or target_dt <= now_dt:
+            target_dt = target_dt + timedelta(days=1)
+        end_epoch = int(target_dt.timestamp())
+    elif stop_mode == "duration":
+        mins = clamp_int(cfg.get("stopDuration", 120), 10, 1440, 120)
+        max_usage_seconds = mins * 60
+    return end_epoch, max_usage_seconds
+
+
+def start_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
+    """独立启动单个槽位工作进程（绝不因其他槽位正在运行或在线而拒绝，支持逐台增量申请与并发多台）。"""
+    sid = clamp_int(slot_id, 1, 3, 0)
+    if sid <= 0:
+        return False, "无效的机器槽位编号（仅支持 1~3）", 400
+
+    with SLOT_OP_LOCK:
+        existing_pid = get_slot_worker_pid(sid)
+        if existing_pid:
+            return False, f"机器 #{sid} 已在运行中（PID: {existing_pid}），无需重复启动", 409
+
+        legacy_pid, _ = get_running_process()
+        if legacy_pid:
+            return False, f"传统调度窗口正在运行（PID: {legacy_pid}），请先停止旧调度再改用单台独立申请", 409
+
+        if is_stopping():
+            return False, "全局停止仍在收尾，请等待确认完成后再启动", 409
+
+        external = get_external_runtime()
+        if external.get("available") and external.get("active"):
+            return False, "宿主机调度窗口正在运行，网页启动已锁定，请先在宿主机执行 bash colab.sh stop", 409
+
+        drive_scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=False)
+        drive_files = drive_scan.get("files") or []
+        drive_map = {f["name"]: f for f in drive_files}
+
+        slot_raw = _resolve_slot_config_from_cfg(sid, cfg, slot_override=slot_override)
+        m_ok, m_errs, norm_list = evaluate_machines_config(
+            [slot_raw], drive_map, strict=True, verify_remote_hf=bool(slot_override)
+        )
+        if not m_ok or not norm_list:
+            return False, "；".join(m_errs) or f"机器 #{sid} 配置校验未通过", 400
+        nm = norm_list[0]
+
+        # 校验 Colab 余额与通道前置条件（不因其他机器已在线而拦截）
+        usage_now = get_colab_usage(force=False)
+        cloud_now = get_cloud_sessions(force=False)
+        auth_now = get_auth_health(cloud_now, usage_now)
+        if not auth_now.get("ok", True):
+            return False, f"Colab 授权异常：{auth_now.get('msg') or '请先重新登录 Colab'}", 400
+        if not usage_now.get("known") or float(usage_now.get("balance") or 0.0) <= 0:
+            return False, f"Colab 算力余额未就绪：{usage_now.get('error') or '余额不足或尚未同步'}", 400
+
+        # 非纯保活槽位按需校验云盘
+        if not nm["keepaliveOnly"] and nm["selectedModel"]:
+            mod = nm["selectedModel"]
+            is_pure_hf = (str(mod.get("source") or "").lower() == "hf") and not mod.get("builtin") and str(mod.get("drive_status") or "") != "hit"
+            need_drive = bool(nm["autoCacheDrive"]) or not is_pure_hf
+            if need_drive and not (drive_scan.get("available") and not drive_scan.get("stale")):
+                return False, f"{nm['label']} 需要 Google Drive 云盘（{drive_scan.get('error') or '未连接'}），请先配置云盘或改选 HF 模型并关闭自动回传", 400
+
+        specs_by_gpu = {}
+        if not nm["keepaliveOnly"] and nm["selectedModel"]:
+            slot_cfg_for_spec = dict(cfg)
+            slot_cfg_for_spec["gpuPool"] = list(nm["gpuPool"])
+            slot_cfg_for_spec["selectedModel"] = nm["selectedModel"]
+            slot_cfg_for_spec["autoCacheDrive"] = nm["autoCacheDrive"]
+            for gid in nm["gpuPool"]:
+                specs_by_gpu[gid] = model_catalog.build_deploy_spec(
+                    gid, slot_cfg_for_spec, drive_files_by_name=drive_map
+                )
+
+        end_epoch, max_usage_seconds = _compute_stop_window_params(cfg)
+        internal_port = 18100 + sid
+        plan_payload = {
+            "schema_version": 2,
+            "slot_id": sid,
+            "label": nm["label"],
+            "gpuPool": list(nm["gpuPool"]),
+            "selectedModel": nm["selectedModel"],
+            "keepaliveOnly": nm["keepaliveOnly"],
+            "autoCacheDrive": nm["autoCacheDrive"],
+            "internalPort": internal_port,
+            "specs_by_gpu": specs_by_gpu,
+            "driveModelsDir": model_catalog._drive_models_dir(PRIVATE_DIR),
+            "end_epoch": end_epoch,
+            "max_usage_seconds": max_usage_seconds,
+            "retryWait": cfg.get("retryWait", 90),
+            "maxRetryWait": cfg.get("maxRetryWait", 600),
+            "circuitBreaker": cfg.get("circuitBreaker", 20),
+            "interval": cfg.get("interval", 120),
+            "keepaliveMode": cfg.get("keepaliveMode", "dual"),
+            "keepaliveTorchEnabled": cfg.get("keepaliveTorchEnabled", True),
+            "keepaliveTorchInterval": cfg.get("keepaliveTorchInterval", 300),
+            "reapply": cfg.get("reapply", True),
+            "reapplyOnDeployRecycle": cfg.get("reapplyOnDeployRecycle", True),
+            "frozen_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        plan_path = PRIVATE_DIR / f"slot-{sid}.plan.json"
+        tmp_plan = plan_path.with_suffix(".json.tmp")
+        tmp_plan.write_text(json.dumps(plan_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp_plan, 0o600)
+        except OSError:
+            pass
+        tmp_plan.replace(plan_path)
+
+        # 独立单槽默认拉起统一模型路由网关（:18080/v1），确保先启第 1 台、后续再热插拔第 2/3 台全程 0 断连
+        gw_ok, gw_err = ensure_unified_gateway(force_start=True)
+        if not gw_ok and gw_err and GATEWAY_AUTO_START:
+            ep_now = resolve_endpoint_info(request_host=request_host)
+            if ep_now.get("access_mode") == "local_forward":
+                _append_window_log(f"警告：统一模型路由网关启动未就绪（{gw_err}）")
+
+        worker_script = ROOT / "scripts" / "ninfer" / "slot_worker.py"
+        if not worker_script.is_file():
+            return False, "缺少独立槽位工作进程脚本 scripts/ninfer/slot_worker.py", 500
+
+        pause_file = PRIVATE_DIR / f"slot-{sid}.paused"
+        pause_file.unlink(missing_ok=True)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(LOG_DIR / "daily-window.log", "a", encoding="utf-8") as lf:
+                proc = subprocess.Popen(
+                    ["python3", str(worker_script), "--slot", str(sid), "--plan", str(plan_path)],
+                    cwd=str(ROOT),
+                    env=os.environ.copy(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            return False, f"启动 {nm['label']} 工作进程失败：{exc}", 500
+
+        # 写入初始 PID 与状态，确保前端下一拍立即看到「排队抢卡中」
+        pid_file = PRIVATE_DIR / f"slot-{sid}.pid"
+        pid_file.write_text(str(proc.pid), encoding="utf-8")
+        now = int(time.time())
+        init_status = {
+            "slot_id": sid,
+            "pid": proc.pid,
+            "label": nm["label"],
+            "state": "acquiring",
+            "paused": False,
+            "session": "",
+            "gpu": "",
+            "gpu_pool": list(nm["gpuPool"]),
+            "preferred_gpu": nm["gpuPool"][0],
+            "model_id": "" if nm["keepaliveOnly"] else str((nm["selectedModel"] or {}).get("model_id") or (nm["selectedModel"] or {}).get("id") or ""),
+            "model_name": "仅保活（不部署模型）" if nm["keepaliveOnly"] else str((nm["selectedModel"] or {}).get("name") or ""),
+            "keepalive_only": nm["keepaliveOnly"],
+            "internal_port": internal_port,
+            "round": 1,
+            "run_started_at": now,
+            "acquire_started_at": now,
+            "acquired_at": 0,
+            "online_since": 0,
+            "attempts_round": 0,
+            "fail_streak": 0,
+            "next_retry_at": 0,
+            "last_error": "",
+            "quota_cap": False,
+            "deploy_log": str(LOG_DIR / f"deploy-slot-{sid}.log"),
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        (PRIVATE_DIR / f"slot-{sid}.status.json").write_text(
+            json.dumps(init_status, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        pool_txt = "/".join(g.upper() for g in nm["gpuPool"])
+        target_txt = "仅保活" if nm["keepaliveOnly"] else ((nm["selectedModel"] or {}).get("name") or "模型")
+        return True, f"已独立启动 {nm['label']}（PID {proc.pid}，机型 {pool_txt} → {target_txt}），不影响其他机器", 200
+
+
+def stop_independent_slot(slot_id):
+    """仅优雅停止并释放指定单台槽位，绝不影响其他运行中的机器。"""
+    sid = clamp_int(slot_id, 1, 3, 0)
+    if sid <= 0:
+        return {"ok": False, "msg": "无效的槽位编号"}
+    with SLOT_OP_LOCK:
+        pid = get_slot_worker_pid(sid)
+        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+        sess_name = ""
+        if st_path.is_file():
+            try:
+                sdata = json.loads(st_path.read_text(encoding="utf-8"))
+                sess_name = str(sdata.get("session") or "").strip()
+            except Exception:
+                sdata = {}
+        else:
+            sdata = {}
+
+        if pid:
+            # 校验 PID 命令行属于 slot_worker（仅当命令行可查询且明确属于其他进程时拒绝误杀）
+            can_signal = _pid_cmdline_matches(pid, ("slot_worker.py", "python")) or (not _is_pid_alive(pid))
+            if can_signal:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGTERM)
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                # 等待 slot_worker 优雅退出，避免旧进程在 cleanup_session 期间与快速重启的新进程发生 PID/会话竞态
+                wait_deadline = time.monotonic() + 4.5
+                while time.monotonic() < wait_deadline and _is_pid_alive(pid):
+                    time.sleep(0.15)
+                if _is_pid_alive(pid) and _pid_cmdline_matches(pid, ("slot_worker.py", "python")):
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGKILL)
+                    except OSError:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    kill_deadline = time.monotonic() + 1.5
+                    while time.monotonic() < kill_deadline and _is_pid_alive(pid):
+                        time.sleep(0.1)
+            (PRIVATE_DIR / f"slot-{sid}.pid").unlink(missing_ok=True)
+            (PRIVATE_DIR / f"slot-{sid}.paused").unlink(missing_ok=True)
+            if isinstance(sdata, dict):
+                sdata["state"] = "stopped"
+                sdata["pid"] = 0
+                sdata["session"] = ""
+                sdata["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    st_path.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+            if sess_name and SESSION_NAME_RE.match(sess_name):
+                stop_session_keepalive(sess_name)
+                stop_local_forward_pid(sess_name)
+            # 若已无任何活跃独立槽位且未运行传统多机调度，自动释放统一网关端口，避免切回单机模式 :18080 端口冲突
+            if not list_active_slot_workers():
+                legacy_pid, _ = get_running_process()
+                if not legacy_pid:
+                    stop_unified_gateway()
+            _append_window_log(f"已触发单台停止：机器 #{sid}（PID {pid}），其他槽位不受影响")
+            return {"ok": True, "slot_id": sid, "msg": f"已提交停止并释放「机器 #{sid}」，其他机器继续正常运行"}
+
+        if sess_name and SESSION_NAME_RE.match(sess_name):
+            res = stop_single_instance(session_name=sess_name)
+            if isinstance(sdata, dict) and st_path.is_file():
+                sdata["state"] = "stopped"
+                sdata["session"] = ""
+                sdata["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    st_path.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+            return res
+
+        return {"ok": True, "slot_id": sid, "msg": f"机器 #{sid} 当前未在运行"}
+
+
+def pause_independent_slot(slot_id, paused=True):
+    sid = clamp_int(slot_id, 1, 3, 0)
+    if sid <= 0:
+        return {"ok": False, "msg": "无效的槽位编号"}
+    pid = get_slot_worker_pid(sid)
+    if not pid:
+        return {"ok": False, "msg": f"机器 #{sid} 当前未在运行"}
+    pf = PRIVATE_DIR / f"slot-{sid}.paused"
+    if paused:
+        pf.write_text(datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+        return {"ok": True, "slot_id": sid, "paused": True, "msg": f"已暂停「机器 #{sid}」的排队推进（保活不受影响）"}
+    pf.unlink(missing_ok=True)
+    return {"ok": True, "slot_id": sid, "paused": False, "msg": f"已恢复「机器 #{sid}」的调度推进"}
+
+
+def stop_all_independent_slots():
+    stopped_ids = []
+    for sid in (1, 2, 3):
+        if get_slot_worker_pid(sid):
+            stop_independent_slot(sid)
+            stopped_ids.append(sid)
+    if not list_active_slot_workers():
+        stop_unified_gateway()
+    return stopped_ids
+
+
+def _resolve_gateway_api_token():
+    tok = os.environ.get("API_TOKEN", "").strip()
+    if tok:
+        return tok
+    env_file = PRIVATE_DIR / "credentials" / "api.env"
+    if env_file.is_file():
+        kv = read_env_kv(env_file)
+        if kv.get("API_TOKEN"):
+            return str(kv["API_TOKEN"]).strip()
+    return ""
+
+
+def ensure_unified_gateway(force_start=False):
+    """在本地转发且配置了多台机器时确保统一模型路由网关运行在 LOCAL_FORWARD_PORT。"""
+    global _MODEL_GATEWAY, _MODEL_GATEWAY_LAST_ERROR
+    if not GATEWAY_AUTO_START:
+        return False, "已通过环境变量禁用统一网关"
+    ep = resolve_endpoint_info()
+    if ep.get("access_mode") != "local_forward":
+        return False, "VPS FRP 模式下由公网 FRP 负责转发"
+    cfg = load_config()
+    need = force_start or len(cfg.get("machines") or []) >= 2 or int(cfg.get("targetMachines") or 1) >= 2
+    if not need:
+        return False, "单机直连模式"
+    port = int(ep.get("local_port") or 18080)
+    bind_host = (os.environ.get("COLAB_GATEWAY_BIND") or os.environ.get("LOCAL_FORWARD_BIND") or "127.0.0.1").strip() or "127.0.0.1"
+    api_token = _resolve_gateway_api_token()
+    with _MODEL_GATEWAY_LOCK:
+        if _MODEL_GATEWAY is not None and _MODEL_GATEWAY.is_running and _MODEL_GATEWAY.port == port:
+            _MODEL_GATEWAY_LAST_ERROR = ""
+            return True, ""
+        if _MODEL_GATEWAY is not None:
+            _MODEL_GATEWAY.stop()
+            _MODEL_GATEWAY = None
+        gw = gateway.UnifiedModelGateway(
+            build_gateway_routes,
+            bind_host=bind_host,
+            port=port,
+            api_token=api_token,
+        )
+        ok, err = gw.start()
+        if ok:
+            _MODEL_GATEWAY = gw
+            _MODEL_GATEWAY_LAST_ERROR = ""
+        else:
+            _MODEL_GATEWAY_LAST_ERROR = err or f"端口 {port} 启动失败"
+        return ok, err
+
+
+def stop_unified_gateway():
+    global _MODEL_GATEWAY, _MODEL_GATEWAY_LAST_ERROR
+    with _MODEL_GATEWAY_LOCK:
+        if _MODEL_GATEWAY is not None:
+            _MODEL_GATEWAY.stop()
+            _MODEL_GATEWAY = None
+        _MODEL_GATEWAY_LAST_ERROR = ""
+
+
+def get_gateway_status():
+    ep = resolve_endpoint_info()
+    routes = build_gateway_routes()
+    with _MODEL_GATEWAY_LOCK:
+        gw = _MODEL_GATEWAY
+        last_err = (gw.last_error if gw else "") or _MODEL_GATEWAY_LAST_ERROR
+    return {
+        "mode": "unified_gateway" if (gw and gw.is_running) else "direct",
+        "active": bool(gw and gw.is_running),
+        "port": int(ep.get("local_port") or 18080),
+        "error": last_err,
+        "route_count": len(routes),
+        "routes": routes,
+    }
 
 
 def read_runtime_meta(running=True, stopped_at_ts=0):
@@ -2642,15 +3378,30 @@ def evaluate_preflight_gate(cfg, auth_health, usage, drive_scan, vps_tunnel, mod
     if not colab_ok:
         blockers.append(f"Colab 未就绪：{colab_detail}")
 
-    # 2. Google Drive 云盘（智能按需必检：选云盘/内置模型或开启自动回传时必检；纯 HF 或未选模型且关回传放行）
+    # 2. Google Drive 云盘（智能按需必检：若配置了异构 machines 则遍历全部槽位综合判定，避免漏检或全保活误拦）
+    cfg_machines_all = (cfg or {}).get("machines") if isinstance((cfg or {}).get("machines"), list) else []
     model_obj = (model_match or {}).get("model") or (cfg or {}).get("selectedModel") or {}
-    has_selected_model = isinstance(model_obj, dict) and bool(model_obj.get("file") or model_obj.get("assets"))
-    model_source = str(model_obj.get("source") or "").lower()
-    model_is_builtin = bool(model_obj.get("builtin"))
-    model_drive_hit = str(model_obj.get("drive_status") or "") == "hit"
     auto_cache = bool((cfg or {}).get("autoCacheDrive", True))
-    is_pure_hf = (model_source == "hf") and not model_is_builtin and not model_drive_hit
-    need_drive = auto_cache or (has_selected_model and not is_pure_hf)
+    if cfg_machines_all:
+        need_drive = False
+        for _m in cfg_machines_all:
+            if not isinstance(_m, dict) or _m.get("keepaliveOnly"):
+                continue
+            _m_mod = _m.get("selectedModel") or {}
+            _has_mod = isinstance(_m_mod, dict) and bool(_m_mod.get("file") or _m_mod.get("assets") or _m_mod.get("id"))
+            _src = str(_m_mod.get("source") or "").lower()
+            _pure_hf = (_src == "hf") and not bool(_m_mod.get("builtin")) and str(_m_mod.get("drive_status") or "") != "hit"
+            _m_cache = bool(_m.get("autoCacheDrive", auto_cache))
+            if _m_cache or (_has_mod and not _pure_hf):
+                need_drive = True
+                break
+    else:
+        has_selected_model = isinstance(model_obj, dict) and bool(model_obj.get("file") or model_obj.get("assets"))
+        model_source = str(model_obj.get("source") or "").lower()
+        model_is_builtin = bool(model_obj.get("builtin"))
+        model_drive_hit = str(model_obj.get("drive_status") or "") == "hit"
+        is_pure_hf = (model_source == "hf") and not model_is_builtin and not model_drive_hit
+        need_drive = auto_cache or (has_selected_model and not is_pure_hf)
 
     drive_avail = bool((drive_scan or {}).get("available"))
     drive_stale = bool((drive_scan or {}).get("stale"))
@@ -2698,15 +3449,24 @@ def evaluate_preflight_gate(cfg, auth_health, usage, drive_scan, vps_tunnel, mod
     if not drive_ok:
         blockers.append(f"云盘未通过：{drive_detail}")
 
-    # 3. 模型与显卡严格匹配（必检）
-    match_valid = bool((model_match or {}).get("valid"))
-    pool = (model_match or {}).get("gpu_pool") or []
-    match_ok = match_valid and len(pool) > 0
-    if match_ok:
-        match_detail = f"已匹配 {len(pool)} 张兼容显卡（严格不降级）"
+    # 3. 模型与显卡严格匹配（必检；若配置了多台异构机器清单则逐台校验）
+    cfg_machines = (cfg or {}).get("machines") if isinstance((cfg or {}).get("machines"), list) else []
+    if cfg_machines and (len(cfg_machines) >= 2 or any(m.get("keepaliveOnly") for m in cfg_machines)):
+        m_ok, m_errs, _ = evaluate_machines_config(cfg_machines, drive_files_map, strict=False, verify_remote_hf=False)
+        match_ok = m_ok
+        if match_ok:
+            match_detail = f"已就绪 {len(cfg_machines)} 台异构机器任务（统一网关按 model 自动路由）"
+        else:
+            match_detail = "；".join(m_errs)
     else:
-        errs = (model_match or {}).get("errors") or ["模型与所选显卡不兼容"]
-        match_detail = "；".join(errs)
+        match_valid = bool((model_match or {}).get("valid"))
+        pool = (model_match or {}).get("gpu_pool") or []
+        match_ok = match_valid and len(pool) > 0
+        if match_ok:
+            match_detail = f"已匹配 {len(pool)} 张兼容显卡（严格不降级）"
+        else:
+            errs = (model_match or {}).get("errors") or ["模型与所选显卡不兼容"]
+            match_detail = "；".join(errs)
     checks.append({
         "id": "model_gpu",
         "label": "模型与显卡匹配",
@@ -2921,7 +3681,10 @@ def start_window_with_config(cfg):
     gpu_pool = list(frozen_plan.get("gpuPool") or cfg.get("gpuPool") or ["g4", "a100"])
     mode_map = {"both": "auto", "g4": "g4", "a100": "a100"}
     mode = mode_map.get(cfg.get("mode", "both"), "pool")
-    target_machines = clamp_int(cfg.get("targetMachines", 1), 1, 3, 1)
+    frozen_machines = frozen_plan.get("machines") if isinstance(frozen_plan.get("machines"), list) else []
+    target_machines = len(frozen_machines) if frozen_machines else clamp_int(cfg.get("targetMachines", 1), 1, 3, 1)
+    if target_machines >= 2:
+        ensure_unified_gateway(force_start=True)
 
     env = os.environ.copy()
     env["DRIVE_MODELS_DIR"] = model_catalog._drive_models_dir(PRIVATE_DIR)
@@ -3044,7 +3807,7 @@ def maybe_trigger_auto_start(now_dt=None):
 
         pid, _ = get_running_process()
         ext = get_external_runtime()
-        if pid or is_stopping() or (ext.get("available") and ext.get("active")):
+        if pid or list_active_slot_workers() or is_stopping() or (ext.get("available") and ext.get("active")):
             PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
             marker_path.write_text(trigger_key + "\n", encoding="utf-8")
             AUTO_START_STATE["last_triggered"] = trigger_key
@@ -3120,8 +3883,120 @@ def _auto_start_daemon():
         time.sleep(15)
 
 
-def adopt_orphan_session(endpoint, start_deploy=False):
-    """认领云端未登记的孤儿会话 [?] 到本地 StateStore，带并发锁、Endpoint 去重与规格精确映射。"""
+def _infer_gpu_slug_from_item(item):
+    """根据云端会话名称、硬件型号与内存规格推断标准 gpu_slug（g4/h100/a100/a100_std/l4/t4）。"""
+    name_low = str((item or {}).get("name") or "").strip().lower()
+    hw_low = str((item or {}).get("hardware") or "").strip().lower()
+    shape_up = str((item or {}).get("shape") or "").strip().upper()
+    slug = re.sub(r"-ninfer(?:-\d+)?$", "", name_low)
+    if slug in model_catalog.GPU_BY_ID:
+        return slug
+    if "h100" in hw_low:
+        return "h100"
+    if "a100" in hw_low:
+        if "std" in name_low or (shape_up and "HIGH" not in shape_up):
+            return "a100_std"
+        return "a100"
+    if "l4" in hw_low:
+        return "l4"
+    if "t4" in hw_low:
+        return "t4"
+    if "g4" in hw_low:
+        return "g4"
+    return "g4"
+
+
+def start_session_keepalive(sess_name, cfg=None):
+    """为单个已纳管会话独立启动双保险真保活（绝不重装或触动机器内现有服务）。"""
+    sess = str(sess_name or "").strip()
+    if not sess or not SESSION_NAME_RE.match(sess):
+        return False, "会话名称格式无效"
+    if is_keepalive_running(sess):
+        return True, f"会话「{sess}」的防回收保活已在运行中"
+    ka_script = ROOT / "scripts" / "ninfer" / "keepalive.sh"
+    if not ka_script.is_file():
+        return False, "缺少保活脚本 scripts/ninfer/keepalive.sh"
+    cfg = cfg or load_config()
+    interval = clamp_int(cfg.get("interval", 120), 10, 1800, 120)
+    env = os.environ.copy()
+    env["KEEPALIVE_MODE"] = "readonly" if str(cfg.get("keepaliveMode", "dual")).lower() == "readonly" else "dual"
+    env["KEEPALIVE_TORCH_ENABLED"] = "true" if cfg.get("keepaliveTorchEnabled", True) else "false"
+    env["KEEPALIVE_TORCH_INTERVAL"] = str(clamp_int(cfg.get("keepaliveTorchInterval", 300), 60, 1800, 300))
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.Popen(
+            ["bash", str(ka_script), sess, str(interval)],
+            cwd=str(ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"启动独立保活失败：{exc}"
+    _append_window_log(f"已为已有实例「{sess}」独立开启防回收保活（模式 {env['KEEPALIVE_MODE']}，每 {interval}s，不改动机器现有服务）")
+    return True, f"已为「{sess}」开启双保险防回收保活（每 {interval}s 巡检，不动现有服务）"
+
+
+def stop_session_keepalive(sess_name):
+    """温和停止单个会话的独立保活进程并清理 PID 文件。"""
+    sess = str(sess_name or "").strip()
+    if not sess or not SESSION_NAME_RE.match(sess):
+        return False
+    pid_path = PRIVATE_DIR / f"keepalive-{sess}.pid"
+    stopped = False
+    if pid_path.is_file():
+        try:
+            kp = int(pid_path.read_text(encoding="utf-8").strip())
+            if kp > 1 and _pid_cmdline_matches(kp, ("keepalive.sh", "bash")):
+                try:
+                    os.killpg(os.getpgid(kp), signal.SIGTERM)
+                    stopped = True
+                except OSError:
+                    try:
+                        os.kill(kp, signal.SIGTERM)
+                        stopped = True
+                    except OSError:
+                        pass
+        except (OSError, ValueError):
+            pass
+        try:
+            pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return stopped
+
+
+def stop_local_forward_pid(session_name):
+    """安全停止指定会话对应的本机 SSH 端口转发进程并清理 PID 文件。"""
+    sess = str(session_name or "").strip()
+    if not sess or not SESSION_NAME_RE.match(sess):
+        return False
+    fwd_path = PRIVATE_DIR / f"local-forward-{sess}.pid"
+    if not fwd_path.is_file():
+        return False
+    stopped = False
+    try:
+        fp = int(fwd_path.read_text(encoding="utf-8").strip())
+        if fp > 1 and _pid_cmdline_matches(fp, ("ssh", "colab")):
+            try:
+                os.kill(fp, signal.SIGTERM)
+                stopped = True
+            except OSError:
+                pass
+    except (OSError, ValueError):
+        pass
+    try:
+        fwd_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return stopped
+
+
+def adopt_orphan_session(endpoint, start_deploy=False, start_keepalive=False):
+    """认领云端未登记的孤儿会话 [?] 到本地 StateStore，带并发锁、Endpoint 去重与规格精确映射，并支持仅纳管保活或复用部署。"""
     ep = str(endpoint or "").strip()
     if not ep or not ENDPOINT_ID_RE.fullmatch(ep):
         return {"ok": False, "msg": "无效的云端实例 Endpoint ID"}
@@ -3195,17 +4070,22 @@ def adopt_orphan_session(endpoint, start_deploy=False):
         _append_window_log(f"已认领云端孤儿实例 {ep}（{acc}/{shape_str}）为受控会话「{sess_name}」")
 
     deploy_msg = ""
-    if start_deploy:
+    if start_keepalive:
+        ok_ka, msg_ka = start_session_keepalive(sess_name, load_config())
+        deploy_msg = f"；{msg_ka}" if ok_ka else f"；认领成功但开启保活失败：{msg_ka}"
+    elif start_deploy:
         pid, _ = get_running_process()
         ext = get_external_runtime()
-        if pid or is_stopping() or (ext.get("available") and ext.get("active")):
+        if pid or list_active_slot_workers() or is_stopping() or (ext.get("available") and ext.get("active")):
             deploy_msg = "；当前已有调度运行或停止中，已跳过自动启动窗口"
         else:
             cfg = load_config()
-            if slug not in (cfg.get("gpuPool") or []):
-                deploy_msg = f"；该实例机型（{slug.upper()}）不在当前所选机型池内，请在面板切换兼容模型后点「重新部署」"
+            if not cfg.get("selectedModel"):
+                deploy_msg = "；已先完成纳管，请先在下方选好模型后再点击「复用部署」"
+            elif slug not in (cfg.get("gpuPool") or []):
+                deploy_msg = f"；该实例机型（{slug.upper()}）不在当前所选机型池内，请在面板切换兼容模型后点「复用部署」"
             elif not DIAG_LOCK.acquire(blocking=False):
-                deploy_msg = "；当前存在并发自检/启动任务，请稍后手动点击「重新部署」"
+                deploy_msg = "；当前存在并发自检/启动任务，请稍后手动点击「复用部署」"
             else:
                 try:
                     ok_s, msg_s = start_window_with_config(cfg)
@@ -3219,8 +4099,64 @@ def adopt_orphan_session(endpoint, start_deploy=False):
         "endpoint": ep,
         "hardware": acc,
         "slug": slug,
-        "msg": f"已成功认领孤儿实例为「{sess_name}」{deploy_msg}",
+        "msg": f"已接管云端实例为受控会话「{sess_name}」{deploy_msg}",
     }
+
+
+def stop_single_instance(session_name="", endpoint=""):
+    """精准释放单台云端实例（支持受控会话名或孤儿 Endpoint ID），不影响账号内其他机器。"""
+    sess = str(session_name or "").strip()
+    ep = str(endpoint or "").strip()
+    if sess:
+        if not SESSION_NAME_RE.match(sess):
+            return {"ok": False, "msg": "会话名称格式无效"}
+        target = sess
+        label = f"受控会话「{sess}」"
+    elif ep:
+        if not ENDPOINT_ID_RE.fullmatch(ep):
+            return {"ok": False, "msg": "无效的云端实例 Endpoint ID"}
+        target = ep
+        label = f"未纳管实例 {ep}"
+    else:
+        return {"ok": False, "msg": "请指定要释放的会话名或 Endpoint ID"}
+
+    if sess:
+        # 若有独立槽位正在托管该会话，先停止对应 slot_worker，防止 45s 后被自动重抢
+        for sid in (1, 2, 3):
+            st_p = PRIVATE_DIR / f"slot-{sid}.status.json"
+            if not st_p.is_file():
+                continue
+            try:
+                sd = json.loads(st_p.read_text(encoding="utf-8"))
+                if isinstance(sd, dict) and str(sd.get("session") or "").strip() == sess:
+                    if get_slot_worker_pid(sid):
+                        stop_independent_slot(sid)
+            except Exception:
+                pass
+        stop_session_keepalive(sess)
+        stop_local_forward_pid(sess)
+    try:
+        proc = subprocess.run(
+            ["colab", "stop", "-s", target],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=35,
+        )
+        out = ((proc.stdout or "") + " " + (proc.stderr or "")).strip()
+        ok = (proc.returncode == 0) or ("not found" in out.lower())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "msg": f"释放 {label} 失败（{type(exc).__name__}）"}
+
+    after = get_cloud_sessions(force=True)
+    still_there = any(
+        (sess and it.get("name") == sess) or (ep and it.get("endpoint") == ep)
+        for it in (after.get("items") or [])
+    )
+    if ok and not still_there:
+        _append_window_log(f"已单独释放云端实例：{target}")
+        return {"ok": True, "msg": f"已单独释放 {label}，该实例计费已停止"}
+    return {"ok": False, "msg": f"释放指令已发送但复查仍未确认（{out[:120] or '请刷新检查'}）"}
 
 
 def stop_orphan_session(endpoint):
@@ -3254,7 +4190,60 @@ def stop_orphan_session(endpoint):
 
 
 def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, keepalive_info, phase_raw="", pos=0, deploy_substage=""):
-    """构建统一的多机集群槽位视图（targetMachines >= 2 读取 cluster-slots.json，单机自动合成 1 槽视图）。"""
+    """构建统一的多机集群槽位视图（优先聚合独立单槽 slot-*.status.json，其次兼容 cluster-slots.json 与单机视图）。"""
+    active_workers = list_active_slot_workers()
+    indep_slots = []
+    has_indep_files = False
+    for sid in (1, 2, 3):
+        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+        wpid = active_workers.get(sid)
+        if st_path.is_file() or wpid:
+            has_indep_files = True
+            sdata = {}
+            if st_path.is_file():
+                try:
+                    sdata = json.loads(st_path.read_text(encoding="utf-8"))
+                except Exception:
+                    sdata = {}
+            if not isinstance(sdata, dict):
+                sdata = {}
+            item = dict(sdata)
+            item["slot_id"] = sid
+            item["running"] = bool(wpid)
+            item["pid"] = wpid or 0
+            item["paused"] = (PRIVATE_DIR / f"slot-{sid}.paused").is_file()
+            if not wpid and item.get("state") in ("online", "acquiring", "deploying", "paused", "quota_cap"):
+                item["state"] = "stopped"
+                item["session"] = ""
+            sn = str(item.get("session") or "")
+            if sn and sn != "?":
+                item["keepalive"] = parse_keepalive_info(sn, wpid or pid, cfg)
+                dlog = item.get("deploy_log")
+                if item.get("state") == "deploying" and dlog:
+                    item["deploy_substage"] = detect_deploy_substage(
+                        sn,
+                        min_mtime=item.get("acquired_at") or 0,
+                        allow_completed=False,
+                        log_override=dlog,
+                    )
+            else:
+                item["keepalive"] = None
+            indep_slots.append(item)
+
+    if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused") for x in indep_slots)):
+        cfg_n = len(cfg.get("machines") or []) if isinstance(cfg.get("machines"), list) and cfg.get("machines") else int(cfg.get("targetMachines") or 1)
+        total_n = max(cfg_n, max((x["slot_id"] for x in indep_slots), default=1))
+        return {
+            "mode": "independent_slots",
+            "target_machines": total_n,
+            "active_slot_ids": sorted(active_workers.keys()),
+            "online_count": sum(1 for x in indep_slots if x.get("state") == "online"),
+            "deploying_count": sum(1 for x in indep_slots if x.get("state") == "deploying"),
+            "acquiring_count": sum(1 for x in indep_slots if x.get("state") in ("acquiring", "paused")),
+            "quota_cap_count": sum(1 for x in indep_slots if x.get("state") == "quota_cap"),
+            "slots": indep_slots,
+        }
+
     target_n = int(
         (runtime_meta or {}).get("target_machines")
         or ((runtime_meta or {}).get("active_policy") or {}).get("targetMachines")
@@ -4403,28 +5392,70 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 cfg.pop("gpuPool", None)
                 if "selectedModel" not in patch:
                     cfg.pop("selectedModel", None)
-            has_custom_model = "selectedModel" in patch and patch.get("selectedModel") is not None
+            # 当旧配置含 machines 但调用方仅 patch 顶层字段（未传 machines）时，同步更新首台机器避免被 normalize_config 静默吞掉
+            if "machines" not in patch and isinstance(cfg.get("machines"), list) and cfg["machines"]:
+                m0 = dict(cfg["machines"][0])
+                if "gpuPool" in patch and isinstance(patch["gpuPool"], list):
+                    m0["gpuPool"] = list(patch["gpuPool"])
+                if "selectedModel" in patch:
+                    m0["selectedModel"] = patch["selectedModel"]
+                if "autoCacheDrive" in patch:
+                    m0["autoCacheDrive"] = bool(patch["autoCacheDrive"])
+                cfg["machines"] = [m0] + list(cfg["machines"][1:])
+            has_custom_model = (
+                ("selectedModel" in patch and patch.get("selectedModel") is not None)
+                or ("machines" in patch and isinstance(patch.get("machines"), list) and bool(patch["machines"]))
+            )
             cfg.update(patch)
             try:
                 candidate = normalize_config(cfg)
                 drive_files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
                 drive_map = {f["name"]: f for f in drive_files}
-                raw_selected = patch.get("selectedModel") if has_custom_model else candidate.get("selectedModel")
-                if raw_selected is not None:
-                    match = model_catalog.evaluate_strict_match(
-                        raw_selected,
-                        candidate.get("gpuPool"),
-                        drive_files_by_name=drive_map,
-                        strict=True,
-                        verify_remote_hf=has_custom_model,
+                cfg_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
+                if cfg_machines and (len(cfg_machines) >= 2 or any(m.get("keepaliveOnly") for m in cfg_machines)):
+                    all_ok, m_errs, norm_machines = evaluate_machines_config(
+                        cfg_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
                     )
+                    if not all_ok:
+                        self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
+                        return
+                    candidate["machines"] = [
+                        {
+                            "slot_id": nm["slot_id"],
+                            "label": nm["label"],
+                            "gpuPool": nm["gpuPool"],
+                            "selectedModel": nm["selectedModel"],
+                            "keepaliveOnly": nm["keepaliveOnly"],
+                            "autoCacheDrive": nm["autoCacheDrive"],
+                        }
+                        for nm in norm_machines
+                    ]
+                    candidate["targetMachines"] = len(candidate["machines"])
+                    match = (norm_machines[0].get("match") if norm_machines else None) or model_catalog.evaluate_strict_match(
+                        candidate.get("selectedModel"), candidate.get("gpuPool"), drive_files_by_name=drive_map, strict=False
+                    )
+                    raw_selected = None
                 else:
-                    match = model_catalog.evaluate_strict_match(
-                        None,
-                        candidate.get("gpuPool"),
-                        drive_files_by_name=drive_map,
-                        strict=False,
+                    raw_selected = (
+                        patch.get("selectedModel")
+                        if ("selectedModel" in patch and patch.get("selectedModel") is not None)
+                        else candidate.get("selectedModel")
                     )
+                    if raw_selected is not None:
+                        match = model_catalog.evaluate_strict_match(
+                            raw_selected,
+                            candidate.get("gpuPool"),
+                            drive_files_by_name=drive_map,
+                            strict=True,
+                            verify_remote_hf=has_custom_model,
+                        )
+                    else:
+                        match = model_catalog.evaluate_strict_match(
+                            None,
+                            candidate.get("gpuPool"),
+                            drive_files_by_name=drive_map,
+                            strict=False,
+                        )
             except ValueError as exc:
                 self.send_json({"ok": False, "msg": str(exc)}, status=400)
                 return
@@ -4436,6 +5467,8 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 }, status=400)
                 return
             candidate["selectedModel"] = match["model"]
+            if isinstance(candidate.get("machines"), list) and len(candidate["machines"]) == 1 and not candidate["machines"][0].get("keepaliveOnly"):
+                candidate["machines"][0]["selectedModel"] = match["model"]
             saved = save_config(candidate)
             self.send_json({"ok": True, "msg": "策略配置已成功持久化", "config": saved, "match": match})
             return
@@ -4510,6 +5543,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 if pid:
                     self.send_json({"ok": False, "msg": f"调度进程已在运行 (PID: {pid})"})
                     return
+                active_indep_start = list_active_slot_workers()
+                if active_indep_start:
+                    ids_txt = "、".join(f"#{k}" for k in sorted(active_indep_start))
+                    self.send_json({"ok": False, "msg": f"独立单槽机器（{ids_txt}）正在运行，请直接在「多机任务编排」单台启停或先全部停止"}, status=409)
+                    return
                 if is_stopping():
                     self.send_json({"ok": False, "msg": "上一轮停止仍在收尾，请等待确认完成后再启动"})
                     return
@@ -4546,20 +5584,43 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     cfg.update(patch)
                     try:
                         candidate = normalize_config(cfg)
-                        match = model_catalog.evaluate_strict_match(
-                            patch.get("selectedModel") if has_custom_model else candidate.get("selectedModel"),
-                            candidate.get("gpuPool"),
-                            drive_files_by_name=drive_map,
-                            strict=True,
-                            verify_remote_hf=has_custom_model,
-                        )
+                        cand_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
+                        if cand_machines and (len(cand_machines) >= 2 or any(m.get("keepaliveOnly") for m in cand_machines)):
+                            m_ok, m_errs, norm_ms = evaluate_machines_config(
+                                cand_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
+                            )
+                            if not m_ok:
+                                self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
+                                return
+                            candidate["machines"] = [
+                                {
+                                    "slot_id": nm["slot_id"],
+                                    "label": nm["label"],
+                                    "gpuPool": nm["gpuPool"],
+                                    "selectedModel": nm["selectedModel"],
+                                    "keepaliveOnly": nm["keepaliveOnly"],
+                                    "autoCacheDrive": nm["autoCacheDrive"],
+                                }
+                                for nm in norm_ms
+                            ]
+                            match = (norm_ms[0].get("match") if norm_ms else None) or model_catalog.evaluate_strict_match(
+                                candidate.get("selectedModel"), candidate.get("gpuPool"), drive_files_by_name=drive_map, strict=False
+                            )
+                        else:
+                            match = model_catalog.evaluate_strict_match(
+                                patch.get("selectedModel") if has_custom_model else candidate.get("selectedModel"),
+                                candidate.get("gpuPool"),
+                                drive_files_by_name=drive_map,
+                                strict=True,
+                                verify_remote_hf=has_custom_model,
+                            )
+                            if not match["valid"]:
+                                self.send_json({"ok": False, "msg": "；".join(match["errors"]), "match": match}, status=400)
+                                return
+                            candidate["selectedModel"] = match["model"]
                     except ValueError as exc:
                         self.send_json({"ok": False, "msg": str(exc)}, status=400)
                         return
-                    if not match["valid"]:
-                        self.send_json({"ok": False, "msg": "；".join(match["errors"]), "match": match}, status=400)
-                        return
-                    candidate["selectedModel"] = match["model"]
                     cfg = save_config(candidate)
                 else:
                     match = model_catalog.evaluate_strict_match(
@@ -4606,6 +5667,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 if is_stopping():
                     self.send_json({"ok": False, "msg": "上一轮停止仍在收尾，请等待确认完成后再保存并重启"})
                     return
+                active_indep_restart = list_active_slot_workers()
+                if active_indep_restart:
+                    ids_txt = "、".join(f"#{k}" for k in sorted(active_indep_restart))
+                    self.send_json({"ok": False, "msg": f"独立单槽机器（{ids_txt}）正在运行，请直接在「多机任务编排」单台控制或先全部停止后再全局重启"}, status=409)
+                    return
                 external = get_external_runtime()
                 if external["available"] and external["active"]:
                     self.send_json({
@@ -4631,20 +5697,45 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     candidate = normalize_config(cfg)
                     drive_scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=False)
                     drive_files = drive_scan.get("files") or []
-                    match = model_catalog.evaluate_strict_match(
-                        patch.get("selectedModel") if has_custom_model else candidate.get("selectedModel"),
-                        candidate.get("gpuPool"),
-                        drive_files_by_name={f["name"]: f for f in drive_files},
-                        strict=True,
-                        verify_remote_hf=has_custom_model,
-                    )
+                    drive_map = {f["name"]: f for f in drive_files}
+                    cand_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
+                    if cand_machines and (len(cand_machines) >= 2 or any(m.get("keepaliveOnly") for m in cand_machines)):
+                        m_ok, m_errs, norm_ms = evaluate_machines_config(
+                            cand_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
+                        )
+                        if not m_ok:
+                            self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
+                            return
+                        candidate["machines"] = [
+                            {
+                                "slot_id": nm["slot_id"],
+                                "label": nm["label"],
+                                "gpuPool": nm["gpuPool"],
+                                "selectedModel": nm["selectedModel"],
+                                "keepaliveOnly": nm["keepaliveOnly"],
+                                "autoCacheDrive": nm["autoCacheDrive"],
+                            }
+                            for nm in norm_ms
+                        ]
+                        candidate["targetMachines"] = len(candidate["machines"])
+                        match = (norm_ms[0].get("match") if norm_ms else None) or model_catalog.evaluate_strict_match(
+                            candidate.get("selectedModel"), candidate.get("gpuPool"), drive_files_by_name=drive_map, strict=False
+                        )
+                    else:
+                        match = model_catalog.evaluate_strict_match(
+                            patch.get("selectedModel") if has_custom_model else candidate.get("selectedModel"),
+                            candidate.get("gpuPool"),
+                            drive_files_by_name=drive_map,
+                            strict=True,
+                            verify_remote_hf=has_custom_model,
+                        )
+                        if not match["valid"]:
+                            self.send_json({"ok": False, "msg": "；".join(match["errors"]), "match": match}, status=400)
+                            return
+                        candidate["selectedModel"] = match["model"]
                 except ValueError as exc:
                     self.send_json({"ok": False, "msg": str(exc)}, status=400)
                     return
-                if not match["valid"]:
-                    self.send_json({"ok": False, "msg": "；".join(match["errors"]), "match": match}, status=400)
-                    return
-                candidate["selectedModel"] = match["model"]
                 cfg = save_config(candidate)
                 cloud_now = get_cloud_sessions(force=False)
                 usage_now = get_colab_usage(force=False)
@@ -4714,8 +5805,12 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 session_info = get_cloud_sessions(force=pid is None)
                 status_line = read_status_line()
                 has_machine = session_info["known"] and bool(session_info["items"])
+                active_indep = list_active_slot_workers()
+                if active_indep:
+                    stop_all_independent_slots()
                 needs_release = (
                     pid is not None
+                    or bool(active_indep)
                     or WINNER_FILE.exists()
                     or has_machine
                     or status_line.startswith("STOP_PENDING")
@@ -4788,27 +5883,24 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 session_info = get_cloud_sessions(force=True)
                 managed_list = [it for it in (session_info.get("items") or []) if not it.get("orphaned")]
                 if not session_info["known"] or not managed_list:
-                    self.send_json({"ok": False, "msg": "未检测到受控在线机器（若存在未登记孤儿机请先点「一键认领并部署」）"})
+                    self.send_json({"ok": False, "msg": "未检测到受控在线机器（请先在「云端已有实例」中接管该机器后再复用部署）"})
                     return
-                target = managed_list[0]
+                req_sess = str(data.get("session") or "").strip()
+                if req_sess:
+                    if not SESSION_NAME_RE.match(req_sess):
+                        self.send_json({"ok": False, "msg": "指定的会话名称格式异常"}, status=400)
+                        return
+                    target = next((it for it in managed_list if it.get("name") == req_sess), None)
+                    if not target:
+                        self.send_json({"ok": False, "msg": f"未找到受控在线会话「{req_sess}」，请先刷新实例列表"}, status=404)
+                        return
+                else:
+                    target = managed_list[0]
                 sess_name = target["name"]
                 if not SESSION_NAME_RE.match(sess_name):
                     self.send_json({"ok": False, "msg": "在线会话名称格式异常"}, status=400)
                     return
-                hw = target["hardware"].lower()
-                sess_low = sess_name.lower()
-                slug = re.sub(r"-ninfer(?:-\d+)?$", "", sess_low)
-                if slug not in model_catalog.GPU_BY_ID:
-                    if "h100" in hw:
-                        slug = "h100"
-                    elif "a100" in hw:
-                        slug = "a100_std" if "std" in sess_low else "a100"
-                    elif "l4" in hw:
-                        slug = "l4"
-                    elif "t4" in hw:
-                        slug = "t4"
-                    else:
-                        slug = "g4"
+                slug = _infer_gpu_slug_from_item(target)
                 unified_script = ROOT / "scripts" / "ninfer" / "deploy-unified.sh"
                 cfg = load_config()
                 spec_path_env = ""
@@ -4894,7 +5986,15 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             if not session_info["known"] or not managed_list:
                 self.send_json({"ok": False, "msg": "未检测到受控在线机器，无法重启内核守护"})
                 return
-            sess_name = managed_list[0]["name"]
+            req_sess = str(data.get("session") or "").strip()
+            if req_sess:
+                target = next((it for it in managed_list if it.get("name") == req_sess), None)
+                if not target:
+                    self.send_json({"ok": False, "msg": f"未找到受控在线会话「{req_sess}」"}, status=404)
+                    return
+                sess_name = target["name"]
+            else:
+                sess_name = managed_list[0]["name"]
             if not SESSION_NAME_RE.match(sess_name):
                 self.send_json({"ok": False, "msg": "会话名称格式异常"})
                 return
@@ -4918,8 +6018,130 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         if action == "adopt_orphan":
             ep = str(data.get("endpoint") or "").strip()
-            start_deploy = bool(data.get("start_deploy", True))
-            result = adopt_orphan_session(ep, start_deploy=start_deploy)
+            start_deploy = bool(data.get("start_deploy", False))
+            start_keepalive = bool(data.get("start_keepalive", False))
+            result = adopt_orphan_session(ep, start_deploy=start_deploy, start_keepalive=start_keepalive)
+            self.send_json(result, status=200 if result.get("ok") else 400)
+            return
+
+        if action == "start_keepalive":
+            req_sess = str(data.get("session") or "").strip()
+            session_info = get_cloud_sessions(force=False)
+            managed_list = [it for it in (session_info.get("items") or []) if not it.get("orphaned")]
+            if not req_sess and managed_list:
+                req_sess = managed_list[0]["name"]
+            if not req_sess or not SESSION_NAME_RE.match(req_sess):
+                self.send_json({"ok": False, "msg": "未找到可开启保活的受控会话，请先接管该实例"}, status=400)
+                return
+            if session_info.get("known") and not any(it.get("name") == req_sess for it in managed_list):
+                self.send_json({"ok": False, "msg": f"未找到受控在线会话「{req_sess}」，请先刷新实例列表"}, status=404)
+                return
+            ok_ka, msg_ka = start_session_keepalive(req_sess, load_config())
+            self.send_json({"ok": ok_ka, "session": req_sess, "msg": msg_ka}, status=200 if ok_ka else 400)
+            return
+
+        if action == "stop_keepalive":
+            req_sess = str(data.get("session") or "").strip()
+            if not req_sess or not SESSION_NAME_RE.match(req_sess):
+                self.send_json({"ok": False, "msg": "无效的会话名"}, status=400)
+                return
+            stopped = stop_session_keepalive(req_sess)
+            self.send_json({"ok": True, "stopped": stopped, "msg": f"已停止「{req_sess}」的保活守护" if stopped else f"「{req_sess}」当前未运行独立保活"})
+            return
+
+        if action == "start_slot":
+            sid = clamp_int(data.get("slot_id"), 1, 3, 0)
+            cfg = load_config()
+            candidate_cfg = cfg
+            if isinstance(data.get("config"), dict):
+                merged = dict(cfg)
+                merged.update(data["config"])
+                try:
+                    candidate_cfg = normalize_config(merged)
+                except ValueError as exc:
+                    self.send_json({"ok": False, "slot_id": sid, "msg": str(exc)}, status=400)
+                    return
+            slot_override = data.get("slot_config") if isinstance(data.get("slot_config"), dict) else None
+            try:
+                ok, msg, st_code = start_independent_slot(sid, candidate_cfg, slot_override=slot_override, request_host=self._get_request_host())
+            except ValueError as exc:
+                self.send_json({"ok": False, "slot_id": sid, "msg": str(exc)}, status=400)
+                return
+            if ok and isinstance(data.get("config"), dict):
+                save_config(candidate_cfg)
+            self.send_json({"ok": ok, "slot_id": sid, "msg": msg}, status=st_code)
+            return
+
+        if action == "start_slots":
+            cfg = load_config()
+            candidate_cfg = cfg
+            if isinstance(data.get("config"), dict):
+                merged = dict(cfg)
+                merged.update(data["config"])
+                try:
+                    candidate_cfg = normalize_config(merged)
+                except ValueError as exc:
+                    self.send_json({"ok": False, "msg": str(exc)}, status=400)
+                    return
+            raw_ids = data.get("slot_ids")
+            if isinstance(raw_ids, list) and raw_ids:
+                target_ids = [clamp_int(x, 1, 3, 0) for x in raw_ids]
+                target_ids = [x for x in dict.fromkeys(target_ids) if x > 0]
+            else:
+                ms = candidate_cfg.get("machines") if isinstance(candidate_cfg.get("machines"), list) and candidate_cfg.get("machines") else [{"slot_id": 1}]
+                target_ids = [int(m.get("slot_id") or (i + 1)) for i, m in enumerate(ms[:3])]
+            started = []
+            skipped = []
+            errors = []
+            for sid in target_ids:
+                if get_slot_worker_pid(sid):
+                    skipped.append(sid)
+                    continue
+                try:
+                    ok, msg, _ = start_independent_slot(sid, candidate_cfg, request_host=self._get_request_host())
+                except ValueError as exc:
+                    ok, msg = False, str(exc)
+                if ok:
+                    started.append(sid)
+                else:
+                    errors.append(f"机器 #{sid}：{msg}")
+            if started and isinstance(data.get("config"), dict):
+                save_config(candidate_cfg)
+            if not started and errors:
+                self.send_json({"ok": False, "started": started, "skipped": skipped, "errors": errors, "msg": "；".join(errors)}, status=400)
+                return
+            summary_parts = []
+            if started:
+                summary_parts.append(f"已同时启动 {len(started)} 台机器（#{'、#'.join(str(x) for x in started)}）")
+            if skipped:
+                summary_parts.append(f"已略过运行中的 #{'、#'.join(str(x) for x in skipped)}")
+            if errors:
+                summary_parts.append(f"部分未启动：{'；'.join(errors)}")
+            self.send_json({
+                "ok": True,
+                "started": started,
+                "skipped": skipped,
+                "errors": errors,
+                "msg": "；".join(summary_parts) or "所有目标机器均已在运行中",
+            })
+            return
+
+        if action == "stop_slot":
+            sid = clamp_int(data.get("slot_id"), 1, 3, 0)
+            result = stop_independent_slot(sid)
+            self.send_json(result, status=200 if result.get("ok") else 400)
+            return
+
+        if action in ("pause_slot", "resume_slot"):
+            sid = clamp_int(data.get("slot_id"), 1, 3, 0)
+            result = pause_independent_slot(sid, paused=(action == "pause_slot"))
+            self.send_json(result, status=200 if result.get("ok") else 400)
+            return
+
+        if action == "stop_instance":
+            sess = str(data.get("session") or "").strip()
+            ep = str(data.get("endpoint") or "").strip()
+            result = stop_single_instance(session_name=sess, endpoint=ep)
             self.send_json(result, status=200 if result.get("ok") else 400)
             return
 
@@ -5108,6 +6330,9 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_api_status(self):
         pid, is_paused = get_running_process()
+        active_slot_workers = list_active_slot_workers()
+        has_indep_running = bool(active_slot_workers)
+        effective_running = bool(pid) or has_indep_running
         cfg = load_config()
         status_line = read_status_line()
         status_head = status_line.split(None, 1)[0] if status_line else ""
@@ -5160,6 +6385,17 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         has_orphan_machine = bool(orphan_items)
         machine_names = [item["name"] for item in machine_items]
         managed_names = [item["name"] for item in managed_items]
+        # 为每台云端实例补齐机型规格与独立保活状态，供前端「云端已有实例」面板逐台展示与操作
+        for item in machine_items:
+            slug_i = _infer_gpu_slug_from_item(item)
+            gpu_meta = model_catalog.GPU_BY_ID.get(slug_i) or {}
+            item["gpu_slug"] = slug_i
+            item["gpu_short"] = gpu_meta.get("short") or str(item.get("hardware") or "GPU")
+            item["vram_gb"] = int(gpu_meta.get("vram_gb") or 0)
+            if not item.get("orphaned") and SESSION_NAME_RE.match(str(item.get("name") or "")):
+                item["keepalive"] = parse_keepalive_info(item["name"], pid, cfg)
+            else:
+                item["keepalive"] = {"status": "UNMANAGED", "process_running": False, "count": 0, "mode": "未纳管", "free_vram": ""}
         if has_existing_machine and cloud_known:
             machine_state = "online"
         elif cloud_known:
@@ -5242,28 +6478,30 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 break
 
         # 映射时间轴 7 大阶段索引 (0 ~ 6)
+        # 注意：未登记孤儿实例在未接管且调度未运行时不得推进为 pos=2，彻底杜绝误弹“已抢到 · 正在部署”横幅
+        has_managed_machine = bool(managed_items)
         pos = 0
         if stopping:
             pos = 6
         elif not pid:
             if status_head in ("STOPPED", "STOP_PENDING") or "已停止" in status_line:
                 pos = 6
-            elif has_existing_machine and public_health.get("ok"):
+            elif has_managed_machine and public_health.get("ok"):
                 pos = 5
-            elif has_existing_machine:
+            elif has_managed_machine:
                 pos = 2
             else:
                 pos = 0
         else:
-            if ("服务正常" in phase_raw or "健康" in phase_raw) or (has_existing_machine and public_health.get("ok")):
+            if ("服务正常" in phase_raw or "健康" in phase_raw) or (has_managed_machine and public_health.get("ok")):
                 pos = 5
-            elif ("回退重抢" in phase_raw or "抢卡" in phase_raw) and not has_existing_machine:
+            elif ("回退重抢" in phase_raw or "抢卡" in phase_raw) and not has_managed_machine:
                 pos = 1
             elif "守护" in phase_raw or "supervise" in phase_raw or "重启内核" in phase_raw:
                 pos = 4
             elif "部署" in phase_raw or "恢复" in phase_raw or "Drive" in phase_raw:
                 pos = 3
-            elif "已抢到" in phase_raw or session:
+            elif "已抢到" in phase_raw or (has_managed_machine and session):
                 pos = 2
             else:
                 pos = 1
@@ -5290,7 +6528,13 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             scheduler_status = "stopped"
 
         if has_existing_machine:
-            display_names = [item.get("display_name") or item["name"] for item in machine_items]
+            display_names = []
+            for item in machine_items:
+                if item.get("orphaned"):
+                    ep_tail = str(item.get("endpoint") or "")[-6:]
+                    display_names.append(item.get("display_name") or f"未纳管 {item.get('gpu_short') or item.get('hardware') or 'GPU'}{f'({ep_tail})' if ep_tail else ''}")
+                else:
+                    display_names.append(item.get("display_name") or item["name"])
             session_text = "、".join(display_names) or session
         elif cloud_known:
             session_text = "无活跃实例"
@@ -5301,6 +6545,15 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             pid, cfg, runtime_meta, machine_items, public_health, keepalive_info,
             phase_raw=phase_raw, pos=pos, deploy_substage=deploy_substage,
         )
+        if has_indep_running and not pid and not stopping:
+            scheduler_status = "running"
+            if cluster_info.get("online_count", 0) > 0:
+                pos = 5
+            elif cluster_info.get("deploying_count", 0) > 0:
+                pos = 3
+            else:
+                pos = 1
+            acquiring = bool(cluster_info.get("acquiring_count", 0) > 0)
 
         acquire_alert = build_acquire_alert(
             pid,
@@ -5344,8 +6597,9 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         )
 
         self.send_json({
-            "running": bool(pid),
-            "pid": pid,
+            "running": effective_running,
+            "pid": pid or (next(iter(active_slot_workers.values())) if active_slot_workers else None),
+            "active_slot_ids": sorted(active_slot_workers.keys()),
             "is_paused": is_paused,
             "session": session_text,
             "phase": phase,
@@ -5360,6 +6614,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "has_orphan_machine": has_orphan_machine,
             "orphan_items": orphan_items,
             "cluster": cluster_info,
+            "gateway": get_gateway_status(),
             "machines": {
                 "state": machine_state,
                 "known": cloud_known,
@@ -5724,10 +6979,16 @@ if __name__ == "__main__":
     ensure_ssh_keypair()
     with ReusableThreadingTCPServer((HOST, PORT), ConsoleHandler) as httpd:
         def _on_sigterm(_signum, _frame):
-            _graceful_shutdown_in_flight_acquirers()
-            threading.Thread(target=httpd.shutdown, daemon=True).start()
+            # 在独立后台线程执行网关关闭与主服务退出，避免在信号回调中直接争抢非重入锁自死锁
+            def _shutdown_all():
+                stop_unified_gateway()
+                _graceful_shutdown_in_flight_acquirers()
+                httpd.shutdown()
+
+            threading.Thread(target=_shutdown_all, daemon=True).start()
 
         signal.signal(signal.SIGTERM, _on_sigterm)
+        threading.Thread(target=ensure_unified_gateway, daemon=True).start()
         threading.Thread(target=fetch_status_probes, daemon=True).start()
         threading.Thread(target=model_catalog.scan_drive_files, args=(PRIVATE_DIR, True), daemon=True).start()
         threading.Thread(target=_auto_start_daemon, daemon=True).start()

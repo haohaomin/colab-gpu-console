@@ -346,7 +346,7 @@ cmd_start() {
   rmdir "$LOCKDIR" 2>/dev/null || true
 
   local target_machines="${TARGET_MACHINES:-1}"
-  [[ "$target_machines" =~ ^[1-3]$ ]] || target_machines=1
+  [[ "$target_machines" =~ ^[1-5]$ ]] || target_machines=1
 
   META_RUN_STARTED_AT="$(date +%s)"
   META_ACQUIRE_STARTED_AT="$META_RUN_STARTED_AT"
@@ -433,7 +433,7 @@ cmd_run() {
   fi
 
   # 目标台数 >= 2 时交由多槽位并发编排器运行（保持 PID 为 daily-window.sh _run，兼容全部启停与暂停信号）
-  if [[ "${META_TARGET_MACHINES:-1}" =~ ^[2-3]$ ]] && [ -f "$ROOT/scripts/ninfer/slot_orchestrator.py" ]; then
+  if [[ "${META_TARGET_MACHINES:-1}" =~ ^[2-5]$ ]] && [ -f "$ROOT/scripts/ninfer/slot_orchestrator.py" ]; then
     local orch_pid=""
     trap '[ -n "${orch_pid:-}" ] && kill -TERM "$orch_pid" 2>/dev/null || true; [ -n "${orch_pid:-}" ] && wait "$orch_pid" 2>/dev/null || true; rm -f "$PIDFILE"; exit 0' TERM INT
     note "常驻进程开始（多机模式，目标 ${META_TARGET_MACHINES} 台），pid $$"

@@ -3217,6 +3217,13 @@ class TestSetupCenterCleanInitAndDynamicEndpoint(ConsoleServerTestBase):
             "setupModal",
             "btnOpenSetup",
             "openSetupModal",
+            "updateSetupFormVisibility",
+            "setupColabBoundCard",
+            "setupDriveBoundCard",
+            "setupDriveCallbackPreview",
+            "https://console.cloud.google.com/apis/library/drive.googleapis.com",
+            "https://console.cloud.google.com/apis/credentials/consent",
+            "https://console.cloud.google.com/apis/credentials",
             "resolveDisplayEndpoint",
             "refreshSetupOnReturn",
             "/api/setup/status",
@@ -3342,6 +3349,720 @@ class TestSetupCenterCleanInitAndDynamicEndpoint(ConsoleServerTestBase):
         self.assertFalse(fin_obj["ok"])
         self.assertTrue(fin_obj["saved"])
         self.assertFalse(fin_obj["verified"])
+
+
+class TestCloudExistingInstancesPlanA(ConsoleServerTestBase):
+    """方案 A：云端已有机器精细管理（孤儿机去状态打架、仅接管保活不重装、定向复用部署、单台释放）。"""
+
+    def test_pure_orphan_keeps_pos_zero_and_enriches_machine_items(self):
+        """云端仅有未登记孤儿机时，status.pos 必须保持 0（绝不为 2 误弹绿色部署横幅），且每台补充 gpu_short 与 keepalive。"""
+        fake_probes = {
+            "cloud": {
+                "known": True,
+                "items": [
+                    {
+                        "name": "?",
+                        "orphaned": True,
+                        "endpoint": "m-s-orphan9988",
+                        "hardware": "NVIDIA RTX PRO 6000",
+                        "shape": "STANDARD",
+                    },
+                ],
+                "checked_at": "12:00:00",
+                "error": "",
+                "consecutive_failures": 0,
+            },
+            "usage": {"known": True, "balance": 1200.0, "rate": 11.9, "assignments": 1, "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "public_health": {"known": False, "ok": False, "code": 0, "url": "http://127.0.0.1:18080/health", "checked_at": "12:00:00", "error": ""},
+            "vps_tunnel": {"known": False, "ok": False, "host": "", "port": 7000, "latency_ms": 0.0, "checked_at": "12:00:00", "error": ""},
+        }
+        with mock.patch.object(server, "fetch_status_probes", return_value=fake_probes):
+            st, _, raw = self.request("GET", "/api/status")
+        self.assertEqual(st, 200)
+        d = json.loads(raw.decode("utf-8"))
+        self.assertEqual(d["pos"], 0, "纯未登记孤儿机绝不可把 pos 置为 2")
+        self.assertTrue(d["has_orphan_machine"])
+        self.assertEqual(len(d["machines"]["items"]), 1)
+        it = d["machines"]["items"][0]
+        self.assertEqual(it["gpu_slug"], "g4")
+        self.assertEqual(it["gpu_short"], "G4 96G")
+        self.assertEqual(it["vram_gb"], 96)
+        self.assertFalse(it["keepalive"]["process_running"])
+
+    def test_adopt_orphan_keepalive_only_and_start_stop_keepalive(self):
+        """接管孤儿机仅开启防回收保活（start_keepalive=True, start_deploy=False）不触发重装，并支持独立启停保活。"""
+        ka_script = self.root / "scripts" / "ninfer" / "keepalive.sh"
+        ka_script.parent.mkdir(parents=True, exist_ok=True)
+        ka_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+
+        fake_cloud = {
+            "known": True,
+            "items": [
+                {"name": "?", "orphaned": True, "endpoint": "m-s-adopt1234", "hardware": "G4", "shape": "STANDARD"},
+            ],
+            "names": [],
+            "error": "",
+        }
+        adopted_state = {}
+
+        class _FakeRpi:
+            token = "tok-fake"
+            url = "https://colab.example/proxy"
+
+            def expires_at(self):
+                return 9999999999
+
+        class _FakeAssign:
+            endpoint = "m-s-adopt1234"
+            accelerator = "G4"
+            machine_shape = "STANDARD"
+            variant = 1
+            runtime_proxy_info = _FakeRpi()
+
+        class _FakeStore:
+            def list(self):
+                return {}
+
+            def add(self, st_obj):
+                adopted_state[st_obj.name] = st_obj
+
+        class _FakeSessionState:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        fake_cli_state = mock.Mock(
+            client=mock.Mock(list_assignments=mock.Mock(return_value=[_FakeAssign()])),
+            store=_FakeStore(),
+        )
+        fake_common_mod = mock.Mock(state=fake_cli_state)
+        fake_state_mod = mock.Mock(SessionState=_FakeSessionState)
+
+        fake_popen_cmds = []
+
+        class _FakeProc:
+            pid = 45678
+
+        def _fake_popen(cmd, **kwargs):
+            fake_popen_cmds.append(cmd)
+            return _FakeProc()
+
+        with mock.patch.object(server, "get_cloud_sessions", return_value=fake_cloud), \
+             mock.patch.object(server, "_refresh_cloud_sessions", return_value=fake_cloud), \
+             mock.patch.object(server, "is_keepalive_running", return_value=False), \
+             mock.patch.object(server, "start_window_with_config") as mock_deploy, \
+             mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen), \
+             mock.patch.dict("sys.modules", {
+                 "colab_cli": mock.Mock(common=fake_common_mod, state=fake_state_mod),
+                 "colab_cli.common": fake_common_mod,
+                 "colab_cli.state": fake_state_mod,
+             }):
+            st, _, raw = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "adopt_orphan", "endpoint": "m-s-adopt1234", "start_keepalive": True, "start_deploy": False}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st, 200)
+        res = json.loads(raw.decode("utf-8"))
+        self.assertTrue(res["ok"])
+        self.assertIn("防回收保活", res["msg"])
+        mock_deploy.assert_not_called()
+        self.assertTrue(any("keepalive.sh" in str(c) for c in fake_popen_cmds))
+        self.assertIn(res["session"], adopted_state)
+
+        # 非法会话名调用 start_keepalive / stop_keepalive 必须返回 400
+        st_bad, _, _ = self.request(
+            "POST",
+            "/api/action",
+            body=json.dumps({"action": "start_keepalive", "session": "../evil;rm"}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_bad, 400)
+
+        # 正常调用 start_keepalive / stop_keepalive
+        fake_managed = {"known": True, "items": [{"name": "a100-ninfer", "orphaned": False, "endpoint": "m-s-a100", "hardware": "A100", "shape": "HIGHMEM"}], "names": ["a100-ninfer"], "error": ""}
+        with mock.patch.object(server, "get_cloud_sessions", return_value=fake_managed), \
+             mock.patch.object(server, "is_keepalive_running", return_value=False), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen):
+            st_ka, _, raw_ka = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "start_keepalive", "session": "a100-ninfer"}),
+                headers={"Content-Type": "application/json"},
+            )
+            st_stop_ka, _, raw_stop_ka = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "stop_keepalive", "session": "a100-ninfer"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_ka, 200)
+        self.assertTrue(json.loads(raw_ka.decode("utf-8"))["ok"])
+        self.assertEqual(st_stop_ka, 200)
+        self.assertTrue(json.loads(raw_stop_ka.decode("utf-8"))["ok"])
+
+    def test_redeploy_and_stop_instance_target_specific_session(self):
+        """多台在线时，redeploy 与 stop_instance 支持按 session 精准指向目标机器，不误伤其他实例。"""
+        stub_unified = self.root / "scripts" / "ninfer" / "deploy-unified.sh"
+        stub_unified.parent.mkdir(parents=True, exist_ok=True)
+        stub_unified.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        server.save_config(server.normalize_config({
+            "mode": "both",
+            "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
+        }))
+        multi_sessions = {
+            "known": True,
+            "items": [
+                {"name": "g4-ninfer", "orphaned": False, "endpoint": "m-s-g4001", "hardware": "G4", "shape": "STANDARD"},
+                {"name": "a100-ninfer-2", "orphaned": False, "endpoint": "m-s-a1002", "hardware": "A100", "shape": "HIGHMEM"},
+            ],
+            "names": ["g4-ninfer", "a100-ninfer-2"],
+            "error": "",
+        }
+        seen_envs = []
+
+        class _FakeProc:
+            pid = 77889
+
+        def _fake_popen(cmd, env=None, **kwargs):
+            seen_envs.append(dict(env or {}))
+            return _FakeProc()
+
+        fake_scan = {"available": True, "stale": False, "files": [], "checked_at": "12:00:00", "error": ""}
+        with mock.patch.object(server, "get_cloud_sessions", return_value=multi_sessions), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen):
+            st_rd, _, raw_rd = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "redeploy", "session": "a100-ninfer-2"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_rd, 200)
+        self.assertIn("a100-ninfer-2", json.loads(raw_rd.decode("utf-8"))["msg"])
+        self.assertEqual(seen_envs[0].get("NINFER_SESSION"), "a100-ninfer-2")
+        self.assertEqual(seen_envs[0].get("NINFER_GPU_ID"), "a100")
+        spec_data = json.loads(Path(seen_envs[0]["NINFER_DEPLOY_SPEC"]).read_text(encoding="utf-8"))
+        self.assertEqual(spec_data["gpu_id"], "a100")
+
+        # stop_instance 只停目标 session（a100-ninfer-2），校验 CLI 参数与剩余会话复查
+        after_stop_sessions = {
+            "known": True,
+            "items": [multi_sessions["items"][0]],
+            "names": ["g4-ninfer"],
+            "error": "",
+        }
+        run_calls = []
+
+        def _fake_run(cmd, **kwargs):
+            run_calls.append(cmd)
+            return mock.Mock(returncode=0, stdout="stopped a100-ninfer-2\n", stderr="")
+
+        with mock.patch.object(server.subprocess, "run", side_effect=_fake_run), \
+             mock.patch.object(server, "_refresh_cloud_sessions", return_value=after_stop_sessions):
+            st_si, _, raw_si = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "stop_instance", "session": "a100-ninfer-2"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_si, 200)
+        si_obj = json.loads(raw_si.decode("utf-8"))
+        self.assertTrue(si_obj["ok"])
+        self.assertEqual(run_calls[0], ["colab", "stop", "-s", "a100-ninfer-2"])
+
+    def test_frontend_html_plan_a_instances_panel_hooks(self):
+        """方案 A 前端守卫：云端已有实例面板、四态操作、右侧复用提示与孤儿不误弹绿色横幅逻辑齐全。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "cloudInstancesCard",
+            "cloudInstancesList",
+            "existingGpuReuseNote",
+            "renderCloudInstances",
+            "promptSelectModelForReuse",
+            "openStopInstanceConfirm",
+            "start_keepalive",
+            "stop_instance",
+            "stop_orphan",
+            "hasManagedNow",
+            "接管并保活（不重装）",
+            "复用部署当前模型",
+            "单独释放",
+        ):
+            self.assertIn(token, html, f"前端缺少方案 A 关键钩子：{token}")
+
+
+class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
+    """异构多机并发编排 + 统一模型路由网关（:18080/v1）+ 悬浮灵动岛升级全链路测试。"""
+
+    def test_unified_model_gateway_routes_by_model_and_round_robin_and_streams(self):
+        """真起两个本地模拟推理后端 + UnifiedModelGateway，验证按 model 精准分发、同名轮询与 SSE 流式透传。"""
+        import http.client
+        import http.server
+        import socket
+        import socketserver
+        import gateway as gw_mod
+
+        hits = []
+
+        def _make_backend(tag, model_id):
+            class _BackendHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path == "/health":
+                        raw = json.dumps({"ok": True, "backend": tag}).encode("utf-8")
+                    elif self.path == "/v1/models":
+                        raw = json.dumps({"object": "list", "data": [{"id": model_id, "object": "model"}]}).encode("utf-8")
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self):
+                    cl = int(self.headers.get("Content-Length") or "0")
+                    body = json.loads(self.rfile.read(cl).decode("utf-8")) if cl else {}
+                    hits.append((tag, body.get("model")))
+                    if body.get("stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.end_headers()
+                        self.wfile.write(f'data: {{"backend":"{tag}","chunk":1}}\n\n'.encode("utf-8"))
+                        self.wfile.flush()
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        return
+                    raw = json.dumps({"backend": tag, "model": body.get("model")}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _BackendHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            return srv, port
+
+        b1, p1 = _make_backend("g4-heavy", "qwen4-35b")
+        b2, p2 = _make_backend("t4-light", "qwen2.5-7b")
+        b3, p3 = _make_backend("t4-light-2", "qwen2.5-7b")
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            gw_port = s.getsockname()[1]
+
+        routes = [
+            {"slot_id": 1, "label": "机器 #1", "session": "g4-ninfer", "gpu": "g4", "model_id": "qwen4-35b", "model_name": "Qwen4 35B", "host": "127.0.0.1", "internal_port": p1, "state": "online"},
+            {"slot_id": 2, "label": "机器 #2", "session": "t4-ninfer-2", "gpu": "t4", "model_id": "qwen2.5-7b", "model_name": "Qwen2.5 7B", "host": "127.0.0.1", "internal_port": p2, "state": "online"},
+            {"slot_id": 3, "label": "机器 #3", "session": "t4-ninfer-3", "gpu": "t4", "model_id": "qwen2.5-7b", "model_name": "Qwen2.5 7B", "host": "127.0.0.1", "internal_port": p3, "state": "online"},
+        ]
+        gw = gw_mod.UnifiedModelGateway(lambda: routes, bind_host="127.0.0.1", port=gw_port)
+        ok, err = gw.start()
+        self.assertTrue(ok, err)
+        try:
+            def _gw_req(method, path, payload=None):
+                conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+                try:
+                    hdrs = {"Content-Type": "application/json"} if payload is not None else {}
+                    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    conn.request(method, path, body=body, headers=hdrs)
+                    resp = conn.getresponse()
+                    return resp.status, dict(resp.getheaders()), resp.read()
+                finally:
+                    conn.close()
+
+            # 1. /health 与 /v1/models 聚合
+            st_h, _, raw_h = _gw_req("GET", "/health")
+            self.assertEqual(st_h, 200)
+            self.assertEqual(json.loads(raw_h)["online_count"], 3)
+
+            st_m, _, raw_m = _gw_req("GET", "/v1/models")
+            self.assertEqual(st_m, 200)
+            ids = {x["id"] for x in json.loads(raw_m)["data"]}
+            self.assertEqual(ids, {"qwen4-35b", "qwen2.5-7b"})
+
+            # 2. 按 model 精准路由到 G4 vs T4
+            st_1, _, raw_1 = _gw_req("POST", "/v1/chat/completions", {"model": "qwen4-35b", "messages": []})
+            self.assertEqual(st_1, 200)
+            self.assertEqual(json.loads(raw_1)["backend"], "g4-heavy")
+
+            # 3. 同名模型自动轮询负载均衡（b2 -> b3）
+            st_2, _, raw_2 = _gw_req("POST", "/v1/chat/completions", {"model": "qwen2.5-7b", "messages": []})
+            st_3, _, raw_3 = _gw_req("POST", "/v1/chat/completions", {"model": "qwen2.5-7b", "messages": []})
+            self.assertEqual(st_2, 200)
+            self.assertEqual(st_3, 200)
+            self.assertEqual({json.loads(raw_2)["backend"], json.loads(raw_3)["backend"]}, {"t4-light", "t4-light-2"})
+
+            # 4. SSE 流式响应零缓冲透传
+            st_s, hdrs_s, raw_s = _gw_req("POST", "/v1/chat/completions", {"model": "qwen4-35b", "stream": True})
+            self.assertEqual(st_s, 200)
+            self.assertIn("text/event-stream", hdrs_s.get("Content-Type", ""))
+            self.assertIn(b'"backend":"g4-heavy"', raw_s)
+            self.assertIn(b"data: [DONE]", raw_s)
+
+            # 5. 不存在的模型返回 404 并列出当前可用模型
+            st_nf, _, raw_nf = _gw_req("POST", "/v1/chat/completions", {"model": "unknown-999b"})
+            self.assertEqual(st_nf, 404)
+            nf_obj = json.loads(raw_nf)
+            self.assertIn("qwen4-35b", nf_obj["error"]["available_models"])
+        finally:
+            gw.stop()
+            for s in (b1, b2, b3):
+                s.shutdown()
+                s.server_close()
+
+    def test_hetero_machines_config_validation_and_plan_freezing(self):
+        """异构多机配置：G4 跑 Qwen4 + T4 跑 7B GGUF + 第 3 台仅保活不部署，分别校验兼容性并冻结专属 specs 与内部端口。"""
+        m_big = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+        m_small = {
+            "id": "hf:demo/qwen2.5-7b-gguf:qwen2.5-7b-q4_k_m.gguf",
+            "name": "Qwen2.5-7B-Q4_K_M",
+            "model_id": "qwen2.5-7b-q4",
+            "source": "hf",
+            "repo": "demo/qwen2.5-7b-gguf",
+            "file": "qwen2.5-7b-q4_k_m.gguf",
+            "format": "gguf",
+            "engine": "llama.cpp",
+            "size_bytes": int(4.5 * (1024 ** 3)),
+            "size_gb": 4.5,
+            "min_vram_gb": 8,
+            "compatible_gpus": ["g4", "h100", "a100", "a100_std", "l4", "t4"],
+        }
+        fake_scan = {"available": True, "stale": False, "files": [], "checked_at": "12:00:00", "error": ""}
+        server.model_catalog._put_cached_hf_asset_meta(
+            "demo/qwen2.5-7b-gguf", "qwen2.5-7b-q4_k_m.gguf", int(4.5 * (1024 ** 3)), ""
+        )
+
+        # 1. 不兼容组合（把 68G 大模型塞给 T4 16G）必须返回 400 明确指出是哪台机器
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            st_bad, _, raw_bad = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "machines": [
+                        {"slot_id": 1, "label": "机器 #1", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
+                        {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4"], "selectedModel": m_big, "keepaliveOnly": False},
+                    ]
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_bad, 400)
+        self.assertIn("机器 #2", json.loads(raw_bad.decode("utf-8"))["msg"])
+
+        # 2. 合法异构 3 台（G4 大模型 + T4 小模型 + A100 仅保活）保存成功并冻结各自 specs_by_gpu 与 internalPort
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            st_ok, _, raw_ok = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "machines": [
+                        {"slot_id": 1, "label": "机器 #1", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
+                        {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
+                        {"slot_id": 3, "label": "机器 #3", "gpuPool": ["a100"], "selectedModel": None, "keepaliveOnly": True},
+                    ]
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_ok, 200)
+            saved_cfg = json.loads(raw_ok.decode("utf-8"))["config"]
+            self.assertEqual(saved_cfg["targetMachines"], 3)
+            self.assertEqual(len(saved_cfg["machines"]), 3)
+            self.assertTrue(saved_cfg["machines"][2]["keepaliveOnly"])
+
+            plan = server.save_active_deploy_plan(saved_cfg)
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(len(plan["machines"]), 3)
+        self.assertEqual(plan["machines"][0]["internalPort"], 18101)
+        self.assertEqual(plan["machines"][1]["internalPort"], 18102)
+        self.assertEqual(plan["machines"][2]["internalPort"], 18103)
+        self.assertIn("g4", plan["machines"][0]["specs_by_gpu"])
+        self.assertIn("t4", plan["machines"][1]["specs_by_gpu"])
+        self.assertEqual(plan["machines"][2]["specs_by_gpu"], {})
+
+    def test_frontend_html_multi_machine_fleet_and_always_accessible_orb(self):
+        """验证前端多机添加工作台（+ 添加机器、异构卡片、统一路由标识）与随时可唤起的悬浮灵动岛钩子齐全。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "machineFleetCard",
+            "btnAddMachineSlot",
+            "btnAddMachineTile",
+            "machineFleetGrid",
+            "fleetGatewayPill",
+            "addMachineSlot",
+            "switchActiveMachine",
+            "toggleMachineKeepaliveOnly",
+            "btnTopStatusOrb",
+            "hasAutoOrbActivity",
+            "orbPinned",
+            "一键同时申请",
+            "btnStartAllIdleSlots",
+            "startSingleMachineSlot",
+            "startAllIdleMachineSlots",
+            "▶ 单独申请此台",
+            "⏹ 仅停止此台",
+            "start_slot",
+            "start_slots",
+            "stop_slot",
+            "pause_slot",
+        ):
+            self.assertIn(token, html, f"前端缺少多机工作台或灵动岛关键钩子：{token}")
+
+    def test_independent_slot_incremental_and_concurrent_lifecycle(self):
+        """端到端验证：先独立申请机器 #1 -> 运行中再独立申请机器 #2 -> 批量启动剩余 #3 -> 仅停止 #1 不影响 #2/#3 -> 热更新网关路由。"""
+        m_big = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+        m_small = {
+            "id": "hf:demo/qwen2.5-7b-gguf:qwen2.5-7b-q4_k_m.gguf",
+            "name": "Qwen2.5-7B-Q4_K_M",
+            "model_id": "qwen2.5-7b-q4",
+            "source": "hf",
+            "repo": "demo/qwen2.5-7b-gguf",
+            "file": "qwen2.5-7b-q4_k_m.gguf",
+            "format": "gguf",
+            "engine": "llama.cpp",
+            "size_bytes": int(4.5 * (1024 ** 3)),
+            "size_gb": 4.5,
+            "min_vram_gb": 8,
+            "compatible_gpus": ["g4", "h100", "a100", "a100_std", "l4", "t4"],
+        }
+        server.model_catalog._put_cached_hf_asset_meta(
+            "demo/qwen2.5-7b-gguf", "qwen2.5-7b-q4_k_m.gguf", int(4.5 * (1024 ** 3)), ""
+        )
+        worker_stub = self.root / "scripts" / "ninfer" / "slot_worker.py"
+        worker_stub.parent.mkdir(parents=True, exist_ok=True)
+        worker_stub.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        fake_scan = {"available": True, "stale": False, "files": [], "checked_at": "18:00:00", "error": ""}
+        fake_usage = {"known": True, "balance": 500.0, "rate": 0.0, "assignments": 0, "checked_at": "18:00:00", "error": "", "consecutive_failures": 0}
+        fake_cloud = {"known": True, "items": [], "names": [], "checked_at": "18:00:00", "error": "", "consecutive_failures": 0}
+        alive_pids = set()
+        next_pid = [31001]
+
+        def _fake_popen(cmd, **kwargs):
+            p = next_pid[0]
+            next_pid[0] += 1
+            alive_pids.add(p)
+            return mock.Mock(pid=p)
+
+        def _fake_killpg(pgid, sig):
+            alive_pids.discard(pgid)
+
+        def _fake_kill(pid_val, sig):
+            alive_pids.discard(pid_val)
+
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan), \
+             mock.patch.object(server, "get_colab_usage", return_value=fake_usage), \
+             mock.patch.object(server, "get_cloud_sessions", return_value=fake_cloud), \
+             mock.patch.object(server, "ensure_unified_gateway", return_value=(True, "")), \
+             mock.patch.object(server, "_is_pid_alive", side_effect=lambda pv: pv in alive_pids), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen), \
+             mock.patch.object(server.os, "getpgid", side_effect=lambda pv: pv), \
+             mock.patch.object(server.os, "killpg", side_effect=_fake_killpg), \
+             mock.patch.object(server.os, "kill", side_effect=_fake_kill):
+
+            # 1. 先单独启动机器 #1（G4 跑 Qwen4）
+            st1, _, raw1 = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({
+                    "action": "start_slot",
+                    "slot_id": 1,
+                    "slot_config": {"slot_id": 1, "label": "机器 #1", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st1, 200)
+            self.assertTrue(json.loads(raw1.decode("utf-8"))["ok"])
+            self.assertEqual(sorted(server.list_active_slot_workers().keys()), [1])
+
+            # 重复启动已在运行的机器 #1 返回 409
+            st1_dup, _, _ = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "start_slot", "slot_id": 1}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st1_dup, 409)
+
+            # 2. 机器 #1 正在运行时，再独立启动机器 #2（T4 跑 7B）—— 绝不拦截、不中断 #1
+            st2, _, raw2 = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({
+                    "action": "start_slot",
+                    "slot_id": 2,
+                    "slot_config": {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st2, 200)
+            self.assertTrue(json.loads(raw2.decode("utf-8"))["ok"])
+            self.assertEqual(sorted(server.list_active_slot_workers().keys()), [1, 2])
+
+            # 校验统一网关路由表已热更新包含 #1(18101) 和 #2(18102)
+            routes_12 = server.build_gateway_routes()
+            self.assertEqual({r["internal_port"] for r in routes_12}, {18101, 18102})
+
+            # 3. 批量同时启动 [1, 2, 3]：应自动跳过运行中的 #1/#2，只启动待命的 #3（仅保活）
+            cfg_3 = {
+                "machines": [
+                    {"slot_id": 1, "label": "机器 #1", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
+                    {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
+                    {"slot_id": 3, "label": "机器 #3", "gpuPool": ["h100"], "selectedModel": None, "keepaliveOnly": True},
+                ]
+            }
+            st_batch, _, raw_batch = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "start_slots", "slot_ids": [1, 2, 3], "config": cfg_3}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_batch, 200)
+            batch_obj = json.loads(raw_batch.decode("utf-8"))
+            self.assertEqual(batch_obj["started"], [3])
+            self.assertEqual(batch_obj["skipped"], [1, 2])
+            self.assertEqual(sorted(server.list_active_slot_workers().keys()), [1, 2, 3])
+
+            # 4. 仅暂停 #2、仅停止 #1 —— #2 与 #3 继续保持活跃，网关路由自动剔除 #1 仅保留 #2
+            st_p2, _, _ = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "pause_slot", "slot_id": 2}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_p2, 200)
+            self.assertTrue((self.private_dir / "slot-2.paused").is_file())
+
+            st_stop1, _, raw_stop1 = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "stop_slot", "slot_id": 1}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_stop1, 200)
+            self.assertTrue(json.loads(raw_stop1.decode("utf-8"))["ok"])
+            self.assertEqual(sorted(server.list_active_slot_workers().keys()), [2, 3])
+            routes_after = server.build_gateway_routes()
+            self.assertEqual([r["slot_id"] for r in routes_after], [2])
+
+    def test_ui_plan_a_drawer_slim_header_and_mobile_navigation_hooks(self):
+        """方案 A 极简主舞台 + 滑出配置抽屉 + 手机端原生底部 4-Tab 栏前端守卫。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "topStatusPills",
+            "topPillColab",
+            "topPillDrive",
+            "topPillGateway",
+            "btnTopMore",
+            "topMoreMenu",
+            "systemOverviewBar",
+            "systemDetailPanel",
+            "btnToggleSystemDetails",
+            "configDrawerBackdrop",
+            "configDrawerPanel",
+            "configDrawerTabs",
+            "btnDrawerTabModel",
+            "btnDrawerTabGpu",
+            "btnDrawerSaveDone",
+            "btnDrawerSaveAndStart",
+            "openConfigDrawer",
+            "closeConfigDrawer",
+            "setConfigDrawerTab",
+            "syncTopStatusPills",
+            "mobileStatusRibbon",
+            "mobileBottomNav",
+            "btnMobileAddMachine",
+            "setMobileTab",
+            "env(safe-area-inset-bottom",
+            "⚙ 配置模型/显卡",
+        ):
+            self.assertIn(token, html, f"前端缺少 UI 方案 A 或手机端适配关键元素：{token}")
+
+    def test_ocr_review_security_and_correctness_regressions(self):
+        """OCR 委托审查全部关键高危修复回归：网关鉴权/路径/模糊匹配/chunked、深拷贝隔离、死槽剔除、前端唯一导航与合法传参。"""
+        # 1. 前端 <nav id="mobileBottomNav"> 必须严格只出现 1 次且不得出现错误参数 openSetupModal("colab"/"drive")
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(html.count('id="mobileBottomNav"'), 1, "mobileBottomNav 不应重复出现")
+        self.assertNotIn('openSetupModal("colab")', html)
+        self.assertNotIn('openSetupModal("drive")', html)
+        self.assertIn('openSetupModal("setupPaneColab")', html)
+        self.assertIn('openSetupModal("setupPaneDrive")', html)
+
+        # 2. _clone_config_dict 必须深拷贝嵌套 machines，互不污染
+        orig = {
+            "gpuPool": ["g4"],
+            "machines": [{"slot_id": 1, "gpuPool": ["g4"], "selectedModel": {"id": "m1", "name": "M1"}}],
+        }
+        cloned = server._clone_config_dict(orig)
+        cloned["machines"][0]["gpuPool"].append("a100")
+        cloned["machines"][0]["selectedModel"]["name"] = "MUTATED"
+        self.assertEqual(orig["machines"][0]["gpuPool"], ["g4"])
+        self.assertEqual(orig["machines"][0]["selectedModel"]["name"], "M1")
+
+        # 3. 统一网关安全与边界：启用 api_token 后拒绝无认证请求、拒绝非 /v1/ 路径、拒绝 1~2 字符模糊误匹配、忽略非在线槽位
+        routes_holder = [
+            {"slot_id": 1, "model_id": "alpha-7b", "model_name": "Alpha 7B", "host": "127.0.0.1", "internal_port": 18191, "state": "online"},
+            {"slot_id": 2, "model_id": "beta-14b", "model_name": "Beta 14B", "host": "127.0.0.1", "internal_port": 18192, "state": "acquiring"},
+        ]
+        gw = server.gateway.UnifiedModelGateway(lambda: list(routes_holder), bind_host="127.0.0.1", port=0, api_token="secret-tok-123")
+        ok, err = gw.start()
+        self.assertTrue(ok, err)
+        try:
+            gw_port = gw._server.server_address[1]
+            # 1 字符模糊匹配不得命中 alpha-7b
+            chosen_short, _ = gw.select_route("a")
+            self.assertIsNone(chosen_short)
+            # acquiring 状态槽位不得被 select_route 选中
+            chosen_acq, _ = gw.select_route("beta-14b")
+            self.assertIsNone(chosen_acq)
+            # 无认证请求 /v1/models 应返回 401
+            conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=3)
+            conn.request("GET", "/v1/models")
+            r1 = conn.getresponse()
+            r1.read()
+            conn.close()
+            self.assertEqual(r1.status, 401)
+            # POST 非 /v1/ 路径应直接 404 拒绝
+            conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=3)
+            conn.request("POST", "/admin/shutdown", body=b"{}", headers={"Authorization": "Bearer secret-tok-123", "Content-Type": "application/json"})
+            r2 = conn.getresponse()
+            r2.read()
+            conn.close()
+            self.assertEqual(r2.status, 404)
+        finally:
+            gw.stop()
+
+        # 4. 死进程残留 state="online" 不得进入 build_gateway_routes，且 read_cluster_slots 应归零为 stopped
+        (self.private_dir / "slot-1.status.json").write_text(
+            json.dumps({"slot_id": 1, "state": "online", "model_id": "dead-m", "internal_port": 18101, "session": "g4-ninfer"}),
+            encoding="utf-8",
+        )
+        (self.private_dir / "slot-1.pid").unlink(missing_ok=True)
+        self.assertEqual(server.build_gateway_routes(), [])
+
+        # 5. start_slot 传入非法 driveModelsDir 时返回 400 且不污染落盘配置
+        st_bad, _, raw_bad = self.request(
+            "POST",
+            "/api/action",
+            body=json.dumps({"action": "start_slot", "slot_id": 1, "config": {"driveModelsDir": "../evil"}}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertFalse(json.loads(raw_bad.decode("utf-8"))["ok"])
+
+        # 6. slot_worker 信号处理器不含 proc_lock 锁争抢且 daily-window.sh cmd_start 已对齐 1..5
+        sw_src = (Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "slot_worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("with self.proc_lock", sw_src)
+        self.assertIn("preserve_circuit", sw_src)
+        dw_src = (Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "daily-window.sh").read_text(encoding="utf-8")
+        self.assertIn('[[ "$target_machines" =~ ^[1-5]$ ]]', dw_src)
 
 
 if __name__ == "__main__":

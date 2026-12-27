@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""单槽位独立全生命周期工作进程（Instance-as-a-Unit）。
+
+让每台机器（slot_id = 1..3）拥有完全独立的启停、暂停、抢卡、部署、保活与释放能力：
+- 可先启动机器 #1，在机器 #1 排队/部署/在线期间随时再独立启动机器 #2、#3，互不中断；
+- 也可同时启动 2 台或 3 台，各进程共享全局 rate_limiter.py 防 429 限流；
+- 抢到后立即拉起本台专属双保险保活，并按专属 deploy-spec 部署到独立回环端口 18100 + slot_id，
+  热插拔注册进统一 :18080/v1 模型路由网关；
+- 收到 SIGTERM 时仅释放本台自己的云端会话与保活进程，绝不影响其他槽位。
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+PRIVATE_DIR = ROOT / "private"
+LOG_DIR = PRIVATE_DIR / "logs"
+WINDOW_LOG = LOG_DIR / "daily-window.log"
+ACQUIRE_LOG = LOG_DIR / "acquire-gpu.log"
+RATE_STATE = PRIVATE_DIR / ".colab-api-rate.json"
+GATEWAY_INTERNAL_PORT_BASE = 18100
+
+GPU_SPECS = {
+    "g4": ("G4", False),
+    "h100": ("H100", False),
+    "a100": ("A100", True),
+    "a100_std": ("A100", False),
+    "l4": ("L4", False),
+    "t4": ("T4", False),
+}
+
+
+def stamp():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def env_int(name, default, low=0, high=10**9):
+    try:
+        v = int(float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        v = default
+    return max(low, min(high, v))
+
+
+def env_bool(name, default=True):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def session_name_for_slot(slug, slot_id):
+    return f"{slug}-ninfer" if slot_id == 1 else f"{slug}-ninfer-{slot_id}"
+
+
+def atomic_write_text(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+class IndependentSlotWorker:
+    def __init__(self, slot_id: int, plan_path: Path):
+        self.slot_id = int(slot_id)
+        self.plan_path = Path(plan_path)
+        self.pid_file = PRIVATE_DIR / f"slot-{self.slot_id}.pid"
+        self.lock_file = PRIVATE_DIR / f"slot-{self.slot_id}.lock"
+        self.status_file = PRIVATE_DIR / f"slot-{self.slot_id}.status.json"
+        self.pause_file = PRIVATE_DIR / f"slot-{self.slot_id}.paused"
+        self.deploy_log = LOG_DIR / f"deploy-slot-{self.slot_id}.log"
+
+        self.stop_event = threading.Event()
+        self.active_proc = None
+        self.keepalive_proc = None
+        self._slot_lock_fh = None
+
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.label = str(plan.get("label") or f"机器 #{self.slot_id}").strip() or f"机器 #{self.slot_id}"
+        self.gpu_pool = [
+            str(g).strip().lower()
+            for g in (plan.get("gpuPool") or ["g4"])
+            if str(g).strip().lower() in GPU_SPECS
+        ] or ["g4"]
+        self.selected_model = plan.get("selectedModel") if isinstance(plan.get("selectedModel"), dict) else None
+        self.keepalive_only = bool(plan.get("keepaliveOnly", False))
+        self.specs_by_gpu = plan.get("specs_by_gpu") if isinstance(plan.get("specs_by_gpu"), dict) else {}
+        self.internal_port = int(plan.get("internalPort") or (GATEWAY_INTERNAL_PORT_BASE + self.slot_id))
+        self.drive_models_dir = str(plan.get("driveModelsDir") or os.environ.get("DRIVE_MODELS_DIR") or "LLM_Models")
+
+        self.end_epoch = int(plan.get("end_epoch") or env_int("META_END_EPOCH", 0, 0, 2**31 - 1))
+        self.max_usage_seconds = int(plan.get("max_usage_seconds") or env_int("META_MAX_USAGE_SECONDS", 0, 0, 86400 * 30))
+        self.retry_wait = int(plan.get("retryWait") or env_int("ACQUIRE_INTERVAL", 90, 5, 600))
+        self.max_retry_wait = max(self.retry_wait, int(plan.get("maxRetryWait") or env_int("ACQUIRE_MAX_INTERVAL", 600, 30, 1800)))
+        self.circuit_breaker = int(plan.get("circuitBreaker", env_int("ACQUIRE_CIRCUIT_BREAKER", 20, 0, 200)))
+        self.keepalive_interval = int(plan.get("interval") or env_int("KEEPALIVE_INTERVAL", 120, 10, 1800))
+        self.keepalive_mode = str(plan.get("keepaliveMode") or os.environ.get("KEEPALIVE_MODE", "dual")).strip().lower()
+        if self.keepalive_mode not in ("dual", "readonly"):
+            self.keepalive_mode = "dual"
+        self.keepalive_torch_enabled = bool(plan.get("keepaliveTorchEnabled", env_bool("KEEPALIVE_TORCH_ENABLED", True)))
+        self.keepalive_torch_interval = int(plan.get("keepaliveTorchInterval") or env_int("KEEPALIVE_TORCH_INTERVAL", 300, 60, 1800))
+        self.reapply_on_recycle = bool(plan.get("reapply", env_bool("REAPPLY_ON_RECYCLE", True)))
+        self.reapply_on_deploy_recycle = bool(plan.get("reapplyOnDeployRecycle", env_bool("REAPPLY_ON_DEPLOY_RECYCLE", True)))
+        self.assign_backend = str(os.environ.get("COLAB_ASSIGN_BACKEND", "api")).strip().lower()
+        self.rate_limit_max = env_int("COLAB_RATE_LIMIT_MAX_PER_MIN", 2, 1, 20)
+        self.rate_limit_window = env_int("COLAB_RATE_LIMIT_WINDOW", 62, 10, 300)
+
+        now = int(time.time())
+        self.accumulated_usage_seconds = 0
+        self.state = {
+            "slot_id": self.slot_id,
+            "pid": os.getpid(),
+            "label": self.label,
+            "state": "acquiring",
+            "paused": False,
+            "session": "",
+            "gpu": "",
+            "gpu_pool": list(self.gpu_pool),
+            "preferred_gpu": self.gpu_pool[0],
+            "model_id": "" if self.keepalive_only else str((self.selected_model or {}).get("model_id") or (self.selected_model or {}).get("id") or ""),
+            "model_name": "仅保活（不部署模型）" if self.keepalive_only else str((self.selected_model or {}).get("name") or ""),
+            "keepalive_only": self.keepalive_only,
+            "internal_port": self.internal_port,
+            "round": 1,
+            "run_started_at": now,
+            "acquire_started_at": now,
+            "acquired_at": 0,
+            "online_since": 0,
+            "attempts_round": 0,
+            "fail_streak": 0,
+            "next_retry_at": 0,
+            "last_error": "",
+            "quota_cap": False,
+            "deploy_log": str(self.deploy_log),
+            "updated_at": stamp(),
+        }
+
+    def log_window(self, msg):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(WINDOW_LOG, "a", encoding="utf-8") as f:
+                f.write(f"{stamp()} [{self.label}] {msg}\n")
+        except OSError:
+            pass
+
+    def log_acquire(self, slug, msg):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(ACQUIRE_LOG, "a", encoding="utf-8") as f:
+                f.write(f"{stamp()} [{slug}] {msg} [槽位{self.slot_id}]\n")
+        except OSError:
+            pass
+
+    def write_status(self):
+        self.state["paused"] = self.pause_file.is_file()
+        self.state["updated_at"] = stamp()
+        try:
+            atomic_write_text(self.status_file, json.dumps(self.state, ensure_ascii=False, indent=2))
+        except OSError:
+            pass
+
+    def current_usage_seconds(self):
+        total = self.accumulated_usage_seconds
+        if self.state["state"] == "online" and self.state["online_since"] > 0:
+            total += max(0, int(time.time()) - int(self.state["online_since"]))
+        return total
+
+    def window_open(self):
+        if self.stop_event.is_set():
+            return False
+        if self.end_epoch > 0 and int(time.time()) >= self.end_epoch:
+            return False
+        if self.max_usage_seconds > 0 and self.current_usage_seconds() >= self.max_usage_seconds:
+            return False
+        return True
+
+    def _run_cancellable(self, cmd, env=None, timeout=120, log_file=None):
+        fh = None
+        tmp_fh = None
+        proc = None
+        if log_file is not None:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            fh = open(log_file, "a", encoding="utf-8")
+            stdout_target = fh
+        else:
+            # 使用临时文件接管 stdout/stderr，避免子进程大量输出撑满 PIPE 缓冲区导致死锁
+            tmp_fh = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+            stdout_target = tmp_fh
+        stderr_target = subprocess.STDOUT
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                text=True,
+                start_new_session=True,
+            )
+            self.active_proc = proc
+            deadline = time.monotonic() + timeout
+            out = ""
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    if tmp_fh is not None:
+                        tmp_fh.seek(0)
+                        out = tmp_fh.read() or ""
+                    return rc, out
+                if self.stop_event.is_set() or time.monotonic() >= deadline:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except OSError:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if tmp_fh is not None:
+                        try:
+                            tmp_fh.seek(0)
+                            out = tmp_fh.read() or ""
+                        except Exception:
+                            out = ""
+                    return (130 if self.stop_event.is_set() else 124), out
+                time.sleep(0.35)
+        finally:
+            if self.active_proc is proc:
+                self.active_proc = None
+            if tmp_fh is not None:
+                try:
+                    tmp_fh.close()
+                except Exception:
+                    pass
+            if fh is not None:
+                fh.close()
+
+    def probe_session(self, sess_name, mode="session"):
+        rc, out = self._run_cancellable(
+            ["python3", str(ROOT / "scripts" / "ninfer" / "colab_state.py"), mode, sess_name],
+            timeout=30,
+        )
+        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip() in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        return lines[-1] if (rc == 0 and lines) else "UNKNOWN"
+
+    def start_keepalive(self, sess_name):
+        if self.keepalive_proc is not None and self.keepalive_proc.poll() is None:
+            return
+        pid_file = PRIVATE_DIR / f"keepalive-{sess_name}.pid"
+        if pid_file.is_file():
+            try:
+                kp = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(kp, 0)
+                return
+            except Exception:
+                pass
+        env = os.environ.copy()
+        env["KEEPALIVE_MODE"] = self.keepalive_mode
+        env["KEEPALIVE_TORCH_ENABLED"] = "true" if self.keepalive_torch_enabled else "false"
+        env["KEEPALIVE_TORCH_INTERVAL"] = str(self.keepalive_torch_interval)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(WINDOW_LOG, "a", encoding="utf-8") as lf:
+            self.keepalive_proc = subprocess.Popen(
+                ["bash", str(ROOT / "scripts" / "ninfer" / "keepalive.sh"), sess_name, str(self.keepalive_interval)],
+                cwd=str(ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+    def stop_keepalive(self, sess_name):
+        if self.keepalive_proc is not None:
+            try:
+                os.killpg(os.getpgid(self.keepalive_proc.pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    self.keepalive_proc.terminate()
+                except OSError:
+                    pass
+            try:
+                self.keepalive_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(self.keepalive_proc.pid), signal.SIGKILL)
+                except OSError:
+                    try:
+                        self.keepalive_proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    self.keepalive_proc.wait(timeout=3)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            self.keepalive_proc = None
+        if not sess_name:
+            return
+        pid_file = PRIVATE_DIR / f"keepalive-{sess_name}.pid"
+        if pid_file.is_file():
+            try:
+                kp = int(pid_file.read_text(encoding="utf-8").strip())
+                try:
+                    os.killpg(os.getpgid(kp), signal.SIGTERM)
+                except OSError:
+                    os.kill(kp, signal.SIGTERM)
+            except Exception:
+                pass
+            pid_file.unlink(missing_ok=True)
+
+    def stop_local_forward(self, sess_name):
+        if not sess_name:
+            return
+        fwd_pid_file = PRIVATE_DIR / f"local-forward-{sess_name}.pid"
+        if fwd_pid_file.is_file():
+            try:
+                fp = int(fwd_pid_file.read_text(encoding="utf-8").strip())
+                os.kill(fp, signal.SIGTERM)
+            except Exception:
+                pass
+            fwd_pid_file.unlink(missing_ok=True)
+
+    def calc_backoff(self, streak):
+        wait_sec = self.retry_wait
+        if streak >= 4:
+            step = min(4, (streak - 1) // 3)
+            wait_sec = self.retry_wait * (2 ** step)
+        jitter_cap = min(15, wait_sec // 10)
+        if jitter_cap > 0:
+            wait_sec += random.randint(0, jitter_cap)
+        return min(self.max_retry_wait, wait_sec)
+
+    def wait_rate_slot(self):
+        if self.assign_backend == "cli":
+            return 0
+        rl = ROOT / "scripts" / "ninfer" / "rate_limiter.py"
+        if not rl.is_file():
+            return 0
+        try:
+            p = subprocess.run(
+                ["python3", str(rl), str(RATE_STATE), "--max", str(self.rate_limit_max), "--window", str(self.rate_limit_window)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            w = int((p.stdout or "0").strip() or "0")
+            return max(0, w + (self.slot_id - 1)) if w > 0 else 0
+        except Exception:
+            return 0
+
+    def reset_for_reacquire(self, inc_round=False):
+        now = int(time.time())
+        if inc_round:
+            self.state["round"] = int(self.state["round"]) + 1
+        self.state.update({
+            "state": "acquiring",
+            "session": "",
+            "gpu": "",
+            "acquire_started_at": now,
+            "acquired_at": 0,
+            "online_since": 0,
+            "attempts_round": 0,
+            "fail_streak": 0,
+            "next_retry_at": 0,
+            "last_error": "",
+            "quota_cap": False,
+        })
+        self.write_status()
+
+    def _owns_pid_file(self):
+        if not self.pid_file.is_file():
+            return True
+        try:
+            recorded = int(self.pid_file.read_text(encoding="utf-8").strip())
+            return recorded == os.getpid()
+        except Exception:
+            return True
+
+    def _acquire_slot_lock(self):
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        fh = open(self.lock_file, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._slot_lock_fh = fh
+        return True
+
+    def _release_slot_lock(self):
+        fh = self._slot_lock_fh
+        self._slot_lock_fh = None
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def cleanup_session(self, reason="收到单台停止信号"):
+        sess = self.state.get("session") or ""
+        if self.state.get("online_since", 0) > 0:
+            self.accumulated_usage_seconds += max(0, int(time.time()) - int(self.state["online_since"]))
+            self.state["online_since"] = 0
+        self.stop_keepalive(sess)
+        self.stop_local_forward(sess)
+        if sess:
+            self.log_window(f"仅释放本台实例 {sess}（{reason}），不影响其他机器")
+            try:
+                subprocess.run(["colab", "stop", "-s", sess], stdin=subprocess.DEVNULL, capture_output=True, timeout=35)
+            except Exception:
+                pass
+        # 若仍归属本进程才更新状态与清理标记文件，绝不误删新启动同槽位进程的 PID 与状态
+        if self._owns_pid_file():
+            preserve_circuit = self.state.get("state") == "circuit_open"
+            if not preserve_circuit:
+                self.state["state"] = "stopped"
+                self.state["last_error"] = ""
+            self.state["session"] = ""
+            self.state["pid"] = 0
+            self.write_status()
+            self.pid_file.unlink(missing_ok=True)
+            self.pause_file.unlink(missing_ok=True)
+        self._release_slot_lock()
+
+    def run(self):
+        def _on_sig(_signum, _frame):
+            # 严禁在单线程信号回调中获取非可重入锁，直接读取引用防止自死锁
+            self.stop_event.set()
+            p = self.active_proc
+            if p is not None:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                except OSError:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+
+        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _on_sig)
+
+        if not self._acquire_slot_lock():
+            self.log_window(f"检测到槽位 #{self.slot_id} 已有同槽工作进程持锁运行，放弃重复启动 (PID {os.getpid()})")
+            return
+
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(self.pid_file, str(os.getpid()))
+        self.log_window(
+            f"独立工作进程启动 (PID {os.getpid()})：机型池 {','.join(self.gpu_pool)}，"
+            f"目标 {'仅保活' if self.keepalive_only else (self.state['model_name'] or '默认模型')}，内部端口 {self.internal_port}"
+        )
+        self.write_status()
+
+        try:
+            while self.window_open():
+                # 阶段 1：独立抢卡
+                acquired_slug = ""
+                acquired_sess = ""
+                cand_idx = 0
+
+                while self.window_open() and not acquired_sess:
+                    if self.pause_file.is_file():
+                        self.state["state"] = "paused"
+                        self.write_status()
+                        self.stop_event.wait(2)
+                        continue
+                    if self.state["state"] == "paused":
+                        self.state["state"] = "acquiring"
+                        self.write_status()
+
+                    slug = self.gpu_pool[cand_idx % len(self.gpu_pool)]
+                    cand_idx += 1
+                    api_gpu, high_mem = GPU_SPECS[slug]
+                    sess_name = session_name_for_slot(slug, self.slot_id)
+
+                    st = self.probe_session(sess_name, mode="multi_allocate")
+                    if st == "ONLINE":
+                        acquired_slug, acquired_sess = slug, sess_name
+                        self.log_acquire(slug, f"READY session={sess_name}（已存在直接接管）")
+                        break
+                    if st != "OFFLINE":
+                        self.state["last_error"] = "云端会话状态未确认，15s 后复探"
+                        self.write_status()
+                        self.stop_event.wait(15)
+                        continue
+
+                    wait_rl = self.wait_rate_slot()
+                    if wait_rl > 0:
+                        self.state["next_retry_at"] = int(time.time()) + wait_rl
+                        self.write_status()
+                        self.stop_event.wait(wait_rl)
+                        continue
+
+                    if not self.window_open() or self.pause_file.is_file():
+                        continue
+
+                    self.state["attempts_round"] += 1
+                    self.state["preferred_gpu"] = slug
+                    self.state["next_retry_at"] = 0
+                    self.write_status()
+
+                    if self.assign_backend == "cli":
+                        cmd = ["colab", "new", "-s", sess_name, "--gpu", api_gpu]
+                        if high_mem:
+                            cmd.append("--high-mem")
+                    else:
+                        cmd = ["python3", str(ROOT / "scripts" / "ninfer" / "colab_api_assign.py"), "-s", sess_name, "--gpu", api_gpu]
+                        if high_mem:
+                            cmd.append("--high-mem")
+
+                    rc, out = self._run_cancellable(cmd, timeout=110)
+                    if "Session READY" in out:
+                        if self.stop_event.is_set():
+                            self.state["session"] = sess_name
+                            break
+                        acquired_slug, acquired_sess = slug, sess_name
+                        self.log_acquire(slug, f"READY session={sess_name}")
+                        break
+                    if self.stop_event.is_set():
+                        break
+
+                    one_line = re.sub(r"\s+", " ", (out or "").strip())[:400] or f"分配失败 rc={rc}"
+                    low_err = one_line.lower()
+                    is_quota_cap = any(k in low_err for k in ("toomanyassignments", "too many assignments", "too many sessions", "max concurrent"))
+                    if is_quota_cap:
+                        self.state["state"] = "quota_cap"
+                        self.state["quota_cap"] = True
+                        self.state["last_error"] = "Google 单账号并发上限，低频每 5 分钟复探（不影响其他在线机器）"
+                        self.state["next_retry_at"] = int(time.time()) + 300
+                        self.write_status()
+                        self.log_window("触发 Google 单账号并发上限，降频每 5 分钟复探")
+                        self.stop_event.wait(300)
+                        if self.state["state"] == "quota_cap":
+                            self.state["state"] = "acquiring"
+                            self.state["quota_cap"] = False
+                            self.write_status()
+                        continue
+
+                    self.state["fail_streak"] += 1
+                    streak_now = self.state["fail_streak"]
+                    wait_s = self.calc_backoff(streak_now)
+                    self.state["last_error"] = one_line
+                    self.state["next_retry_at"] = int(time.time()) + wait_s
+                    self.write_status()
+                    self.log_acquire(slug, f"FAIL (连败 {streak_now} 次，退避 {wait_s}s) {one_line}")
+
+                    if self.circuit_breaker > 0 and streak_now >= self.circuit_breaker:
+                        self.state["state"] = "circuit_open"
+                        self.write_status()
+                        self.log_acquire(slug, f"CIRCUIT_OPEN 连续失败 {streak_now} 次")
+                        self.log_window(f"连续失败 {streak_now} 次触发单台熔断（不影响其他机器）")
+                        self.pid_file.unlink(missing_ok=True)
+                        return
+                    self.stop_event.wait(wait_s)
+
+                if not acquired_sess or not self.window_open():
+                    break
+
+                # 阶段 2：抢到即保活 + 部署（或仅保活直接上线）
+                self.state["session"] = acquired_sess
+                self.state["gpu"] = acquired_slug
+                self.state["acquired_at"] = int(time.time())
+                self.state["fail_streak"] = 0
+                self.state["next_retry_at"] = 0
+                self.state["last_error"] = ""
+                self.start_keepalive(acquired_sess)
+
+                if self.keepalive_only:
+                    self.state["state"] = "online"
+                    self.state["online_since"] = int(time.time())
+                    self.write_status()
+                    self.log_window(f"抢到 {acquired_sess}（仅保活模式），已直接进入防回收护航在线态")
+                    deployed_ok = True
+                    recycled_during_deploy = False
+                else:
+                    self.state["state"] = "deploying"
+                    self.write_status()
+                    self.log_window(f"抢到 {acquired_sess}（{acquired_slug.upper()}），开始部署到内部端口 {self.internal_port}")
+                    deployed_ok = False
+                    recycled_during_deploy = False
+                    for attempt in range(1, 4):
+                        if not self.window_open():
+                            break
+                        deploy_env = os.environ.copy()
+                        deploy_env["DRIVE_MODELS_DIR"] = self.drive_models_dir
+                        deploy_env["NINFER_SESSION"] = acquired_sess
+                        deploy_env["NINFER_GPU_ID"] = acquired_slug
+                        deploy_env["NINFER_SLOT_ID"] = str(self.slot_id)
+                        deploy_env["NINFER_LOCAL_FORWARD_PORT"] = str(self.internal_port)
+                        deploy_env["NINFER_DEPLOY_LOG"] = str(self.deploy_log)
+                        slot_spec = self.specs_by_gpu.get(acquired_slug)
+                        if isinstance(slot_spec, dict) and slot_spec:
+                            spec_tmp = PRIVATE_DIR / f"deploy-spec-slot-{self.slot_id}-{int(time.time())}.json"
+                            atomic_write_text(spec_tmp, json.dumps(slot_spec, ensure_ascii=False, indent=2))
+                            deploy_env["NINFER_DEPLOY_SPEC"] = str(spec_tmp)
+                        rc, _ = self._run_cancellable(
+                            ["bash", str(ROOT / "scripts" / "ninfer" / "deploy-unified.sh")],
+                            env=deploy_env,
+                            timeout=3600,
+                            log_file=WINDOW_LOG,
+                        )
+                        if self.stop_event.is_set():
+                            break
+                        if rc == 0:
+                            deployed_ok = True
+                            break
+                        post_st = "OFFLINE" if rc == 42 else self.probe_session(acquired_sess, mode="session")
+                        if post_st == "OFFLINE":
+                            recycled_during_deploy = True
+                            self.stop_keepalive(acquired_sess)
+                            self.stop_local_forward(acquired_sess)
+                            self.state["session"] = ""
+                            self.log_window(f"部署途中 {acquired_sess} 被平台回收 (rc={rc})")
+                            break
+                        self.log_window(f"{acquired_sess} 第 {attempt}/3 次部署未确认 (rc={rc})，仍在同机复查重试")
+                        if attempt < 3:
+                            self.stop_event.wait(30)
+
+                if not self.window_open():
+                    break
+
+                if recycled_during_deploy:
+                    if self.reapply_on_deploy_recycle and self.window_open():
+                        self.reset_for_reacquire(inc_round=True)
+                        continue
+                    break
+
+                if not deployed_ok:
+                    self.stop_keepalive(acquired_sess)
+                    self.stop_local_forward(acquired_sess)
+                    try:
+                        subprocess.run(["colab", "stop", "-s", acquired_sess], stdin=subprocess.DEVNULL, capture_output=True, timeout=35)
+                    except Exception as stop_exc:
+                        self.log_window(f"释放故障实例 {acquired_sess} 异常：{stop_exc}")
+                    self.state["session"] = ""
+                    if self.reapply_on_deploy_recycle and self.window_open():
+                        self.reset_for_reacquire(inc_round=True)
+                        continue
+                    break
+
+                # 阶段 3：在线巡检（仅保活模式已在阶段 2 落盘 online，跳过误导性网关上线日志）
+                if not self.keepalive_only:
+                    self.state["state"] = "online"
+                    if not self.state["online_since"]:
+                        self.state["online_since"] = int(time.time())
+                    self.write_status()
+                    self.log_window(f"{acquired_sess} 已上线并自动注册至统一路由网关（内部端口 {self.internal_port}）")
+
+                while self.window_open():
+                    self.stop_event.wait(45)
+                    if not self.window_open():
+                        break
+                    st = self.probe_session(acquired_sess, mode="session")
+                    if st == "OFFLINE":
+                        if self.state["online_since"] > 0:
+                            self.accumulated_usage_seconds += max(0, int(time.time()) - int(self.state["online_since"]))
+                            self.state["online_since"] = 0
+                        self.stop_keepalive(acquired_sess)
+                        self.stop_local_forward(acquired_sess)
+                        self.state["session"] = ""
+                        self.log_window(f"{acquired_sess} 已下线")
+                        if self.reapply_on_recycle and self.window_open():
+                            self.reset_for_reacquire(inc_round=True)
+                            break
+                        return
+                    self.start_keepalive(acquired_sess)
+        finally:
+            self.cleanup_session("单台工作进程退出")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Colab 独立单槽机器工作进程")
+    parser.add_argument("--slot", type=int, required=True, help="槽位编号 1..3")
+    parser.add_argument("--plan", type=str, required=True, help="该槽位冻结计划 JSON 路径")
+    args = parser.parse_args()
+    worker = IndependentSlotWorker(args.slot, Path(args.plan))
+    worker.run()
+
+
+if __name__ == "__main__":
+    main()
