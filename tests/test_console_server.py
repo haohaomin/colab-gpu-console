@@ -215,6 +215,7 @@ class TestCoreLogicAndContracts(ConsoleServerTestBase):
              mock.patch.object(server, "get_running_process", return_value=(43210, False)):
             ok, msg = server.start_window_with_config(server.normalize_config({
                 "mode": "g4",
+                "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
                 "stopMode": "duration",
                 "stopDuration": 90,
                 "retryWait": 60,
@@ -477,6 +478,7 @@ class TestCoreLogicAndContracts(ConsoleServerTestBase):
     def test_backoff_and_circuit_breaker_config_and_alert(self):
         cfg = server.normalize_config({
             "mode": "g4",
+            "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
             "retryWait": 120,
             "maxRetryWait": 60,  # 小于 retryWait 应被拉齐
             "circuitBreaker": 15,
@@ -1323,6 +1325,10 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         stub_unified = self.root / "scripts" / "ninfer" / "deploy-unified.sh"
         stub_unified.parent.mkdir(parents=True, exist_ok=True)
         stub_unified.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        server.save_config(server.normalize_config({
+            "mode": "g4",
+            "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
+        }))
 
         fake_sessions = {
             "known": True,
@@ -2521,6 +2527,821 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
                 local_user_re.search(content),
                 f"文件 {p.relative_to(repo_root)} 含硬编码本机用户绝对路径",
             )
+
+
+class TestPerformanceOptimizations(ConsoleServerTestBase):
+    """一、二、三阶段全套性能优化回归与真实接缝测试。"""
+
+    def setUp(self):
+        super().setUp()
+        with server.model_catalog.DRIVE_INDEX_LOCK:
+            server.model_catalog.DRIVE_INDEX_CACHE.update({
+                "checked_monotonic": 0.0,
+                "checked_at": "",
+                "available": False,
+                "stale": False,
+                "files": [],
+                "quota": {"known": False},
+                "error": "",
+                "rclone_bin": "",
+                "conf_path": "",
+            })
+            server.model_catalog._DRIVE_REFRESH_STATE.update({
+                "refreshing": False,
+                "conf_path": "",
+                "event": None,
+            })
+        with server._FILE_CACHE_LOCK:
+            server._ENV_KV_CACHE.clear()
+            server._CONFIG_FILE_CACHE.update({"key": None, "value": None})
+            server._ACQUIRE_METRICS_CACHE.clear()
+            server._DEPLOY_SUBSTAGE_CACHE.clear()
+            server._DRIVE_CACHE_STATUS_CACHE.update({"key": None, "value": None})
+            server._API_LOGS_CACHE.clear()
+            server._HTML_ASSET_CACHE.update({"key": None, "raw": b"", "gzip": b"", "etag": ""})
+
+    def test_status_and_catalog_never_block_on_slow_drive_scan(self):
+        """P0 核心：即使后台 rclone 扫描慢卡 2 秒持锁，/api/status 与 /api/catalog?force=0 必须毫秒级返回。"""
+        snap = self.private_dir / "drive-index-cache.json"
+        snap.write_text(json.dumps({
+            "checked_at": "11:11:11",
+            "files": [{"name": "fast-snap.gguf", "size": 5 * (1024 ** 3), "size_gb": 5.0, "kind": "weight", "format": "gguf"}],
+            "quota": {"known": True, "total": 100 * (1024 ** 3), "used": 10 * (1024 ** 3), "free": 90 * (1024 ** 3), "free_text": "90.00 GiB", "total_text": "100.00 GiB", "used_text": "10.00 GiB"},
+        }), encoding="utf-8")
+
+        scan_started = threading.Event()
+        release_scan = threading.Event()
+        scan_calls = []
+
+        def slow_rclone(cmd, **kwargs):
+            scan_calls.append(cmd)
+            scan_started.set()
+            release_scan.wait(timeout=3.0)
+            return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+        fake_probes = {
+            "cloud": {"known": True, "items": [], "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "usage": {"known": True, "balance": 100.0, "rate": 0.0, "assignments": 0, "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "public_health": {"known": True, "ok": False, "code": 502, "url": "https://llm.test.local/health", "checked_at": "12:00:00", "error": ""},
+            "vps_tunnel": {"known": True, "ok": True, "host": "127.0.0.1", "port": 7000, "latency_ms": 1.0, "checked_at": "12:00:00", "error": ""},
+        }
+
+        with mock.patch.object(server.model_catalog.shutil, "which", return_value="/usr/local/bin/rclone"), \
+             mock.patch.object(server.model_catalog.subprocess, "run", side_effect=slow_rclone), \
+             mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes):
+            # 后台启动一次慢扫描占住 DRIVE_SCAN_RUN_LOCK
+            t = threading.Thread(target=server.model_catalog.scan_drive_files, args=(self.private_dir, True), daemon=True)
+            t.start()
+            self.assertTrue(scan_started.wait(timeout=2.0))
+
+            t0 = time.monotonic()
+            st1, _, raw1 = self.request("GET", "/api/status")
+            dt1 = time.monotonic() - t0
+            st2, _, raw2 = self.request("GET", "/api/catalog?force=0")
+            dt2 = time.monotonic() - t0
+
+            release_scan.set()
+            t.join(timeout=3.0)
+
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+        self.assertLess(dt1, 0.5, f"/api/status 不应被 Drive 扫描阻塞，实际耗时 {dt1:.2f}s")
+        self.assertLess(dt2, 0.5, f"/api/catalog?force=0 不应被 Drive 扫描阻塞，实际耗时 {dt2:.2f}s")
+        d1 = json.loads(raw1.decode("utf-8"))
+        d2 = json.loads(raw2.decode("utf-8"))
+        self.assertTrue(d1["drive_refreshing"])
+        self.assertTrue(d2["drive"]["refreshing"])
+        self.assertTrue(any(f["name"] == "fast-snap.gguf" for f in d2["drive"]["files"]))
+
+    def test_probe_singleflight_deduplicates_concurrent_force_refreshes(self):
+        """P0 核心：并发 4 线程 force=True 查询云端会话时，Singleflight 仅执行 1 次底层刷新。"""
+        original = dict(server.SESSION_CACHE)
+        started = threading.Event()
+        release = threading.Event()
+        call_count = {"n": 0}
+
+        def slow_refresh():
+            call_count["n"] += 1
+            started.set()
+            release.wait(timeout=2.0)
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE.update({
+                    "checked_monotonic": time.monotonic(),
+                    "checked_at": "12:00:01",
+                    "known": True,
+                    "items": [{"name": "g4-ninfer", "hardware": "G4"}],
+                    "error": "",
+                    "consecutive_failures": 0,
+                    "refreshing": False,
+                })
+                return server._snapshot_session_cache()
+
+        try:
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE["refreshing"] = False
+                server.SESSION_CACHE["checked_monotonic"] = 0.0
+                server._PROBE_EVENTS["session"] = None
+
+            results = []
+            with mock.patch.object(server, "_refresh_cloud_sessions", side_effect=slow_refresh):
+                threads = [
+                    threading.Thread(target=lambda: results.append(server.get_cloud_sessions(force=True)))
+                    for _ in range(4)
+                ]
+                for th in threads:
+                    th.start()
+                self.assertTrue(started.wait(timeout=2.0))
+                time.sleep(0.08)
+                release.set()
+                for th in threads:
+                    th.join(timeout=3.0)
+
+            self.assertEqual(call_count["n"], 1, f"4 路并发刷新应被 Singleflight 合并为 1 次，实际 {call_count['n']} 次")
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(r["known"] and r["items"][0]["name"] == "g4-ninfer" for r in results))
+        finally:
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE.clear()
+                server.SESSION_CACHE.update(original)
+                server._PROBE_EVENTS["session"] = None
+
+    def test_http11_keepalive_gzip_and_etag_304_for_index_and_logs(self):
+        """阶段 1+2：验证 HTTP/1.1 Keep-Alive 复用、Gzip 压缩、首页 ETag 304 及 /api/logs 304 零读盘。"""
+        import gzip as _gzip
+
+        # 放入较大的测试页面验证 gzip 压缩率与 ETag 304
+        big_html = "<!doctype html><html><body>" + ("Colab Performance Test Block " * 400) + "</body></html>"
+        (self.web_dir / "index.html").write_text(big_html, encoding="utf-8")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            # 1. 同一 TCP 连接第 1 次请求：带 gzip，返回 200 + Content-Encoding: gzip + ETag
+            conn.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+            r1 = conn.getresponse()
+            b1 = r1.read()
+            self.assertEqual(r1.version, 11, "必须启用 HTTP/1.1 协议")
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader("Content-Encoding"), "gzip")
+            self.assertLess(len(b1), len(big_html.encode("utf-8")) // 5)
+            self.assertEqual(_gzip.decompress(b1).decode("utf-8"), big_html)
+            etag = r1.getheader("ETag")
+            self.assertTrue(bool(etag))
+
+            # 2. 同一连接第 2 次请求：带 If-None-Match 命中 304 Not Modified（0 字节传输且不发 Content-Length）
+            conn.request("GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": etag})
+            r2 = conn.getresponse()
+            b2 = r2.read()
+            self.assertEqual(r2.status, 304)
+            self.assertIsNone(r2.getheader("Content-Length"))
+            self.assertEqual(b2, b"")
+
+            # 2.5 验证 Accept-Encoding: gzip;q=0 不会被强行压缩
+            conn.request("GET", "/", headers={"Accept-Encoding": "gzip;q=0"})
+            r2b = conn.getresponse()
+            b2b = r2b.read()
+            self.assertEqual(r2b.status, 200)
+            self.assertIsNone(r2b.getheader("Content-Encoding"))
+            self.assertEqual(b2b.decode("utf-8"), big_html)
+
+            # 3. 同一连接第 3 次请求：/api/logs 首次 200 + ETag，再查 304 且不触发 read_tail_with_meta
+            log_f = self.log_dir / "keepalive-g4-ninfer.log"
+            log_f.write_text(
+                "\n".join(f"2026-12-27 10:{i // 60:02d}:{i % 60:02d} ALIVE 第 {i} 次双保险真保活在线" for i in range(1, 40)) + "\n",
+                encoding="utf-8",
+            )
+            conn.request("GET", "/api/logs?source=keepalive&limit=100", headers={"Accept-Encoding": "gzip"})
+            r3 = conn.getresponse()
+            b3 = r3.read()
+            self.assertEqual(r3.status, 200)
+            self.assertEqual(r3.getheader("Content-Encoding"), "gzip")
+            log_etag = r3.getheader("ETag")
+            self.assertTrue(bool(log_etag))
+            log_data = json.loads(_gzip.decompress(b3).decode("utf-8"))
+            self.assertEqual(log_data["total"], 39)
+
+            with mock.patch.object(server, "read_tail_with_meta", side_effect=AssertionError("304 命中不得再次读盘")):
+                conn.request("GET", "/api/logs?source=keepalive&limit=100", headers={"If-None-Match": log_etag})
+                r4 = conn.getresponse()
+                b4 = r4.read()
+            self.assertEqual(r4.status, 304)
+            self.assertEqual(b4, b"")
+
+            # 追加新日志后旧 ETag 自动失效返回 200 新数据
+            with open(log_f, "a", encoding="utf-8") as f:
+                f.write("2026-12-27 11:00:00 ALIVE 第 40 次双保险真保活在线\n")
+            conn.request("GET", "/api/logs?source=keepalive&limit=100", headers={"If-None-Match": log_etag})
+            r5 = conn.getresponse()
+            b5 = r5.read()
+            self.assertEqual(r5.status, 200)
+            self.assertEqual(json.loads(b5.decode("utf-8"))["total"], 40)
+            self.assertNotEqual(r5.getheader("ETag"), log_etag)
+
+            # 4. 验证 HTTP/1.1 POST 提前拒绝时显式关闭连接（防未读 body 串包 Desync）
+            conn.request(
+                "POST",
+                "/api/config",
+                body='{"mode":"g4"}',
+                headers={"Content-Type": "text/plain"},
+            )
+            r6 = conn.getresponse()
+            r6.read()
+            self.assertEqual(r6.status, 415)
+            self.assertEqual((r6.getheader("Connection") or "").lower(), "close")
+        finally:
+            conn.close()
+
+    def test_inprocess_colab_cli_probes_and_cli_fallback(self):
+        """阶段 3：进程内直调 colab_cli 零子进程开销，且导入/调用异常时自动回退 CLI 子进程。"""
+        import sys as _sys
+        import types
+
+        fake_assign_1 = types.SimpleNamespace(
+            endpoint="gpu-g4-ep-11112222",
+            accelerator=types.SimpleNamespace(value="G4"),
+            machine_shape=types.SimpleNamespace(name="STANDARD"),
+        )
+        fake_assign_2 = types.SimpleNamespace(
+            endpoint="gpu-a100-ep-99998888",
+            accelerator="A100",
+            machine_shape=types.SimpleNamespace(name="HIGH_RAM"),
+        )
+        fake_store = mock.Mock()
+        fake_store.list.return_value = {
+            "g4-ninfer": types.SimpleNamespace(endpoint="gpu-g4-ep-11112222"),
+        }
+        fake_client = mock.Mock()
+        fake_client.list_assignments.return_value = [fake_assign_1, fake_assign_2]
+        fake_client.get_consumption_user_info.return_value = types.SimpleNamespace(
+            paid_compute_units_balance=1234.5,
+            consumption_rate_hourly=11.9,
+            assignments_count=2,
+        )
+
+        mod_pkg = types.ModuleType("colab_cli")
+        mod_common = types.ModuleType("colab_cli.common")
+        mod_common.state = types.SimpleNamespace(client=fake_client, store=fake_store)
+
+        orig_sess = dict(server.SESSION_CACHE)
+        orig_usage = dict(server.USAGE_CACHE)
+        try:
+            with mock.patch.dict(_sys.modules, {"colab_cli": mod_pkg, "colab_cli.common": mod_common}), \
+                 mock.patch.object(server.subprocess, "run", side_effect=AssertionError("进程内快路径不应派生子进程")):
+                sess_res = server._refresh_cloud_sessions()
+                usage_res = server._refresh_colab_usage()
+
+            self.assertTrue(sess_res["known"])
+            self.assertEqual(len(sess_res["items"]), 2)
+            self.assertEqual(sess_res["items"][0]["name"], "g4-ninfer")
+            self.assertFalse(sess_res["items"][0]["orphaned"])
+            self.assertEqual(sess_res["items"][1]["name"], "?")
+            self.assertTrue(sess_res["items"][1]["orphaned"])
+            self.assertTrue(usage_res["known"])
+            self.assertAlmostEqual(usage_res["balance"], 1234.5)
+            self.assertAlmostEqual(usage_res["rate"], 11.9)
+            self.assertEqual(usage_res["assignments"], 2)
+
+            # 异常回退 CLI 验证：进程内 client 抛错时自动透明降级 subprocess.run(["colab", "sessions"])
+            fake_client.list_assignments.side_effect = RuntimeError("sdk transient error")
+            fake_proc = mock.Mock(returncode=0, stdout="[colab] No active sessions found on server.\n", stderr="")
+            with mock.patch.dict(_sys.modules, {"colab_cli": mod_pkg, "colab_cli.common": mod_common}), \
+                 mock.patch.object(server.subprocess, "run", return_value=fake_proc) as sub_mock:
+                fallback_res = server._refresh_cloud_sessions()
+            self.assertTrue(fallback_res["known"])
+            self.assertEqual(fallback_res["items"], [])
+            sub_mock.assert_called_once()
+        finally:
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE.clear()
+                server.SESSION_CACHE.update(orig_sess)
+            with server.USAGE_CACHE_LOCK:
+                server.USAGE_CACHE.clear()
+                server.USAGE_CACHE.update(orig_usage)
+
+    def test_log_rotation_preserves_inode_and_tail_lines(self):
+        """阶段 3：日志超限原地截断保留末尾整行并维持 inode 不变（兼容外部 bash >>）。"""
+        lf = self.log_dir / "big-test.log"
+        lines = [f"2026-12-27 12:00:{i % 60:02d} LINE-{i:05d} " + ("X" * 80) for i in range(400)]
+        lf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        orig_ino = lf.stat().st_ino
+        orig_size = lf.stat().st_size
+        self.assertGreater(orig_size, 20000)
+
+        rotated = server.rotate_log_if_needed(lf, max_bytes=16384, keep_bytes=6000)
+        self.assertTrue(rotated)
+        new_stat = lf.stat()
+        self.assertEqual(new_stat.st_ino, orig_ino, "原地截断必须保持 inode 不变")
+        self.assertLessEqual(new_stat.st_size, 6000)
+        kept_lines = lf.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(kept_lines[0].startswith("2026-12-27 "), f"首行不应被拦腰截断：{kept_lines[0]}")
+        self.assertIn("LINE-00399", kept_lines[-1])
+
+    def test_acquire_metrics_file_cache_hit_and_invalidation(self):
+        """阶段 2：acquire-gpu.log 未变化时命中指纹缓存跳过重复读盘，追加后立刻失效更新。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        lf = self.log_dir / "acquire-gpu.log"
+        lf.write_text(f"{today} 16:00:00 [g4] FAIL HTTP 503\n", encoding="utf-8")
+
+        with mock.patch.object(server, "read_tail", wraps=server.read_tail) as spy_tail:
+            m1 = server.parse_acquire_log_metrics(lf)
+            m2 = server.parse_acquire_log_metrics(lf)
+            self.assertEqual(spy_tail.call_count, 1, "文件未变应命中缓存，只读盘 1 次")
+            self.assertEqual(m1["g4"]["attempts_today"], 1)
+            self.assertEqual(m2["g4"]["attempts_today"], 1)
+
+            with open(lf, "a", encoding="utf-8") as f:
+                f.write(f"{today} 16:01:30 [g4] FAIL HTTP 503\n")
+            m3 = server.parse_acquire_log_metrics(lf)
+            self.assertEqual(spy_tail.call_count, 2)
+            self.assertEqual(m3["g4"]["attempts_today"], 2)
+
+    def test_frontend_html_performance_hooks_present(self):
+        """验证前端关键性能优化钩子齐全：首屏并发、签名防抖、秒表局部刷新、ETag 304 与后台降频。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "Promise.all([syncStatus(), loadCatalog(false)])",
+            "gpuStageRenderSig",
+            "driveRenderSig",
+            "clusterRenderSig",
+            "logRenderSig",
+            "updateClusterSlotClocks",
+            "If-None-Match",
+            "schedulePollTimers",
+            "contain: content;",
+        ):
+            self.assertIn(token, html, f"前端缺少性能优化钩子：{token}")
+
+
+class TestSetupCenterCleanInitAndDynamicEndpoint(ConsoleServerTestBase):
+    """干净初始态 + 前端直配中心（Colab/Drive/VPS）+ 按访问入口动态显示对话地址。"""
+
+    def setUp(self):
+        super().setUp()
+        with server.model_catalog.DRIVE_INDEX_LOCK:
+            server.model_catalog.DRIVE_INDEX_CACHE.update({
+                "checked_monotonic": 0.0,
+                "checked_at": "",
+                "available": False,
+                "stale": False,
+                "files": [],
+                "quota": {"known": False},
+                "error": "",
+                "rclone_bin": "",
+                "conf_path": "",
+                "drive_dir": "LLM_Models",
+            })
+            server.model_catalog._DRIVE_REFRESH_STATE.update({
+                "refreshing": False,
+                "conf_path": "",
+                "drive_dir": "LLM_Models",
+                "event": None,
+            })
+        with server._FILE_CACHE_LOCK:
+            server._ENV_KV_CACHE.clear()
+            server._CONFIG_FILE_CACHE.update({"key": None, "value": None})
+            server._DRIVE_CACHE_STATUS_CACHE.update({"key": None, "value": None})
+        with server._OAUTH_FLOWS_LOCK:
+            server._COLAB_OAUTH_FLOWS.clear()
+            server._DRIVE_OAUTH_FLOWS.clear()
+
+    def test_clean_initial_state_no_fake_drive_models_and_no_default_qwen4(self):
+        """全新部署：无 rclone.conf 时云盘列表为空、不预选 Qwen4、且禁止未选模型开抢。"""
+        (self.private_dir / "credentials" / "rclone.conf").unlink(missing_ok=True)
+        (self.private_dir / "credentials" / "ninfer.env").unlink(missing_ok=True)
+        (self.private_dir / "console_config.json").unlink(missing_ok=True)
+
+        fake_probes = {
+            "cloud": {"known": False, "items": [], "checked_at": "12:00:00", "error": "未登录 Colab", "consecutive_failures": 1},
+            "usage": {"known": False, "balance": None, "rate": None, "assignments": 0, "checked_at": "12:00:00", "error": "未登录 Colab", "consecutive_failures": 1},
+            "public_health": {"known": False, "ok": False, "code": 0, "url": "http://127.0.0.1:18080/health", "checked_at": "12:00:00", "error": ""},
+            "vps_tunnel": {"known": False, "ok": False, "host": "", "port": 7000, "latency_ms": 0.0, "checked_at": "12:00:00", "error": ""},
+        }
+        with mock.patch.object(server, "fetch_status_probes", return_value=fake_probes):
+            st_cat, _, raw_cat = self.request("GET", "/api/catalog?force=1")
+            st_drv, _, raw_drv = self.request("GET", "/api/drive-models?force=1")
+            st_st, _, raw_st = self.request("GET", "/api/status")
+
+        self.assertEqual(st_cat, 200)
+        cat = json.loads(raw_cat.decode("utf-8"))
+        self.assertFalse(cat["drive"]["available"])
+        self.assertEqual(cat["drive"]["models"], [], "云盘未连接时绝不能硬塞内置 Qwen4 模型列表")
+        self.assertIsNone(cat["current_match"]["model"])
+        self.assertTrue(cat["current_match"]["unselected"])
+        self.assertFalse(cat["current_match"]["valid"])
+
+        self.assertEqual(st_drv, 200)
+        drv = json.loads(raw_drv.decode("utf-8"))
+        self.assertEqual(drv["models"], [])
+
+        self.assertEqual(st_st, 200)
+        status_data = json.loads(raw_st.decode("utf-8"))
+        self.assertIsNone(status_data["config"]["selectedModel"])
+        self.assertTrue(status_data["model_match"]["unselected"])
+        self.assertFalse(status_data["preflight"]["ready"])
+
+        # 即使环境放行，未选模型时也不可开抢
+        ok_start, msg_start = server.start_window_with_config(server.load_config())
+        self.assertFalse(ok_start)
+        self.assertIn("选择目标模型", msg_start)
+
+        # 当云盘真正扫描到对应文件时，才会展示对应模型，并尊重自定义 driveModelsDir
+        server.save_config(server.normalize_config({"driveModelsDir": "My_Models"}))
+        fake_scan_hit = {
+            "available": True,
+            "stale": False,
+            "refreshing": False,
+            "checked_at": "12:00:01",
+            "error": "",
+            "drive_dir": "My_Models",
+            "quota": {"known": True, "free": 50 * (1024 ** 3), "total": 100 * (1024 ** 3), "used": 50 * (1024 ** 3), "free_text": "50.00 GiB", "total_text": "100.00 GiB", "used_text": "50.00 GiB"},
+            "files": [
+                {"name": "demo-7b-q4_k_m.gguf", "size": 4 * (1024 ** 3), "size_gb": 4.0, "kind": "weight", "format": "gguf"},
+            ],
+        }
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan_hit):
+            built = server.model_catalog.build_drive_models_catalog(self.private_dir, force=True)
+        self.assertEqual(len(built["models"]), 1)
+        self.assertEqual(built["models"][0]["file"], "demo-7b-q4_k_m.gguf")
+        self.assertEqual(built["drive_dir"], "My_Models")
+
+    def test_dynamic_endpoint_follows_request_host_while_health_stays_loopback(self):
+        """免 VPS 模式下对话入口按访问 Host / X-Forwarded-Host 动态展示，探活锁定回环防 SSRF。"""
+        (self.private_dir / "credentials" / "ninfer.env").unlink(missing_ok=True)
+
+        ep_lan = server.resolve_endpoint_info(request_host="192.168.1.88:18888")
+        self.assertEqual(ep_lan["access_mode"], "local_forward")
+        self.assertEqual(ep_lan["base_url"], "http://192.168.1.88:18080")
+        self.assertEqual(ep_lan["display_host"], "192.168.1.88")
+        self.assertEqual(ep_lan["health_url"], "http://127.0.0.1:18080/health")
+
+        ep_v6 = server.resolve_endpoint_info(request_host="[::1]:18888")
+        self.assertEqual(ep_v6["base_url"], "http://[::1]:18080")
+        self.assertEqual(ep_v6["health_url"], "http://127.0.0.1:18080/health")
+
+        # 畸形 Host 必须安全回落到 127.0.0.1
+        ep_bad = server.resolve_endpoint_info(request_host="evil.com/path@hack")
+        self.assertEqual(ep_bad["base_url"], "http://127.0.0.1:18080")
+
+        # HTTP 接缝：通过 X-Forwarded-Host 访问 /api/status 和 /api/setup/status
+        fake_probes = {
+            "cloud": {"known": True, "items": [], "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "usage": {"known": True, "balance": 50.0, "rate": 0.0, "assignments": 0, "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "public_health": {"known": False, "ok": False, "code": 0, "url": "http://127.0.0.1:18080/health", "checked_at": "12:00:00", "error": ""},
+            "vps_tunnel": {"known": False, "ok": False, "host": "", "port": 7000, "latency_ms": 0.0, "checked_at": "12:00:00", "error": ""},
+        }
+        with mock.patch.object(server, "fetch_status_probes", return_value=fake_probes):
+            st1, _, raw1 = self.request("GET", "/api/status", headers={"X-Forwarded-Host": "10.0.0.66:18888"})
+            st2, _, raw2 = self.request("GET", "/api/setup/status", headers={"X-Forwarded-Host": "nas.home.arpa:18888"})
+        self.assertEqual(st1, 200)
+        self.assertEqual(json.loads(raw1.decode("utf-8"))["endpoint"]["base_url"], "http://10.0.0.66:18080")
+        self.assertEqual(st2, 200)
+        self.assertEqual(json.loads(raw2.decode("utf-8"))["vps"]["base_url"], "http://nas.home.arpa:18080")
+
+    def test_setup_center_drive_vps_colab_apis_and_secret_redaction(self):
+        """直配中心全链路：Drive 粘贴/纯 JSON/OAuth/解绑、VPS 切换保留密钥、Colab 授权与密钥零回显。"""
+        # 1. Drive 粘贴纯 token JSON + 自定义目录名（同时校验目录穿越被拦截）
+        st_bad_dir, _, raw_bad_dir = self.request(
+            "POST",
+            "/api/setup/drive/save",
+            body=json.dumps({"raw_conf": '{"access_token":"tok-a","refresh_token":"ref-secret-1"}', "drive_dir": "../etc"}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_bad_dir, 400)
+        self.assertIn("目录名无效", json.loads(raw_bad_dir.decode("utf-8"))["msg"])
+
+        fake_ok_scan = {
+            "available": True,
+            "stale": False,
+            "files": [{"name": "tiny.gguf", "size": 1024 ** 3, "size_gb": 1.0, "kind": "weight", "format": "gguf"}],
+            "quota": {"known": True, "free": 20 * (1024 ** 3), "total": 50 * (1024 ** 3), "used": 30 * (1024 ** 3), "free_text": "20.00 GiB", "total_text": "50.00 GiB", "used_text": "30.00 GiB"},
+            "error": "",
+            "checked_at": "12:00:00",
+        }
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_ok_scan):
+            st_drv, _, raw_drv = self.request(
+                "POST",
+                "/api/setup/drive/save",
+                body=json.dumps({
+                    "raw_conf": '{"access_token":"tok-a","refresh_token":"ref-secret-999"}',
+                    "drive_dir": "Custom_LLM",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_drv, 200)
+        res_drv = json.loads(raw_drv.decode("utf-8"))
+        self.assertTrue(res_drv["ok"])
+        conf_path = self.private_dir / "credentials" / "rclone.conf"
+        self.assertTrue(conf_path.is_file())
+        self.assertEqual(conf_path.stat().st_mode & 0o777, 0o600)
+        self.assertIn("[gdrive]", conf_path.read_text(encoding="utf-8"))
+        self.assertEqual(server.load_config()["driveModelsDir"], "Custom_LLM")
+
+        # 2. Drive OAuth Start + Callback（高熵 state 防伪造 + 正常换票落盘）
+        st_oa, _, raw_oa = self.request(
+            "POST",
+            "/api/setup/drive/oauth/start",
+            body=json.dumps({
+                "client_id": "12345.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-super-secret",
+                "drive_dir": "OAuth_Models",
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_oa, 200)
+        oa = json.loads(raw_oa.decode("utf-8"))
+        self.assertTrue(oa["ok"])
+        self.assertIn("accounts.google.com/o/oauth2/v2/auth", oa["auth_url"])
+
+        # 伪造 state 必须被拒绝
+        st_bad_cb, _, _ = self.request("GET", "/api/setup/drive/oauth/callback?state=forged-state&code=abc")
+        self.assertEqual(st_bad_cb, 400)
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "access_token": "ya29.fake-access",
+                    "refresh_token": "1//fake-refresh-secret",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }).encode("utf-8")
+
+        with mock.patch.object(server.urllib.request, "urlopen", return_value=_FakeResp()), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_ok_scan):
+            st_cb, _, raw_cb = self.request(
+                "GET",
+                f"/api/setup/drive/oauth/callback?state={server.urllib.parse.quote(oa['state'])}&code=4/0A-fake-code",
+            )
+        self.assertEqual(st_cb, 200)
+        self.assertIn("Google Drive 授权成功", raw_cb.decode("utf-8"))
+        self.assertIn("1//fake-refresh-secret", conf_path.read_text(encoding="utf-8"))
+
+        # 3. VPS 配置保存、留空保留原 FRP_TOKEN、拦截换行注入
+        with mock.patch.object(server, "get_vps_tunnel_status", return_value={"known": True, "ok": True, "latency_ms": 12.0}), \
+             mock.patch.object(server, "get_public_health", return_value={"known": True, "ok": False, "code": 502}):
+            st_v1, _, raw_v1 = self.request(
+                "POST",
+                "/api/setup/vps/save",
+                body=json.dumps({
+                    "mode": "vps",
+                    "local_port": 18080,
+                    "vps_host": "203.0.113.10",
+                    "llm_subdomain": "llm.demo.example",
+                    "frp_token": "frp-secret-xyz",
+                    "api_token": "api-secret-xyz",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_v1, 200)
+            self.assertEqual(json.loads(raw_v1.decode("utf-8"))["endpoint"]["base_url"], "https://llm.demo.example")
+
+            # 二次保存留空 frp_token 应保留原密钥
+            st_v2, _, _ = self.request(
+                "POST",
+                "/api/setup/vps/save",
+                body=json.dumps({
+                    "mode": "vps",
+                    "local_port": 18081,
+                    "vps_host": "203.0.113.11",
+                    "llm_subdomain": "llm2.demo.example",
+                    "frp_token": "",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_v2, 200)
+            env_txt = (self.private_dir / "credentials" / "ninfer.env").read_text(encoding="utf-8")
+            self.assertIn("FRP_TOKEN='frp-secret-xyz'", env_txt)
+            self.assertEqual((self.private_dir / "credentials" / "ninfer.env").stat().st_mode & 0o777, 0o600)
+
+        # 拦截 Shell 命令注入（$(...) / `...` / 换行 / 单引号）与非法主机名、危险 rclone 键、目录名 "."
+        for bad_vps in (
+            {"mode": "vps", "vps_host": "1.2.3.4\nINJECT=1", "llm_subdomain": "a.b.c", "frp_token": "tok"},
+            {"mode": "vps", "vps_host": "203.0.113.10", "llm_subdomain": "llm.demo.example", "frp_token": "$(id)"},
+            {"mode": "vps", "vps_host": "203.0.113.10", "llm_subdomain": "llm.demo.example", "frp_token": "ok", "api_token": "`whoami`"},
+            {"mode": "vps", "vps_host": "169.254.169.254", "llm_subdomain": "llm.demo.example", "frp_token": "ok"},
+            {"mode": "vps", "vps_host": "203.0.113.10", "llm_subdomain": "127.0.0.1", "frp_token": "ok"},
+        ):
+            st_inj, _, _ = self.request(
+                "POST",
+                "/api/setup/vps/save",
+                body=json.dumps(bad_vps),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_inj, 400, f"应拦截危险 VPS/env 输入：{bad_vps}")
+
+        # 拦截危险 rclone.conf 键（如 service_account_file）不会被透传落盘，且拒绝 "." 目录名
+        st_dot, _, _ = self.request(
+            "POST",
+            "/api/setup/drive/save",
+            body=json.dumps({"raw_conf": '{"access_token":"t","refresh_token":"r"}', "drive_dir": "."}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_dot, 400)
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_ok_scan):
+            st_sa, _, _ = self.request(
+                "POST",
+                "/api/setup/drive/save",
+                body=json.dumps({
+                    "raw_conf": '[gdrive]\ntype = drive\nclient_id = 12345.apps.googleusercontent.com\nservice_account_file = /etc/passwd\ntoken = {"access_token":"t","refresh_token":"r"}\n',
+                    "drive_dir": "Clean_Dir",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_sa, 200)
+        self.assertNotIn("service_account_file", conf_path.read_text(encoding="utf-8"))
+
+        # 磁盘快照必须按 drive_dir 隔离，避免切换新目录后串显旧目录模型
+        snap_file = server.model_catalog._drive_snapshot_file(self.private_dir)
+        snap_file.write_text(json.dumps({
+            "checked_at": "12:00:00",
+            "drive_dir": "Dir_A",
+            "files": [{"name": "a.gguf", "size": 1024, "size_gb": 0.0, "kind": "weight", "format": "gguf"}],
+            "quota": {"known": False},
+        }), encoding="utf-8")
+        self.assertIsNotNone(server.model_catalog._read_drive_disk_snapshot(conf_path, snap_file, "Dir_A"))
+        self.assertIsNone(server.model_catalog._read_drive_disk_snapshot(conf_path, snap_file, "Dir_B"))
+
+        # 4. /api/setup/status 严禁回显任何明文密钥
+        st_ss, _, raw_ss = self.request("GET", "/api/setup/status")
+        self.assertEqual(st_ss, 200)
+        ss_txt = raw_ss.decode("utf-8")
+        for secret_val in ("frp-secret-xyz", "api-secret-xyz", "1//fake-refresh-secret", "GOCSPX-super-secret", "ya29.fake-access"):
+            self.assertNotIn(secret_val, ss_txt, f"/api/setup/status 泄露密钥：{secret_val}")
+        ss_obj = json.loads(ss_txt)
+        self.assertTrue(ss_obj["vps"]["has_frp_token"])
+        self.assertTrue(ss_obj["vps"]["has_api_token"])
+        self.assertTrue(ss_obj["drive"]["configured"])
+        self.assertTrue(ss_obj["drive"]["has_custom_client"])
+
+        # 5. Drive 解绑 + 切回 local 模式
+        st_clr, _, _ = self.request("POST", "/api/setup/drive/clear", body="{}", headers={"Content-Type": "application/json"})
+        self.assertEqual(st_clr, 200)
+        self.assertFalse(conf_path.exists())
+
+        with mock.patch.object(server, "get_vps_tunnel_status", return_value={"known": False, "ok": False}), \
+             mock.patch.object(server, "get_public_health", return_value={"known": False, "ok": False}):
+            st_loc, _, raw_loc = self.request(
+                "POST",
+                "/api/setup/vps/save",
+                body=json.dumps({"mode": "local", "local_port": 18090}),
+                headers={"Content-Type": "application/json", "X-Forwarded-Host": "192.168.50.9:18888"},
+            )
+        self.assertEqual(st_loc, 200)
+        self.assertEqual(json.loads(raw_loc.decode("utf-8"))["endpoint"]["base_url"], "http://192.168.50.9:18090")
+
+        # 6. Colab Finish 无效 flow_id 拒绝 + 跨站 CSRF Origin 拒绝
+        st_cf, _, _ = self.request(
+            "POST",
+            "/api/setup/colab/finish",
+            body=json.dumps({"flow_id": "non-existent", "code": "4/0A-demo"}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_cf, 400)
+        st_csrf, _, _ = self.request(
+            "POST",
+            "/api/setup/vps/save",
+            body=json.dumps({"mode": "local"}),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.attacker.invalid"},
+        )
+        self.assertEqual(st_csrf, 403)
+
+    def test_frontend_html_setup_center_and_dynamic_endpoint_hooks(self):
+        """验证前端配置中心弹窗、干净初始态与按访问入口动态解析逻辑存在且无旧 Qwen4 预设按钮残余。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "setupModal",
+            "btnOpenSetup",
+            "openSetupModal",
+            "resolveDisplayEndpoint",
+            "refreshSetupOnReturn",
+            "/api/setup/status",
+            "/api/setup/colab/start",
+            "/api/setup/colab/finish",
+            "/api/setup/drive/save",
+            "/api/setup/drive/oauth/start",
+            "/api/setup/vps/save",
+            "尚未连接 Google Drive 云盘",
+            "Qwen4 ninfer",
+        ):
+            self.assertIn(token, html, f"前端缺少关键要素：{token}")
+        self.assertNotIn("presetDriveV3", html, "左侧快捷按钮不应保留写死的 Qwen4 云盘预设")
+        self.assertNotIn("presetG4Flagship", html, "左侧快捷按钮不应保留写死的 G4 Qwen4 预设")
+
+    def test_ocr_delegate_fixes_regression(self):
+        """OCR 委托审查全套回归：chunked POST 拦截、redeploy 目录透传、代际号防竞态与 OAuth 失败契约统一。"""
+        # 1. HTTP/1.1 POST 带 Transfer-Encoding: chunked 必须拒绝返回 501 且关闭连接防 desync
+        st_chk, hdrs_chk, _ = self.request(
+            "POST",
+            "/api/config",
+            body="0\r\n\r\n",
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+        )
+        self.assertEqual(st_chk, 501)
+        self.assertEqual((hdrs_chk.get("Connection") or "").lower(), "close")
+
+        # 2. redeploy 必须透传 DRIVE_MODELS_DIR 且 build_deploy_spec 写入 drive_models_dir
+        stub_unified = self.root / "scripts" / "ninfer" / "deploy-unified.sh"
+        stub_unified.parent.mkdir(parents=True, exist_ok=True)
+        stub_unified.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        cfg_custom = server.save_config(server.normalize_config({
+            "mode": "g4",
+            "driveModelsDir": "Team_Models",
+            "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
+        }))
+        spec_out = server.model_catalog.build_deploy_spec("g4", cfg_custom)
+        self.assertEqual(spec_out["drive_models_dir"], "Team_Models")
+
+        captured_env = {}
+
+        class _FakeProc:
+            pid = 99999
+
+        def _capture_popen(cmd, cwd=None, env=None, **kwargs):
+            captured_env.update(env or {})
+            return _FakeProc()
+
+        fake_sessions = {"known": True, "items": [{"name": "g4-ninfer", "hardware": "G4"}], "names": ["g4-ninfer"], "error": ""}
+        fake_scan = {"available": True, "stale": False, "files": [], "checked_at": "12:00:00", "error": ""}
+        with mock.patch.object(server, "get_cloud_sessions", return_value=fake_sessions), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=_capture_popen):
+            st_rd, _, _ = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "redeploy"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_rd, 200)
+        self.assertEqual(captured_env.get("DRIVE_MODELS_DIR"), "Team_Models")
+
+        # 3. _reset_colab_caches 递增 epoch，防止在途旧探针回写已退出的账号余额
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_usage():
+            entered.set()
+            release.wait(timeout=2.0)
+            return {"known": True, "balance": 777.0, "rate": 1.0, "assignments": 1, "error": ""}
+
+        with mock.patch.object(server, "_query_colab_usage_inprocess", side_effect=_slow_usage):
+            t_u = threading.Thread(target=server._refresh_colab_usage, daemon=True)
+            t_u.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            server._reset_colab_caches()
+            release.set()
+            t_u.join(timeout=2.0)
+        with server.USAGE_CACHE_LOCK:
+            self.assertFalse(server.USAGE_CACHE["known"], "退出后在途旧探针结果不应回写缓存")
+            self.assertIsNone(server.USAGE_CACHE["balance"])
+
+        # 4. Drive 扫描代际号防竞态：扫描期间目录代际递增时，旧结果必须被丢弃
+        gen_before = server.model_catalog._DRIVE_REFRESH_STATE.get("generation", 0)
+        server.model_catalog._DRIVE_REFRESH_STATE["generation"] = gen_before + 2
+        with server.model_catalog.DRIVE_INDEX_LOCK:
+            server.model_catalog.DRIVE_INDEX_CACHE["files"] = []
+            server.model_catalog.DRIVE_INDEX_CACHE["available"] = False
+        stale_res = server.model_catalog._execute_drive_scan_sync(self.private_dir, force=True, expected_gen=gen_before)
+        self.assertFalse(stale_res["available"])
+
+        # 5. Drive OAuth 换票成功但扫描失败时统一返回 ok=False, saved=True, verified=False (HTTP 400)
+        st_oa, _, raw_oa = self.request(
+            "POST",
+            "/api/setup/drive/oauth/start",
+            body=json.dumps({"client_id": "cid.apps.googleusercontent.com", "client_secret": "csec", "drive_dir": "EmptyDir"}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_oa, 200)
+        oa_state = json.loads(raw_oa.decode("utf-8"))["state"]
+
+        class _TokResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"access_token": "tok-1", "refresh_token": "ref-1", "expires_in": 3600}).encode("utf-8")
+
+        fake_fail_scan = {"available": False, "stale": False, "files": [], "error": "directory not found", "checked_at": "12:00:00"}
+        with mock.patch.object(server.urllib.request, "urlopen", return_value=_TokResp()), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_fail_scan):
+            st_fin, _, raw_fin = self.request(
+                "POST",
+                "/api/setup/drive/oauth/finish",
+                body=json.dumps({"state": oa_state, "code": "4/0A-code"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_fin, 400)
+        fin_obj = json.loads(raw_fin.decode("utf-8"))
+        self.assertFalse(fin_obj["ok"])
+        self.assertTrue(fin_obj["saved"])
+        self.assertFalse(fin_obj["verified"])
 
 
 if __name__ == "__main__":

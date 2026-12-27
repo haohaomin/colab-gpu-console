@@ -844,7 +844,7 @@ body.log-expanded .terminal-body {
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 130ms ease;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
 }
 .preset-chip:hover { color: var(--fg); background: var(--surface-hover); }
 .preset-chip.active {
@@ -906,7 +906,7 @@ body.log-expanded .terminal-body {
   background: var(--surface-subtle);
   color: var(--muted);
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .quick-chip:hover { color: var(--fg); border-color: var(--accent-border); background: var(--accent-bg); }
 
@@ -1246,6 +1246,7 @@ body.log-expanded .terminal-body {
   line-height: 1.6;
   max-height: 300px;
   overflow-y: auto;
+  contain: content;
 }
 .log-line { display: flex; gap: 7px; align-items: baseline; padding: 2px 0; word-break: break-word; }
 .log-time { color: var(--term-muted); flex-shrink: 0; }
@@ -1413,6 +1414,60 @@ body.log-expanded .terminal-body {
 }
 
 /* 轻提示 Toast（右下角悬浮，高层级确保弹窗与状态舱内反馈清晰可见） */
+.setup-step-box {
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  border-radius: 10px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.setup-step-title { font-size: 12.5px; font-weight: 700; color: var(--fg); display: flex; align-items: center; gap: 6px; }
+.setup-step-desc { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.setup-textarea {
+  width: 100%;
+  min-height: 112px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-input);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.setup-textarea:focus { outline: none; border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px var(--accent-bg); }
+.setup-url-box {
+  display: none;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.setup-url-box.show { display: flex; }
+.setup-empty-card {
+  border: 1px dashed var(--border-strong);
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  padding: 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+.setup-empty-title { font-size: 13.5px; font-weight: 700; color: var(--fg); }
+.setup-empty-desc { font-size: 12px; color: var(--muted); line-height: 1.55; }
+.setup-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.field-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.gpu-tile.awaiting { opacity: 0.78; border-style: dashed; }
+
 .toast {
   position: fixed;
   bottom: 20px;
@@ -2107,6 +2162,10 @@ body.island-mounted .toast { bottom: 76px; }
         </div>
 
         <button type="button" class="btn" id="btnSoundToggle" title="抢到显卡、模型上线或异常熔断时播放清脆提示音">🔔 提示音: 开</button>
+        <button type="button" class="btn" id="btnOpenSetup" title="在网页中直接配置 Colab 登录授权、Google Drive 云盘与访问入口">
+          账号与云盘
+          <span class="dirty-dot" id="setupNeedDot"></span>
+        </button>
         <button type="button" class="btn" id="btnTopDiag" title="单次测试 Colab CPU/T4/G4 官方 API 连通性并自动释放">连通自检</button>
         <button type="button" class="btn" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">远端日志</button>
         <button type="button" class="btn" id="btnOpenSettings" title="定时自动停止、重试退避、保活频率与 Webhook 通知">
@@ -2196,7 +2255,7 @@ body.island-mounted .toast { bottom: 76px; }
             <span class="rail-num"><span class="rail-num-idx">5</span><span class="rail-spinner" aria-hidden="true"></span></span>
             <div class="rail-text">
               <div class="rail-title">对话入口</div>
-              <div class="rail-desc" id="stepDesc4">127.0.0.1:18080</div>
+              <div class="rail-desc" id="stepDesc4">检测中…</div>
             </div>
           </button>
         </div>
@@ -2296,6 +2355,7 @@ body.island-mounted .toast { bottom: 76px; }
           <span class="alert-banner-title">Colab 登录授权异常</span>
           <span id="authAlertDesc"></span>
         </div>
+        <button type="button" class="btn btn-sm btn-primary" id="btnAlertSetupColab">立即网页登录 Colab</button>
       </div>
 
       <div class="alert-banner danger" id="vpsAlertBanner" role="alert">
@@ -2303,6 +2363,7 @@ body.island-mounted .toast { bottom: 76px; }
           <span class="alert-banner-title">VPS 隧道 7000 端口不可达（将导致固定公网对话入口 502）</span>
           <span id="vpsAlertDesc"></span>
         </div>
+        <button type="button" class="btn btn-sm" id="btnAlertSetupVps">调整访问入口</button>
       </div>
 
       <div class="alert-banner warn" id="externalBanner" role="status">
@@ -2342,17 +2403,21 @@ body.island-mounted .toast { bottom: 76px; }
         </div>
 
         <div class="preset-inline" id="presetStrip">
-          <span class="preset-lead">快捷方案：</span>
-          <button type="button" class="preset-chip" data-preset="drive-v3" id="presetDriveV3">⚡ 云盘 Qwen4 (80G+)</button>
-          <button type="button" class="preset-chip" data-preset="g4-flagship" id="presetG4Flagship">🎯 G4 满血旗舰</button>
-          <button type="button" class="preset-chip" data-preset="hf-light" id="presetHfLight">💰 搜轻量 GGUF</button>
+          <span class="preset-lead">快速找模型：</span>
+          <button type="button" class="preset-chip" data-preset="hf-light" id="presetHfLight">⚡ 轻量 7B GGUF</button>
+          <button type="button" class="preset-chip" data-preset="hf-mid" id="presetHfMid">🚀 主流 14B GGUF</button>
+          <button type="button" class="preset-chip" data-preset="hf-big" id="presetHfBig">🧠 32B 旗舰 GGUF</button>
+          <button type="button" class="preset-chip" data-preset="drive-setup" id="presetDriveSetup">☁️ 配置云盘</button>
         </div>
 
-        <!-- 子视图 A：Google Drive 与内置库 -->
+        <!-- 子视图 A：Google Drive 真实云盘模型列表 -->
         <div class="panel-body" id="paneSrcDrive">
           <div class="drive-bar">
-            <span id="driveMetaText">正在扫描 Google 云盘 (gdrive:LLM_Models)…</span>
-            <button type="button" class="btn btn-sm" id="btnRefreshDrive">刷新云盘</button>
+            <span id="driveMetaText">正在检查 Google 云盘配置状态…</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnQuickConfigDrive">配置云盘</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshDrive">刷新云盘</button>
+            </div>
           </div>
           <div class="model-scroll" id="driveModelList"></div>
         </div>
@@ -2374,6 +2439,7 @@ body.island-mounted .toast { bottom: 76px; }
             <button type="button" class="quick-chip" data-hf-q="Qwen2.5-7B-Instruct GGUF">Qwen2.5-7B GGUF</button>
             <button type="button" class="quick-chip" data-hf-q="Qwen3-14B GGUF">Qwen3-14B GGUF</button>
             <button type="button" class="quick-chip" data-hf-q="DeepSeek-R1-Distill GGUF">DeepSeek-R1 GGUF</button>
+            <button type="button" class="quick-chip" data-hf-q="Qwen4 ninfer">Qwen4 ninfer</button>
             <button type="button" class="quick-chip" data-hf-q="ninfer">NInfer 权重</button>
           </div>
 
@@ -2386,7 +2452,7 @@ body.island-mounted .toast { bottom: 76px; }
           <div class="toggle-row" id="toggleAutoCache" role="switch" aria-checked="true" tabindex="0">
             <div>
               <div class="toggle-title">首次从 Hugging Face 下载后，顺手存一份到我的云盘</div>
-              <div class="toggle-sub">先上线对外服务，后台低优先级原子回传至 <code>gdrive:LLM_Models</code>，下次秒启</div>
+              <div class="toggle-sub">先上线对外服务，后台低优先级原子回传至 <code id="autoCacheDriveDirLabel">gdrive:LLM_Models</code>，下次秒启</div>
               <div class="quota-fit-hint ok" id="driveQuotaFitHint">正在检测云盘剩余容量…</div>
             </div>
             <div class="switch on" id="autoCacheKnob"></div>
@@ -2727,7 +2793,7 @@ body.island-mounted .toast { bottom: 76px; }
       </div>
       <div class="modal-body">
         <div class="note-box info" id="selftestEndpointExplain">
-          这里是给 Cursor / Cherry Studio / ChatBox 等 AI 客户端填写的 OpenAI 兼容地址；若未配置 VPS 与域名，系统会自动降级为本机直连转发（<code>http://127.0.0.1:18080/v1</code>）。
+          这里是给 Cursor / Cherry Studio / ChatBox 等 AI 客户端填写的 OpenAI 兼容地址；未配置 VPS 域名时，将按你当前访问控制台的地址自动展示本机直连转发入口。
         </div>
         <div class="note-box">后端使用本机凭据校验 <code>GET /v1/models</code> 并发起一次短对话请求，密钥永不下发到浏览器。</div>
         <div class="result-box" id="selftestResultBox">点击下方按钮立即发起真实推理测试。</div>
@@ -2882,6 +2948,153 @@ body.island-mounted .toast { bottom: 76px; }
     </div>
   </aside>
 
+  <!-- 一站式账号与云盘配置中心弹窗（Colab OAuth + Google Drive 双模式 + 访问入口） -->
+  <div class="modal-backdrop" id="setupModal" role="dialog" aria-modal="true" aria-labelledby="setupModalTitle">
+    <div class="modal-dialog" style="max-width:660px;">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title" id="setupModalTitle">账号、云盘与入口配置中心</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">无需进入容器命令行，全部凭据以 0600 权限保存在本地，且绝不回显明文密钥。</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="setupModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-tabs" id="setupTabs" role="tablist">
+        <button type="button" class="modal-tab-btn active" data-setup-pane="setupPaneColab">1. Colab 账号</button>
+        <button type="button" class="modal-tab-btn" data-setup-pane="setupPaneDrive">2. Google Drive 云盘</button>
+        <button type="button" class="modal-tab-btn" data-setup-pane="setupPaneVps">3. 访问入口（本机 / VPS）</button>
+      </div>
+
+      <div class="modal-body">
+
+        <!-- Tab 1: Colab OAuth 网页直连 -->
+        <div class="tab-pane active" id="setupPaneColab">
+          <div class="result-box" id="setupColabStatusBox">正在读取 Colab 授权状态…</div>
+
+          <div class="setup-step-box">
+            <div class="setup-step-title">第一步：打开官方 Google 授权页登录</div>
+            <div class="setup-step-desc">点击下方按钮生成授权链接，在浏览器打开并同意授权后，Google 页面会直接展示一串授权码。</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary" id="btnSetupColabStart">生成 Google 授权链接</button>
+              <button type="button" class="btn btn-danger" id="btnSetupColabLogout" style="display:none;">退出登录 / 换号</button>
+            </div>
+            <div class="setup-url-box" id="setupColabUrlBox">
+              <a id="setupColabAuthLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:700; text-decoration:underline; word-break:break-all; flex:1;">打开 Google 授权页 →</a>
+              <button type="button" class="btn btn-sm" id="btnSetupColabCopyUrl">复制链接</button>
+            </div>
+          </div>
+
+          <div class="setup-step-box">
+            <div class="setup-step-title">第二步：粘贴 Google 返回的授权码完成绑定</div>
+            <div class="setup-step-desc">把 Google 页面显示的授权码（或完整回调地址）粘到下方并点击绑定，无需重启容器即刻生效。</div>
+            <div style="display:flex; gap:8px;">
+              <input type="text" class="form-control mono" id="setupColabCodeInput" placeholder="粘贴 Google 授权码，如 4/0A...">
+              <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupColabFinish">完成绑定</button>
+            </div>
+          </div>
+
+          <div class="result-box" id="setupColabResultBox" style="display:none;"></div>
+        </div>
+
+        <!-- Tab 2: Google Drive 双模式配置 -->
+        <div class="tab-pane" id="setupPaneDrive">
+          <div class="result-box" id="setupDriveStatusBox">正在读取 Google Drive 配置状态…</div>
+
+          <div class="field-row" style="align-items:center;">
+            <label style="font-size:12.5px; font-weight:600; color:var(--fg);">云盘模型目录名（位于 Google Drive 根目录）</label>
+            <input type="text" class="form-control mono" id="setupDriveDirInput" value="LLM_Models" placeholder="默认 LLM_Models" style="max-width:240px;">
+          </div>
+
+          <div class="segmented" id="setupDriveModeSeg" style="align-self:flex-start;">
+            <button type="button" class="seg-btn active" data-drive-mode="paste">粘贴 / 上传 rclone.conf 或 Token</button>
+            <button type="button" class="seg-btn" data-drive-mode="oauth">网页 OAuth 授权（自建 Client）</button>
+          </div>
+
+          <!-- Drive 模式 A：粘贴 / 上传 rclone.conf 或 Token JSON -->
+          <div id="setupDriveModePaste" style="display:flex; flex-direction:column; gap:9px;">
+            <div class="setup-step-box">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                <span class="setup-step-title">粘贴 rclone.conf 原文，或直接粘贴 rclone authorize "drive" 的 JSON</span>
+                <label class="btn btn-sm" style="cursor:pointer;">
+                  选择本地文件…
+                  <input type="file" id="setupDriveFileInput" accept=".conf,.txt,.json" style="display:none;">
+                </label>
+              </div>
+              <textarea class="setup-textarea" id="setupDriveRawInput" placeholder="方式 1：粘贴完整 rclone.conf（含 [gdrive] 段）&#10;方式 2：仅粘贴 rclone authorize &quot;drive&quot; 输出的 {&quot;access_token&quot;:&quot;...&quot;,&quot;refresh_token&quot;:&quot;...&quot;} JSON"></textarea>
+              <div style="display:flex; gap:8px; justify-content:space-between; flex-wrap:wrap;">
+                <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClear" style="display:none;">解绑并清空云盘配置</button>
+                <button type="button" class="btn btn-primary" id="btnSetupDriveSavePaste">保存并测试连通</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Drive 模式 B：Google OAuth 网页授权 -->
+          <div id="setupDriveModeOauth" style="display:none; flex-direction:column; gap:9px;">
+            <div class="setup-step-box">
+              <div class="setup-step-title">使用自建 Google OAuth 桌面客户端（防公共 client_id 限流）</div>
+              <div class="setup-step-desc">在 Google Cloud Console 创建「桌面应用 / Web 应用」OAuth 凭据并启用 Google Drive API，填入下方即可在网页一步授权生成 <code>rclone.conf</code>。</div>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                <input type="text" class="form-control mono" id="setupDriveClientId" placeholder="Google OAuth Client ID">
+                <input type="password" class="form-control mono" id="setupDriveClientSecret" placeholder="Google OAuth Client Secret">
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary" id="btnSetupDriveOauthStart">① 生成 Drive 授权链接</button>
+              </div>
+              <div class="setup-url-box" id="setupDriveUrlBox">
+                <a id="setupDriveAuthLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:700; text-decoration:underline; word-break:break-all; flex:1;">打开 Google Drive 授权页 →</a>
+                <button type="button" class="btn btn-sm" id="btnSetupDriveCopyUrl">复制链接</button>
+              </div>
+              <div class="setup-step-desc">本机访问控制台时，在授权页点允许后会自动回调完成；如通过远程地址访问无法自动回调，请把跳转后的浏览器完整地址栏粘贴到下方：</div>
+              <div style="display:flex; gap:8px;">
+                <input type="text" class="form-control mono" id="setupDriveCodeInput" placeholder="粘贴完整回调 URL 或 code 参数">
+                <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupDriveOauthFinish">② 完成授权</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="result-box" id="setupDriveResultBox" style="display:none;"></div>
+        </div>
+
+        <!-- Tab 3: 访问入口（本机直连 vs VPS+FRP 公网） -->
+        <div class="tab-pane" id="setupPaneVps">
+          <div class="result-box" id="setupVpsStatusBox">正在读取访问入口模式…</div>
+
+          <div class="segmented" id="setupVpsModeSeg" style="align-self:flex-start;">
+            <button type="button" class="seg-btn active" data-vps-mode="local">免 VPS 本机直连（推荐默认）</button>
+            <button type="button" class="seg-btn" data-vps-mode="vps">VPS + FRP 固定公网域名</button>
+          </div>
+
+          <div class="setup-step-box">
+            <div class="field-row">
+              <label style="font-size:12.5px; font-weight:600;">本地转发端口（LOCAL_FORWARD_PORT）</label>
+              <input type="number" class="form-control mono" id="setupLocalPort" value="18080" min="1024" max="65535" style="max-width:140px;">
+            </div>
+            <div class="setup-step-desc" id="setupLocalHint">免 VPS 模式下，对话入口自动按你当前访问控制台的地址展示（例如当前访问主机 + 上方端口）。</div>
+
+            <div id="setupVpsFields" style="display:none; flex-direction:column; gap:8px; margin-top:4px;">
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                <input type="text" class="form-control mono" id="setupVpsHost" placeholder="VPS 公网 IP 或主机（VPS_HOST）">
+                <input type="text" class="form-control mono" id="setupVpsSubdomain" placeholder="公网域名（LLM_SUBDOMAIN，如 llm.example.com）">
+              </div>
+              <input type="password" class="form-control mono" id="setupVpsFrpToken" placeholder="FRP 隧道密钥（FRP_TOKEN；已配置时留空保持不变）">
+            </div>
+
+            <input type="password" class="form-control mono" id="setupApiToken" placeholder="可选：自定义推理 API Key（API_TOKEN；留空保持不变或自动生成）">
+
+            <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+              <button type="button" class="btn btn-primary" id="btnSetupVpsSave">保存访问入口</button>
+            </div>
+          </div>
+
+          <div class="result-box" id="setupVpsResultBox" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="setupModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -2934,13 +3147,21 @@ const App = {
   runtimeMeta: null,
   activePlan: null,
   endpoint: {
-    base_url: "http://127.0.0.1:18080",
-    model_id: "qwen4-35b-a3b-uncensored",
+    base_url: `http://${window.location.hostname || "127.0.0.1"}:18080`,
+    display_host: window.location.hostname || "127.0.0.1",
+    model_id: "",
     env_ready: false,
-    access_mode: "vps_frp",
-    access_label: "VPS 固定公网",
+    access_mode: "local_forward",
+    access_label: "本机直连转发（免 VPS）",
     access_hint: "",
     local_port: 18080,
+  },
+  setup: {
+    colabFlowId: "",
+    driveOauthState: "",
+    driveMode: "paste",
+    vpsMode: "local",
+    lastStatus: null,
   },
   gpuCatalog: [],
   policy: {
@@ -3016,6 +3237,17 @@ const App = {
   logRawMode: false,
   logSeq: 0,
   logMeta: { total: 0, totalMatched: 0, truncated: false, files: [] },
+  logEtag: "",
+  logEtagQuery: "",
+  logsInFlight: false,
+  orbKaEtag: "",
+  driveRenderSig: "",
+  gpuStageRenderSig: "",
+  clusterRenderSig: "",
+  logRenderSig: "",
+  driveRefreshing: false,
+  syncTimerId: 0,
+  tickTimerId: 0,
   autoScroll: true,
   clearedAt: 0,
   clearedActive: false,
@@ -3228,14 +3460,28 @@ function renderOrbKaDrawer(force = false) {
 
 async function loadOrbKeepaliveLogs() {
   const seq = ++App.orbKaSeq;
-  if (!App.orbKaLogs.length) {
+  if (!App.orbKaLogs.length && !App.orbKaEtag) {
     App.orbKaState = "loading";
     App.orbKaError = "";
     renderOrbKaDrawer(true);
   }
   try {
-    const data = await apiRequest("/api/logs?source=keepalive&limit=30");
+    const reqHeaders = App.orbKaEtag ? { "If-None-Match": App.orbKaEtag } : {};
+    const resp = await apiFetchRaw("/api/logs?source=keepalive&limit=30", { headers: reqHeaders });
     if (seq !== App.orbKaSeq || !App.orbOpen) return;
+    if (resp.status === 304) {
+      const needRedraw = App.orbKaState !== "ready";
+      App.orbKaState = "ready";
+      App.orbKaError = "";
+      if (needRedraw) renderOrbKaDrawer(true);
+      return;
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.msg || `请求失败（HTTP ${resp.status}）`);
+    }
+    const nextEtag = resp.headers.get("ETag") || "";
+    if (nextEtag) App.orbKaEtag = nextEtag;
     App.orbKaLogs = Array.isArray(data.logs) ? data.logs : [];
     App.orbKaState = "ready";
     App.orbKaError = "";
@@ -3257,6 +3503,17 @@ function setHtmlIfChanged(el, html) {
   if (!el || el.dataset.lastHtml === html) return;
   el.dataset.lastHtml = html;
   el.innerHTML = html;
+}
+
+function setClassIfChanged(el, cls) {
+  if (!el || el.className === cls) return;
+  el.className = cls;
+}
+
+function setTextIfChanged(el, text) {
+  const s = String(text ?? "");
+  if (!el || el.textContent === s) return;
+  el.textContent = s;
 }
 
 function updateStatusOrbContent() {
@@ -3773,12 +4030,41 @@ function drivePillHtml(status, label) {
   return `<span class="pill warn">☁️ ${escapeHtml(label || "首次从 HF 下载")}</span>`;
 }
 
+function resolveDisplayEndpoint(ep) {
+  const raw = ep || {};
+  const port = Number(raw.local_port) || 18080;
+  const pageHostRaw = (window.location.hostname || "").trim();
+  const formatHost = h => (h.includes(":") && !h.startsWith("[")) ? `[${h}]` : h;
+  if (raw.access_mode === "local_forward") {
+    // 免 VPS 本机转发模式：对话入口默认按当前访问控制台的主机动态显示
+    const host = (pageHostRaw && pageHostRaw !== "0.0.0.0")
+      ? formatHost(pageHostRaw)
+      : formatHost(String(raw.display_host || "127.0.0.1").replace(/^\[|\]$/g, ""));
+    const baseUrl = `http://${host}:${port}`;
+    const isLoopback = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(host.toLowerCase());
+    const lanNote = isLoopback
+      ? ""
+      : "；跨设备局域网直连请确保宿主机已放开该转发端口绑定";
+    return {
+      ...raw,
+      display_host: host,
+      base_url: baseUrl,
+      access_hint: `未配置 VPS 域名，推理流量已通过 SSH 隧道直连当前入口（AI 客户端填写 ${baseUrl}/v1，本机仍可访问 127.0.0.1:${port}${lanNote}）`,
+    };
+  }
+  return {
+    ...raw,
+    base_url: raw.base_url || `http://${formatHost(pageHostRaw || "127.0.0.1")}:${port}`,
+  };
+}
+
 function updatePresetHighlight() {
-  const curId = App.draftModel?.id || "";
   const isHf = App.srcTab === "hf";
-  document.getElementById("presetDriveV3").classList.toggle("active", !isHf && curId === "qwen4-35b-a3b-iq3-xxs-v3");
-  document.getElementById("presetG4Flagship").classList.toggle("active", !isHf && curId === "qwen4-35b-a3b-allowa4");
-  document.getElementById("presetHfLight").classList.toggle("active", isHf);
+  const q = (document.getElementById("hfSearchInput")?.value || "").toLowerCase();
+  document.getElementById("presetHfLight")?.classList.toggle("active", isHf && q.includes("7b"));
+  document.getElementById("presetHfMid")?.classList.toggle("active", isHf && q.includes("14b"));
+  document.getElementById("presetHfBig")?.classList.toggle("active", isHf && q.includes("32b"));
+  document.getElementById("presetDriveSetup")?.classList.toggle("active", !isHf && !App.driveData?.available);
 }
 
 function formatStorageBytes(bytes) {
@@ -3840,10 +4126,11 @@ function computeDraftStorageFit(modelObj, autoCache) {
 }
 
 function computeClientPreflight() {
-  const modelObj = App.draftModel || App.policy.selectedModel || {};
+  const modelObj = App.draftModel || App.policy.selectedModel || null;
+  const hasModel = Boolean(modelObj && (modelObj.id || modelObj.file || modelObj.name));
   const autoCache = Boolean(App.draftAutoCache);
-  const isPureHf = (modelObj.source === "hf" || Boolean(modelObj.repo)) && !modelObj.builtin && modelObj.drive_status !== "hit";
-  const needDrive = autoCache || !isPureHf;
+  const isPureHf = hasModel && (modelObj.source === "hf" || Boolean(modelObj.repo)) && !modelObj.builtin && modelObj.drive_status !== "hit";
+  const needDrive = hasModel ? (autoCache || !isPureHf) : autoCache;
 
   // 1. Colab 账号与余额
   let colabOk = false;
@@ -3870,7 +4157,7 @@ function computeClientPreflight() {
   if (!needDrive) {
     driveOk = true;
     driveLevel = dd?.available && !dd?.stale ? "ok" : "skip";
-    driveMsg = "纯 HF 且未开回传，免云盘放行";
+    driveMsg = hasModel ? "纯 HF 且未开回传，免云盘放行" : "已关闭自动回传，免云盘放行";
   } else if (!dd) {
     driveOk = Boolean(App.preflight?.checks?.find(c => c.id === "drive")?.ok);
     driveLevel = driveOk ? "ok" : "warn";
@@ -3892,7 +4179,7 @@ function computeClientPreflight() {
   } else {
     driveOk = false;
     driveLevel = "err";
-    driveMsg = `云盘未连接（${dd.error || "请检查 rclone.conf 或关回传用 HF"}）`;
+    driveMsg = `云盘未连接（可点「账号与云盘」网页配置，或关闭自动回传直接搜 HF）`;
   }
 
   // 3. 穿透/对话通道
@@ -3914,10 +4201,14 @@ function computeClientPreflight() {
   }
 
   // 4. 模型与显卡匹配
-  const modelGpuOk = App.matchPreview ? (Boolean(App.matchPreview.valid) && (App.matchPreview.gpu_pool || []).length > 0) : false;
+  const modelGpuOk = hasModel && App.matchPreview
+    ? (Boolean(App.matchPreview.valid) && (App.matchPreview.gpu_pool || []).length > 0)
+    : false;
   const modelGpuMsg = modelGpuOk
     ? `${(App.matchPreview.gpu_pool || []).map(gpuShort).join(" / ")}`
-    : ((App.matchPreview?.errors || []).join("；") || "正在校验模型与显卡");
+    : (!hasModel
+      ? "尚未选择模型（请先连接云盘或搜 Hugging Face）"
+      : ((App.matchPreview?.errors || []).join("；") || "正在校验模型与显卡"));
 
   const envOk = colabOk && driveOk && accessOk;
   const blockers = [];
@@ -3926,10 +4217,16 @@ function computeClientPreflight() {
   if (!accessOk) blockers.push(`通道：${accessMsg}`);
   if (!modelGpuOk) blockers.push(`模型/显卡：${modelGpuMsg}`);
 
+  const needDot = document.getElementById("setupNeedDot");
+  if (needDot) {
+    needDot.classList.toggle("show", Boolean(App.online && (!colabOk || (needDrive && !driveOk) || !accessOk)));
+  }
+
   return {
     ready: envOk && modelGpuOk,
     envOk,
     modelGpuOk,
+    hasModel,
     colabOk, colabMsg,
     driveOk, driveLevel, driveMsg, needDrive, storageFit: fit,
     accessOk, accessMsg,
@@ -3943,56 +4240,103 @@ function renderDriveModels() {
   const listEl = document.getElementById("driveModelList");
   const dd = App.driveData;
   if (!dd) {
-    metaEl.textContent = "正在扫描 Google 云盘 (gdrive:LLM_Models) 与剩余容量…";
+    setTextIfChanged(metaEl, "正在扫描 Google 云盘与剩余容量…");
     return;
   }
+  const driveDir = dd.drive_dir || "LLM_Models";
+  const dirLabel = document.getElementById("autoCacheDriveDirLabel");
+  if (dirLabel) setTextIfChanged(dirLabel, `gdrive:${driveDir}`);
+
   const q = getDriveQuota();
   const quotaStr = q.known ? ` · 剩 <strong>${escapeHtml(q.free_text)}</strong> / 共 ${escapeHtml(q.total_text)}` : "";
+  const refreshingTag = dd.refreshing ? ' <span style="color:var(--accent-text);">（后台更新中…）</span>' : "";
+  let metaHtml = "";
   if (dd.available && dd.stale) {
     const wCnt = (dd.files || []).filter(f => f.kind === "weight").length;
-    metaEl.innerHTML = `<strong style="color:var(--warn-text);">云盘实时扫描失败，暂用历史快照</strong>（${escapeHtml(dd.checked_at)} · <strong>${wCnt}</strong> 个权重${quotaStr}）：${escapeHtml(dd.error || "请稍后刷新重试")}`;
+    metaHtml = `<strong style="color:var(--warn-text);">云盘实时扫描失败，暂用历史快照</strong>（${escapeHtml(dd.checked_at)} · <strong>${wCnt}</strong> 个权重${quotaStr}）：${escapeHtml(dd.error || "请稍后刷新重试")}${refreshingTag}`;
   } else if (dd.available) {
     const wCnt = (dd.files || []).filter(f => f.kind === "weight").length;
     const rCnt = (dd.runtimes || []).length;
-    metaEl.innerHTML = `<strong>云盘实时已连接</strong>（${escapeHtml(dd.checked_at)}）：<strong>${wCnt}</strong> 权重、<strong>${rCnt}</strong> 运行包${quotaStr}`;
+    metaHtml = `<strong>云盘实时已连接</strong>（<code>${escapeHtml(driveDir)}</code> · ${escapeHtml(dd.checked_at)}）：<strong>${wCnt}</strong> 权重、<strong>${rCnt}</strong> 运行包${quotaStr}${refreshingTag}`;
+  } else if (dd.refreshing) {
+    metaHtml = `<strong>正在后台连接 Google 云盘</strong>（不阻塞控制台操作，完成后自动刷新列表）…`;
   } else {
-    metaEl.innerHTML = `<strong>云盘暂不可用</strong>：${escapeHtml(dd.error || "请检查 rclone.conf")}（可关闭自动回传后直接搜 HF 公开模型）`;
+    metaHtml = `<strong>云盘未连接</strong>：${escapeHtml(dd.error || "尚未配置 Google Drive")}（可直接网页配置云盘，或去搜 Hugging Face）`;
   }
+  setHtmlIfChanged(metaEl, metaHtml);
 
   const curId = App.draftModel?.id;
   const curFile = App.draftModel?.file;
   const models = dd.models || [];
-  if (!models.length) {
-    listEl.innerHTML = '<div class="note-box">云盘暂未发现 .ninfer 或 .gguf 模型，可切换「搜 Hugging Face」查找。</div>';
-    return;
+  const driveSig = `${dd.available ? 1 : 0}|${dd.refreshing ? 1 : 0}|${driveDir}|${curId || ""}|${curFile || ""}|${models.map(m => `${m.id}:${m.name}:${m.file}:${m.note || ""}:${m.drive_status}:${m.drive_label || ""}:${m.size_gb}:${m.min_vram_gb}:${m.format}:${m.engine}:${(m.compatible_gpus || []).join(",")}`).join(";")}`;
+  if (driveSig !== App.driveRenderSig) {
+    App.driveRenderSig = driveSig;
+    if (!dd.available && !dd.refreshing) {
+      listEl.innerHTML = `
+        <div class="setup-empty-card">
+          <div class="setup-empty-title">尚未连接 Google Drive 云盘（干净初始态）</div>
+          <div class="setup-empty-desc">
+            全新部署不会预塞任何固定模型。你可以直接在网页完成 Google Drive 绑定以扫描你的私有模型目录（<code>gdrive:${escapeHtml(driveDir)}</code>），也可以关闭下方「顺手存一份到云盘」后直接搜索 Hugging Face 公开模型运行。
+          </div>
+          <div class="setup-empty-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btnEmptyConfigDrive">立即网页配置云盘</button>
+            <button type="button" class="btn btn-sm" id="btnEmptyGotoHf">搜 Hugging Face（免云盘）</button>
+          </div>
+        </div>`;
+      listEl.querySelector("#btnEmptyConfigDrive")?.addEventListener("click", () => openSetupModal("setupPaneDrive"));
+      listEl.querySelector("#btnEmptyGotoHf")?.addEventListener("click", () => {
+        document.getElementById("tabSrcHf")?.click();
+        document.getElementById("hfSearchInput")?.focus();
+      });
+    } else if (!models.length) {
+      listEl.innerHTML = `
+        <div class="setup-empty-card">
+          <div class="setup-empty-title">${dd.refreshing ? "正在后台扫描云盘目录…" : `云盘目录 gdrive:${escapeHtml(driveDir)} 暂无模型权重`}</div>
+          <div class="setup-empty-desc">
+            ${dd.refreshing
+              ? "扫描完成后会自动刷新本列表，期间你可以先切换「搜 Hugging Face」挑选模型。"
+              : "未在该目录中发现 .gguf 或 .ninfer 权重文件。你可以前往「搜 Hugging Face」挑选公开模型（开启下方自动回传后下次即可云盘秒启），或在配置中心更换云盘目录名。"}
+          </div>
+          <div class="setup-empty-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btnEmptyDirGotoHf">去搜 Hugging Face 模型</button>
+            <button type="button" class="btn btn-sm" id="btnEmptyDirEdit">更换云盘目录</button>
+          </div>
+        </div>`;
+      listEl.querySelector("#btnEmptyDirGotoHf")?.addEventListener("click", () => {
+        document.getElementById("tabSrcHf")?.click();
+        document.getElementById("hfSearchInput")?.focus();
+      });
+      listEl.querySelector("#btnEmptyDirEdit")?.addEventListener("click", () => openSetupModal("setupPaneDrive"));
+    } else {
+      listEl.innerHTML = models.map((m, i) => {
+        const sel = (m.id && m.id === curId) || (m.file && m.file === curFile);
+        const compatTxt = (m.compatible_gpus || []).map(gpuShort).join(" / ") || "无兼容卡";
+        return `
+          <div class="model-card ${sel ? "selected" : ""}" data-drive-idx="${i}" role="button" tabindex="0" aria-pressed="${sel}">
+            <div class="mc-top">
+              <div class="mc-title">${escapeHtml(m.name)}</div>
+              ${sel ? '<span class="pill accent">已选</span>' : ""}
+            </div>
+            <div class="mc-note">${escapeHtml(m.note || `兼容显卡：${compatTxt}`)}</div>
+            <div class="badge-row">
+              ${drivePillHtml(m.drive_status, m.drive_label)}
+              <span class="pill mono">${escapeHtml(m.size_gb)} GiB · 需 ≥${escapeHtml(m.min_vram_gb)}G</span>
+              <span class="pill mono">.${escapeHtml(m.format)} · ${escapeHtml(m.engine)}</span>
+            </div>
+          </div>`;
+      }).join("");
+
+      listEl.querySelectorAll("[data-drive-idx]").forEach(el => {
+        const pick = () => {
+          const curModels = App.driveData?.models || [];
+          const m = curModels[Number(el.dataset.driveIdx)];
+          if (m) chooseDraftModel(m, true);
+        };
+        el.onclick = pick;
+        el.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } };
+      });
+    }
   }
-
-  listEl.innerHTML = models.map((m, i) => {
-    const sel = (m.id && m.id === curId) || (m.file && m.file === curFile);
-    const compatTxt = (m.compatible_gpus || []).map(gpuShort).join(" / ") || "无兼容卡";
-    return `
-      <div class="model-card ${sel ? "selected" : ""}" data-drive-idx="${i}" role="button" tabindex="0" aria-pressed="${sel}">
-        <div class="mc-top">
-          <div class="mc-title">${escapeHtml(m.name)}</div>
-          ${sel ? '<span class="pill accent">已选</span>' : ""}
-        </div>
-        <div class="mc-note">${escapeHtml(m.note || `兼容显卡：${compatTxt}`)}</div>
-        <div class="badge-row">
-          ${drivePillHtml(m.drive_status, m.drive_label)}
-          <span class="pill mono">${escapeHtml(m.size_gb)} GiB · 需 ≥${escapeHtml(m.min_vram_gb)}G</span>
-          <span class="pill mono">.${escapeHtml(m.format)} · ${escapeHtml(m.engine)}</span>
-        </div>
-      </div>`;
-  }).join("");
-
-  listEl.querySelectorAll("[data-drive-idx]").forEach(el => {
-    const pick = () => {
-      const m = models[Number(el.dataset.driveIdx)];
-      if (m) chooseDraftModel(m, true);
-    };
-    el.onclick = pick;
-    el.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } };
-  });
   updatePresetHighlight();
   updateEnvironmentStrip();
 }
@@ -4133,6 +4477,7 @@ async function refreshMatchPreview(autoSaveWhenIdle = false) {
     }
   } catch (err) {
     if (seq !== App.matchSeq) return;
+    App.gpuStageRenderSig = "";
     App.matchPreview = { ...(App.matchPreview || {}), valid: false, errors: [err.message] };
     const errBox = document.getElementById("matchErrorBox");
     errBox.textContent = `匹配校验失败：${err.message}`;
@@ -4154,19 +4499,66 @@ function renderGpuStage() {
   knob.classList.toggle("on", Boolean(App.draftAutoCache));
   toggleEl.setAttribute("aria-checked", String(Boolean(App.draftAutoCache)));
 
-  if (!m || !m.model) return;
+  if (!m || m.unselected || !m.model) {
+    const rawMatrix = (m && Array.isArray(m.gpu_matrix) && m.gpu_matrix.length)
+      ? m.gpu_matrix
+      : (App.gpuCatalog || []).map(g => ({ id: g.id, short: g.short, vram_gb: g.vram_gb }));
+    const emptySig = `unselected||${rawMatrix.map(r => `${r.id}:${r.vram_gb}`).join(";")}`;
+    if (emptySig === App.gpuStageRenderSig) return;
+    App.gpuStageRenderSig = emptySig;
+    setHtmlIfChanged(
+      banner,
+      `<span class="selected-model-name">尚未选择模型 · 请先在左侧连接云盘或搜索 Hugging Face</span>` +
+      `<span class="pill">待选模型</span>`
+    );
+    grid.innerHTML = rawMatrix.map(row => `
+      <div class="gpu-tile awaiting" data-gpu-await="${escapeHtml(row.id)}" tabindex="0">
+        <div class="gt-head">
+          <span class="gt-name">${escapeHtml(gpuTitle(row.id))}</span>
+          <span class="gt-badge">待匹配</span>
+        </div>
+        <div class="vram-track"><div class="vram-fill" style="width:0%"></div></div>
+        <div class="gt-meta">
+          <span class="mono">显存 ${escapeHtml(row.vram_gb)}G</span>
+          <span class="mono">${escapeHtml(row.short || gpuShort(row.id))}</span>
+        </div>
+        <div class="gt-foot">
+          <span class="gt-reason" style="color:var(--muted);">选定模型后自动测算兼容性</span>
+        </div>
+      </div>`).join("");
+    grid.querySelectorAll("[data-gpu-await]").forEach(card => {
+      card.onclick = () => showToast("请先在左侧配置云盘或搜 Hugging Face 选择一个模型");
+    });
+    rateBox.style.display = "none";
+    errBox.style.display = "none";
+    hintBox.style.display = "block";
+    setTextIfChanged(hintBox, "请先在左侧选择模型（连接云盘或搜 Hugging Face 公开模型），系统会自动过滤显存不足的显卡并勾选兼容项。");
+    return;
+  }
   const model = m.model;
   const matrix = m.gpu_matrix || [];
+  const minVram = Number(model.min_vram_gb) || 4;
+  // 签名守卫：状态无变化时跳过 GPU 卡片 DOM 重建与事件重绑，消除 2.5s 轮询闪烁与偶发吞点击
+  const gpuSig = [
+    model.id || "", model.name || "", model.engine || "", minVram,
+    (m.gpu_pool || []).join(","),
+    matrix.map(r => `${r.id}:${r.compatible ? 1 : 0}:${r.selected ? 1 : 0}:${r.vram_gb}:${r.headroom_gb}`).join(";"),
+    m.valid ? 1 : 0, m.rate_limit_note || "", (m.errors || []).join("|"),
+  ].join("||");
+  if (gpuSig === App.gpuStageRenderSig) return;
+  App.gpuStageRenderSig = gpuSig;
+
   const compatCount = matrix.filter(r => r.compatible).length;
   const incompatCount = matrix.length - compatCount;
-  const minVram = Number(model.min_vram_gb) || 4;
 
-  banner.innerHTML =
+  setHtmlIfChanged(
+    banner,
     `<span class="selected-model-name" title="${escapeHtml(model.name)}">已选：${escapeHtml(model.name)}</span>` +
     `<span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">` +
       `<span class="pill mono">需 ≥${escapeHtml(minVram)}G</span>` +
       `<span class="pill ok">${compatCount} 张兼容${incompatCount > 0 ? ` · ${incompatCount} 不可选` : ""}</span>` +
-    `</span>`;
+    `</span>`
+  );
 
   const orderMap = {};
   (m.gpu_pool || []).forEach((id, i) => { orderMap[id] = i; });
@@ -4270,7 +4662,7 @@ function chooseDraftModel(modelObj, autoSelectCompat = true) {
 }
 
 async function persistDraftConfig(silent = false) {
-  if (!App.matchPreview?.valid) return false;
+  if (App.draftModel && App.matchPreview && !App.matchPreview.valid) return false;
   if (App.saveInFlight) {
     App.savePending = { silent: Boolean(App.savePending ? (App.savePending.silent && silent) : silent) };
     return true;
@@ -4316,10 +4708,10 @@ async function persistDraftConfig(silent = false) {
 function setEnvCard(cardId, level, statusId, statusText, valId, valText, subId, subText) {
   const card = document.getElementById(cardId);
   if (!card) return;
-  card.className = `env-item ${level}`;
-  document.getElementById(statusId).textContent = statusText;
-  document.getElementById(valId).textContent = valText;
-  document.getElementById(subId).textContent = subText;
+  setClassIfChanged(card, `env-item ${level}`);
+  setTextIfChanged(document.getElementById(statusId), statusText);
+  setTextIfChanged(document.getElementById(valId), valText);
+  setTextIfChanged(document.getElementById(subId), subText);
 }
 
 function updateEnvironmentStrip() {
@@ -4375,6 +4767,11 @@ function updateEnvironmentStrip() {
     if (!App.draftAutoCache) {
       fitHintEl.className = "quota-fit-hint ok";
       fitHintEl.textContent = "已关闭自动回传，不占用云盘空间（纯 HF 模型可免云盘运行）";
+    } else if (!pf.hasModel) {
+      fitHintEl.className = q.known ? "quota-fit-hint ok" : "quota-fit-hint warn";
+      fitHintEl.textContent = q.known
+        ? `云盘已连接（剩余 ${q.free_text}），选定模型后自动校验回传空间`
+        : "未连接云盘时，可点上方「配置云盘」绑定，或关闭本开关直接跑 HF 公开模型";
     } else if (!fit.needed) {
       fitHintEl.className = "quota-fit-hint ok";
       fitHintEl.textContent = q.known
@@ -4422,10 +4819,11 @@ function updateEnvironmentStrip() {
 
   // 4. 穿透通道（自动适配 VPS 固定域名 vs 无 VPS 本机直连转发）
   const isLocal = App.endpoint?.access_mode === "local_forward";
+  const hostShort = (App.endpoint.base_url || "http://127.0.0.1:18080").replace(/^https?:\/\//, "");
   if (!App.online) {
     setEnvCard("envCardVps", "idle", "envVpsStatus", "● 未知", "envVpsVal", "未连接", "envVpsSub", "穿透通道");
   } else if (isLocal) {
-    setEnvCard("envCardVps", "ok", "envVpsStatus", "● 本机转发", "envVpsVal", `127.0.0.1:${App.endpoint.local_port || 18080}`, "envVpsSub", "免 VPS 免域名直连模式");
+    setEnvCard("envCardVps", "ok", "envVpsStatus", "● 本机转发", "envVpsVal", hostShort, "envVpsSub", "免 VPS · 按当前访问入口直连");
   } else if (App.vpsTunnel?.known && App.vpsTunnel.ok) {
     setEnvCard("envCardVps", "ok", "envVpsStatus", "● 通畅", "envVpsVal", `VPS 7000 · ${App.vpsTunnel.latency_ms}ms`, "envVpsSub", "提供固定公网域名入口");
   } else if (App.vpsTunnel?.known && !App.vpsTunnel.ok) {
@@ -4435,7 +4833,6 @@ function updateEnvironmentStrip() {
   }
 
   // 5. 对话入口（大白话解释：给 AI 客户端填的 OpenAI 兼容接口地址）
-  const hostShort = (App.endpoint.base_url || "http://127.0.0.1:18080").replace(/^https?:\/\//, "");
   if (!App.online) {
     setEnvCard("envCardPublic", "idle", "envPublicStatus", "● 离线", "envPublicVal", "未检测", "envPublicSub", hostShort);
   } else if (App.publicHealth?.known && App.publicHealth.ok) {
@@ -4525,35 +4922,35 @@ function renderCockpit() {
   const curModelName = curModel?.name || App.endpoint.model_id || "未选模型";
   const inDrive = curModel?.drive_status === "hit";
 
-  hero.className = "command-hero";
+  let heroCls = "command-hero";
 
   const pf = computeClientPreflight();
 
   if (!App.online) {
-    hero.classList.add("state-danger");
-    pill.className = "pill danger"; pill.innerHTML = '<span class="pill-dot"></span>后端已离线';
-    headline.textContent = "无法连接本地 Colab 控制台服务";
-    sub.textContent = "请检查 Docker 容器或本地服务进程是否运行，恢复后页面会自动重连并同步最新状态。";
+    heroCls = "command-hero state-danger";
+    setClassIfChanged(pill, "pill danger"); setHtmlIfChanged(pill, '<span class="pill-dot"></span>后端已离线');
+    setTextIfChanged(headline, "无法连接本地 Colab 控制台服务");
+    setTextIfChanged(sub, "请检查 Docker 容器或本地服务进程是否运行，恢复后页面会自动重连并同步最新状态。");
     btnStart.style.display = "inline-flex";
     btnStart.disabled = true;
   } else if (App.stopping) {
-    hero.classList.add("state-danger");
-    pill.className = "pill danger"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>正在停止释放';
-    headline.textContent = "正在优雅收盘并释放云端显卡…";
-    sub.textContent = "后台正在确认云端会话彻底归零，请稍候。";
-    btnStop.style.display = "inline-flex"; btnStop.disabled = true; btnStop.textContent = "正在释放…";
+    heroCls = "command-hero state-danger";
+    setClassIfChanged(pill, "pill danger"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>正在停止释放');
+    setTextIfChanged(headline, "正在优雅收盘并释放云端显卡…");
+    setTextIfChanged(sub, "后台正在确认云端会话彻底归零，请稍候。");
+    btnStop.style.display = "inline-flex"; btnStop.disabled = true; setTextIfChanged(btnStop, "正在释放…");
   } else if (App.schedulerStatus === "stop_pending") {
-    hero.classList.add("state-danger");
-    pill.className = "pill danger"; pill.innerHTML = '<span class="pill-dot"></span>释放待确认';
-    headline.textContent = "上次停止尚未完全确认";
-    sub.textContent = "建议点击右侧重试停止释放，或点击环境检测刷新核对云端状态。";
-    btnStop.style.display = "inline-flex"; btnStop.textContent = "重试停止释放";
+    heroCls = "command-hero state-danger";
+    setClassIfChanged(pill, "pill danger"); setHtmlIfChanged(pill, '<span class="pill-dot"></span>释放待确认');
+    setTextIfChanged(headline, "上次停止尚未完全确认");
+    setTextIfChanged(sub, "建议点击右侧重试停止释放，或点击环境检测刷新核对云端状态。");
+    btnStop.style.display = "inline-flex"; setTextIfChanged(btnStop, "重试停止释放");
   } else if (App.running) {
     btnPause.style.display = "inline-flex";
-    btnPause.textContent = App.paused ? "恢复调度" : "暂停调度";
-    btnPause.className = App.paused ? "btn btn-ok" : "btn btn-warn";
+    setTextIfChanged(btnPause, App.paused ? "恢复调度" : "暂停调度");
+    setClassIfChanged(btnPause, App.paused ? "btn btn-ok" : "btn btn-warn");
     btnStop.style.display = "inline-flex";
-    btnStop.textContent = "停止并释放";
+    setTextIfChanged(btnStop, "停止并释放");
     if (App.hasMachine) {
       btnRedeploy.style.display = "inline-flex";
       btnRestartSup.style.display = "inline-flex";
@@ -4561,31 +4958,31 @@ function renderCockpit() {
     }
     const activeModelName = App.activePlan?.selectedModel?.name || curModelName;
     if (App.paused) {
-      hero.classList.add("state-warn");
-      pill.className = "pill warn"; pill.innerHTML = '<span class="pill-dot"></span>已暂停';
-      headline.textContent = "调度推进已暂停（独立保活仍在运行）";
-      sub.textContent = "随时可点击「恢复调度」继续，或「停止并释放」结束计费。";
+      heroCls = "command-hero state-warn";
+      setClassIfChanged(pill, "pill warn"); setHtmlIfChanged(pill, '<span class="pill-dot"></span>已暂停');
+      setTextIfChanged(headline, "调度推进已暂停（独立保活仍在运行）");
+      setTextIfChanged(sub, "随时可点击「恢复调度」继续，或「停止并释放」结束计费。");
     } else if (App.pos === 5) {
-      hero.classList.add("state-ok");
-      pill.className = "pill ok"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>在线运行中';
-      headline.textContent = `模型已上线：${activeModelName}（${App.session}）`;
-      sub.textContent = `对话入口 ${App.endpoint.base_url}/v1 已就绪，可直接点击「实测对话」验证。`;
+      heroCls = "command-hero state-ok";
+      setClassIfChanged(pill, "pill ok"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>在线运行中');
+      setTextIfChanged(headline, `模型已上线：${activeModelName}（${App.session}）`);
+      setTextIfChanged(sub, `对话入口 ${App.endpoint.base_url}/v1 已就绪，可直接点击「实测对话」验证。`);
     } else if (App.pos >= 2 && App.pos <= 4) {
-      hero.classList.add("state-acquired");
-      pill.className = "pill ok"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>已抢到 · 部署中';
-      headline.textContent = `🎉 已抢到 ${App.session} · ${App.deploySubstage || "正在自动载入模型…"}`;
-      sub.textContent = `目标模型：${activeModelName}（云盘命中约 1~3 分钟上线，请勿误点停止）`;
+      heroCls = "command-hero state-acquired";
+      setClassIfChanged(pill, "pill ok"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>已抢到 · 部署中');
+      setTextIfChanged(headline, `🎉 已抢到 ${App.session} · ${App.deploySubstage || "正在自动载入模型…"}`);
+      setTextIfChanged(sub, `目标模型：${activeModelName}（云盘命中约 1~3 分钟上线，请勿误点停止）`);
     } else {
-      hero.classList.add("state-warn");
-      pill.className = "pill warn"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>自动抢卡中';
-      headline.textContent = `正在并发抢占：${getPoolOf(p).map(gpuShort).join(" / ")}`;
-      sub.textContent = `抢到任一显卡后将立即强提醒并自动部署「${activeModelName}」。`;
+      heroCls = "command-hero state-warn";
+      setClassIfChanged(pill, "pill warn"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>自动抢卡中');
+      setTextIfChanged(headline, `正在并发抢占：${getPoolOf(p).map(gpuShort).join(" / ")}`);
+      setTextIfChanged(sub, `抢到任一显卡后将立即强提醒并自动部署「${activeModelName}」。`);
     }
   } else if (extActive) {
-    hero.classList.add("state-warn");
-    pill.className = "pill warn"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>宿主机接管中';
-    headline.textContent = "宿主机调度窗口正在运行，已锁定网页写操作防双机扣费";
-    sub.textContent = "如需切回网页控制台操作，请先在宿主机执行 bash colab.sh stop。";
+    heroCls = "command-hero state-warn";
+    setClassIfChanged(pill, "pill warn"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>宿主机接管中');
+    setTextIfChanged(headline, "宿主机调度窗口正在运行，已锁定网页写操作防双机扣费");
+    setTextIfChanged(sub, "如需切回网页控制台操作，请先在宿主机执行 bash colab.sh stop。");
     btnStart.style.display = "inline-flex";
     btnStart.disabled = true;
     if (App.hasMachine) {
@@ -4593,51 +4990,55 @@ function renderCockpit() {
     }
   } else if (App.hasOrphan && !(App.managedMachineNames && App.managedMachineNames.length)) {
     const firstOrphan = App.orphanItems[0] || {};
-    hero.classList.add("state-warn");
-    pill.className = "pill warn"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>未登记孤儿实例';
-    headline.textContent = `检测到未登记的云端实例：${firstOrphan.hardware || "GPU"}（${firstOrphan.endpoint || "未知 ID"}）`;
-    sub.textContent = "该实例正在云端计费但未登记到本地会话表；可「一键认领并部署」直接复用，或「强制释放止损」立即停扣费。";
+    heroCls = "command-hero state-warn";
+    setClassIfChanged(pill, "pill warn"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>未登记孤儿实例');
+    setTextIfChanged(headline, `检测到未登记的云端实例：${firstOrphan.hardware || "GPU"}（${firstOrphan.endpoint || "未知 ID"}）`);
+    setTextIfChanged(sub, "该实例正在云端计费但未登记到本地会话表；可「一键认领并部署」直接复用，或「强制释放止损」立即停扣费。");
     if (btnAdoptOrphan) btnAdoptOrphan.style.display = "inline-flex";
     if (btnStopOrphan) btnStopOrphan.style.display = "inline-flex";
   } else if (App.hasMachine) {
-    hero.classList.add("state-ok");
-    pill.className = "pill ok"; pill.innerHTML = '<span class="pill-dot is-pulsing"></span>已有显卡在线';
-    headline.textContent = `检测到在线实例：${App.session}`;
-    sub.textContent = "无需重新抢卡，可直接免释放「重新部署」新模型，或「停止并释放」。";
+    heroCls = "command-hero state-ok";
+    setClassIfChanged(pill, "pill ok"); setHtmlIfChanged(pill, '<span class="pill-dot is-pulsing"></span>已有显卡在线');
+    setTextIfChanged(headline, `检测到在线实例：${App.session}`);
+    setTextIfChanged(sub, "无需重新抢卡，可直接免释放「重新部署」新模型，或「停止并释放」。");
     btnRedeploy.style.display = "inline-flex";
     btnRestartSup.style.display = "inline-flex";
     btnChat.style.display = "inline-flex";
     btnStop.style.display = "inline-flex";
-    btnStop.textContent = "停止并释放";
+    setTextIfChanged(btnStop, "停止并释放");
   } else {
     btnStart.style.display = "inline-flex";
     const canStart = App.online && !extActive && pf.ready && !App.busyButtons.has(btnStart.id);
     btnStart.disabled = !canStart;
 
     if (App.acquireAlert?.circuit_open) {
-      hero.classList.add("state-danger");
-      pill.className = "pill danger"; pill.innerHTML = '<span class="pill-dot"></span>已自动熔断';
-      headline.textContent = "连续抢卡失败已自动停止，避免白撞限流";
-      sub.textContent = "当前后台已停止（云端 0 台机器）。可先点「连通自检」或调整显卡组合后再开抢。";
+      heroCls = "command-hero state-danger";
+      setClassIfChanged(pill, "pill danger"); setHtmlIfChanged(pill, '<span class="pill-dot"></span>已自动熔断');
+      setTextIfChanged(headline, "连续抢卡失败已自动停止，避免白撞限流");
+      setTextIfChanged(sub, "当前后台已停止（云端 0 台机器）。可先点「连通自检」或调整显卡组合后再开抢。");
     } else if (!pf.ready) {
-      hero.classList.add("state-danger");
-      pill.className = "pill danger"; pill.innerHTML = '<span class="pill-dot"></span>前置自检未通过';
-      headline.textContent = "开抢已锁定 · 请先处理未通过的前置检测项";
-      sub.textContent = pf.blockers.join(" ｜ ");
+      heroCls = "command-hero state-danger";
+      setClassIfChanged(pill, "pill danger"); setHtmlIfChanged(pill, '<span class="pill-dot"></span>前置自检未通过');
+      setTextIfChanged(headline, "开抢已锁定 · 请先处理未通过的前置检测项");
+      setTextIfChanged(sub, pf.blockers.join(" ｜ "));
     } else if (App.staleState) {
-      hero.classList.add("state-warn");
-      pill.className = "pill warn"; pill.innerHTML = '<span class="pill-dot"></span>后台已停止 · 待重开';
-      headline.textContent = "上次调度进程已退出 · 当前后台未在抢卡";
-      sub.textContent = `已确认云端 0 台活跃显卡（未扣费）；随时点右侧一键重新抢占 ${draftNames}。`;
+      heroCls = "command-hero state-warn";
+      setClassIfChanged(pill, "pill warn"); setHtmlIfChanged(pill, '<span class="pill-dot"></span>后台已停止 · 待重开');
+      setTextIfChanged(headline, "上次调度进程已退出 · 当前后台未在抢卡");
+      setTextIfChanged(sub, `已确认云端 0 台活跃显卡（未扣费）；随时点右侧一键重新抢占 ${draftNames}。`);
     } else {
-      pill.className = "pill accent";
-      pill.innerHTML = '<span class="pill-dot"></span>后台待命 · 准备就绪';
-      headline.textContent = `准备就绪 · 将并发抢占 ${draftNames}`;
-      sub.textContent = inDrive
-        ? `当前未在抢卡 · 抢到后直接从云盘秒启「${curModelName}」（入口 ${App.endpoint.base_url}/v1）`
-        : `当前未在抢卡 · 抢到后从 HF 下载「${curModelName}」${App.draftAutoCache ? "，上线后自动回传云盘" : "（不回传云盘）"}`;
+      setClassIfChanged(pill, "pill accent");
+      setHtmlIfChanged(pill, '<span class="pill-dot"></span>后台待命 · 准备就绪');
+      setTextIfChanged(headline, `准备就绪 · 将并发抢占 ${draftNames}`);
+      setTextIfChanged(
+        sub,
+        inDrive
+          ? `当前未在抢卡 · 抢到后直接从云盘秒启「${curModelName}」（入口 ${App.endpoint.base_url}/v1）`
+          : `当前未在抢卡 · 抢到后从 HF 下载「${curModelName}」${App.draftAutoCache ? "，上线后自动回传云盘" : "（不回传云盘）"}`
+      );
     }
   }
+  setClassIfChanged(hero, heroCls);
 
   // 5 步一体化进度轨映射：1.环境自检 -> 2.模型与显卡 -> 3.排队抢卡 -> 4.载入与守护 -> 5.对话入口
   const runStage = !App.online
@@ -4667,31 +5068,34 @@ function renderCockpit() {
     const tile = document.getElementById(`stepTile${i}`);
     const descEl = document.getElementById(`stepDesc${i}`);
     if (!tile || !descEl) continue;
-    tile.classList.remove("done", "active", "active-warn", "active-acquired", "fail", "warn", "is-loading");
-    tile.removeAttribute("aria-busy");
+    let nextTileCls = "rail-step";
+    let nextBusy = false;
     if (runStage >= 0) {
       if (i === 0) {
         if (envLoading) {
-          tile.classList.add("active", "is-loading");
-          tile.setAttribute("aria-busy", "true");
+          nextTileCls = "rail-step active is-loading";
+          nextBusy = true;
         } else {
-          tile.classList.add(pf.envOk ? "done" : "fail");
+          nextTileCls = `rail-step ${pf.envOk ? "done" : "fail"}`;
         }
       } else if (i === 1) {
-        tile.classList.add(pf.modelGpuOk ? "done" : "fail");
+        nextTileCls = `rail-step ${pf.modelGpuOk ? "done" : "fail"}`;
       } else if (i < runStage) {
-        tile.classList.add("done");
+        nextTileCls = "rail-step done";
       } else if (i === 2 && acquiringLoading) {
-        tile.classList.add("active-warn", "is-loading");
-        tile.setAttribute("aria-busy", "true");
+        nextTileCls = "rail-step active-warn is-loading";
+        nextBusy = true;
       } else if (i === 3 && deployLoading) {
-        tile.classList.add("active-acquired", "is-loading");
-        tile.setAttribute("aria-busy", "true");
+        nextTileCls = "rail-step active-acquired is-loading";
+        nextBusy = true;
       } else if (i === runStage && (App.running || App.hasMachine)) {
-        tile.classList.add(App.paused ? "warn" : "active");
+        nextTileCls = `rail-step ${App.paused ? "warn" : "active"}`;
       }
     }
-    descEl.textContent = descs[i];
+    setClassIfChanged(tile, nextTileCls);
+    if (nextBusy) tile.setAttribute("aria-busy", "true");
+    else tile.removeAttribute("aria-busy");
+    setTextIfChanged(descEl, descs[i]);
   }
   updateStepTimers(acquiringLoading, deployLoading);
 
@@ -4723,29 +5127,29 @@ function renderCockpit() {
       : "双保险保活")
     : "只读保活";
   if (App.hasMachine && kaRunning) {
-    kaPill.className = "pill ok";
-    kaPill.textContent = `${kaTagShort} · 第 ${kaCnt} 次`;
+    setClassIfChanged(kaPill, "pill ok");
+    setTextIfChanged(kaPill, `${kaTagShort} · 第 ${kaCnt} 次`);
     if (heroKa) {
-      heroKa.className = "pill ok pill-btn";
-      heroKa.innerHTML = `<span class="pill-dot is-pulsing"></span>${escapeHtml(kaTagShort)} · 第 ${kaCnt} 次${kaTimeShort ? `（${escapeHtml(kaTimeShort)}）` : ""}`;
+      setClassIfChanged(heroKa, "pill ok pill-btn");
+      setHtmlIfChanged(heroKa, `<span class="pill-dot is-pulsing"></span>${escapeHtml(kaTagShort)} · 第 ${kaCnt} 次${kaTimeShort ? `（${escapeHtml(kaTimeShort)}）` : ""}`);
       heroKa.title = `${App.keepalive?.mode || "双保险真保活"}运行中（每 ${kaIv} 秒一次${kaNextRaw ? ` · 下次 ${kaNextRaw}` : ""}，点击查看保活日志）`;
     }
   } else if (App.hasMachine && !kaRunning) {
-    kaPill.className = "pill danger";
-    kaPill.textContent = "保活未运行";
+    setClassIfChanged(kaPill, "pill danger");
+    setTextIfChanged(kaPill, "保活未运行");
     if (heroKa) {
-      heroKa.className = "pill danger pill-btn";
-      heroKa.innerHTML = '<span class="pill-dot"></span>⚠ 保活未运行';
+      setClassIfChanged(heroKa, "pill danger pill-btn");
+      setHtmlIfChanged(heroKa, '<span class="pill-dot"></span>⚠ 保活未运行');
       heroKa.title = isOnlyOrphan
         ? "未登记孤儿实例尚未纳入保活管理，请先认领或释放"
         : "检测到在线显卡但保活进程未在运行，点击查看保活日志排查";
     }
   } else {
-    kaPill.className = "pill";
-    kaPill.textContent = "保活待命";
+    setClassIfChanged(kaPill, "pill");
+    setTextIfChanged(kaPill, "保活待命");
     if (heroKa) {
-      heroKa.className = "pill pill-btn";
-      heroKa.innerHTML = '<span class="pill-dot"></span>双保险保活待命（抢到自动护航）';
+      setClassIfChanged(heroKa, "pill pill-btn");
+      setHtmlIfChanged(heroKa, '<span class="pill-dot"></span>双保险保活待命（抢到自动护航）');
       heroKa.title = "当前无在线显卡；抢到显卡瞬间将自动拉起双保险真保活进程（点击可查看历史保活日志）";
     }
   }
@@ -4782,6 +5186,27 @@ function renderCockpit() {
   syncStatusOrbLifecycle();
 }
 
+function updateClusterSlotClocks() {
+  const grid = document.getElementById("clusterSlotsGrid");
+  if (!grid || !App.cluster) return;
+  const slots = Array.isArray(App.cluster.slots) ? App.cluster.slots : [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const s of slots) {
+    const sid = Number(s.slot_id || 0);
+    const st = s.state || "stopped";
+    const el = grid.querySelector(`[data-slot-clock="${sid}"]`);
+    if (!el) continue;
+    if (st === "deploying") {
+      const dSec = s.acquired_at > 0 ? Math.max(0, nowSec - Number(s.acquired_at)) : 0;
+      setTextIfChanged(el, `部署中 ${formatCompactClock(dSec)}`);
+    } else if (st === "acquiring") {
+      const acqStart = Number(s.acquire_started_at || 0);
+      const acqSec = acqStart > 0 ? Math.max(0, nowSec - acqStart) : 0;
+      setTextIfChanged(el, `排队 ${formatCompactClock(acqSec)}`);
+    }
+  }
+}
+
 function renderClusterSlotsBar() {
   const bar = document.getElementById("clusterSlotsBar");
   const grid = document.getElementById("clusterSlotsGrid");
@@ -4794,14 +5219,28 @@ function renderClusterSlotsBar() {
   const showCluster = (App.running && targetN > 1 && slots.length > 0) || slots.length > 1;
   if (!showCluster) {
     bar.classList.remove("show");
+    App.clusterRenderSig = "";
     return;
   }
   bar.classList.add("show");
   const onlineCnt = Number(cluster?.online_count ?? 0);
   if (summary) {
-    summary.className = onlineCnt >= targetN ? "pill ok mono" : (onlineCnt > 0 ? "pill accent mono" : "pill warn mono");
-    summary.textContent = `${onlineCnt} / ${targetN} 台在线`;
+    setClassIfChanged(summary, onlineCnt >= targetN ? "pill ok mono" : (onlineCnt > 0 ? "pill accent mono" : "pill warn mono"));
+    setTextIfChanged(summary, `${onlineCnt} / ${targetN} 台在线`);
   }
+  // 签名不含秒表跳变，仅槽位结构/状态变化时重建 DOM，每秒仅轻量刷新秒表文本
+  const clusterSig = slots.map(s => [
+    s.slot_id, s.state, s.session, s.gpu, s.preferred_gpu, s.round, s.fail_streak,
+    s.deploy_substage, s.last_error, s.acquired_at, s.acquire_started_at,
+    s.keepalive?.process_running ? 1 : 0, s.keepalive?.count || 0, s.keepalive?.mode_code || "",
+    s.keepalive?.torch_info || "", s.keepalive?.free_vram || "",
+  ].join(":")).join("|");
+  if (clusterSig === App.clusterRenderSig) {
+    updateClusterSlotClocks();
+    return;
+  }
+  App.clusterRenderSig = clusterSig;
+
   const nowSec = Math.floor(Date.now() / 1000);
   grid.innerHTML = slots.map(s => {
     const sid = Number(s.slot_id || 0);
@@ -4822,7 +5261,7 @@ function renderClusterSlotsBar() {
       subHtml = `${escapeHtml((s.gpu || "").toUpperCase() || "GPU")} · ${kaTxt}${vramTxt}`;
     } else if (st === "deploying") {
       const dSec = s.acquired_at > 0 ? Math.max(0, nowSec - Number(s.acquired_at)) : 0;
-      badgeHtml = `<span class="pill accent mono">部署中 ${formatCompactClock(dSec)}</span>`;
+      badgeHtml = `<span class="pill accent mono" data-slot-clock="${sid}">部署中 ${formatCompactClock(dSec)}</span>`;
       subHtml = escapeHtml(s.deploy_substage || "正在拉取云盘缓存并拉起守护…");
     } else if (st === "quota_cap") {
       badgeHtml = '<span class="pill warn">⚠ 单号并发上限</span>';
@@ -4830,7 +5269,7 @@ function renderClusterSlotsBar() {
     } else if (st === "acquiring") {
       const acqStart = Number(s.acquire_started_at || 0);
       const acqSec = acqStart > 0 ? Math.max(0, nowSec - acqStart) : 0;
-      badgeHtml = `<span class="pill warn mono">排队 ${formatCompactClock(acqSec)}</span>`;
+      badgeHtml = `<span class="pill warn mono" data-slot-clock="${sid}">排队 ${formatCompactClock(acqSec)}</span>`;
       subHtml = `第 ${roundNum} 轮抢卡（重抢已归零计时）${streakNum ? ` · 连败 ${streakNum} 次` : ""}`;
     } else if (st === "circuit_open") {
       badgeHtml = '<span class="pill danger">已熔断</span>';
@@ -4916,8 +5355,8 @@ function updateDynamicStepTick() {
     if (d3) d3.textContent = getDeployingStepDesc();
   }
   updateStepTimers(acquiringLoading, deployLoading);
-  if (App.cluster && Number(App.cluster.target_machines || 1) > 1) {
-    renderClusterSlotsBar();
+  if (App.cluster && (Number(App.cluster.target_machines || 1) > 1 || (App.cluster.slots?.length || 0) > 1)) {
+    updateClusterSlotClocks();
   }
   if (canShowStatusOrb()) syncStatusOrbLifecycle();
 }
@@ -4982,7 +5421,9 @@ function updateHealthHubAndBanners() {
     fD.className = `fact-val ${App.driveCache?.rclone_ready ? "ok" : "warn"}`;
   }
 
-  document.getElementById("factEndpoint").textContent = `${App.endpoint.base_url} · ${App.endpoint.model_id}`;
+  document.getElementById("factEndpoint").textContent = App.endpoint.model_id
+    ? `${App.endpoint.base_url} · ${App.endpoint.model_id}`
+    : `${App.endpoint.base_url}/v1`;
 
   const lc = App.driveCache?.last_cache;
   document.getElementById("factLastCacheBox").textContent = lc
@@ -5096,27 +5537,50 @@ function renderLogs() {
     const last = merged[merged.length - 1];
     const src = last.source_zh || SOURCE_ZH[last.source] || "系统";
     const sessPart = last.session ? `·${last.session}` : "";
-    preview.textContent = `[${last.time}] ${src}${sessPart} · ${last.text || ""}`;
+    setTextIfChanged(preview, `[${last.time}] ${src}${sessPart} · ${last.text || ""}`);
   } else {
-    preview.textContent = App.clearedActive
-      ? "当前屏幕已手动清空（可点「恢复清屏前日志」还原历史记录）。"
-      : "当前暂无最新运行日志，点击右侧展开或启动抢卡后实时显示。";
+    setTextIfChanged(
+      preview,
+      App.clearedActive
+        ? "当前屏幕已手动清空（可点「恢复清屏前日志」还原历史记录）。"
+        : "当前暂无最新运行日志，点击右侧展开或启动抢卡后实时显示。"
+    );
   }
 
-  if (!merged.length) {
-    body.innerHTML = `<div style="color:var(--term-muted);">${App.clearedActive ? "已清空清屏前记录，点击上方「恢复清屏前日志」可还原。" : "当前筛选条件下暂无日志。"}</div>`;
-  } else {
-    body.innerHTML = merged.map(it => {
-      const src = it.source_zh || SOURCE_ZH[it.source] || "系统";
-      const tag = it.tag_zh || TAG_ZH[it.tag] || it.tag || "信息";
-      // 后端 raw=1 时 it.text 已返回去掉重复时间戳的原始正文，避免双时间戳重复
-      const displayTxt = it.text || "";
-      const title = it.raw && it.raw !== displayTxt ? ` title="${escapeHtml("原始日志：" + it.raw)}"` : "";
-      const sessHtml = it.session ? `<span class="log-sess">[${escapeHtml(it.session)}]</span>` : "";
-      return `<div class="log-line"${title}><span class="log-time">[${escapeHtml(it.time)}]</span><span class="log-src">${escapeHtml(src)}</span>${sessHtml}<span class="log-tag log-tag-${escapeHtml(it.tag)}">${escapeHtml(tag)}</span><span>${escapeHtml(displayTxt)}</span></div>`;
-    }).join("");
+  // 签名防抖：覆盖筛选条件、后端 ETag、后端末行与合并首末行，避免本地事件遮蔽日志新增
+  const firstItem = merged[0];
+  const lastItem = merged[merged.length - 1];
+  const lastRawItem = rawPool[rawPool.length - 1];
+  const nextLogSig = [
+    merged.length,
+    rawPool.length,
+    App.logEtag || "",
+    App.clearedActive ? 1 : 0,
+    App.logRawMode ? 1 : 0,
+    App.logSource,
+    App.logLevel,
+    q,
+    firstItem ? logItemSig(firstItem) : "",
+    lastRawItem ? logItemSig(lastRawItem) : "",
+    lastItem ? logItemSig(lastItem) : "",
+  ].join("||");
+  if (nextLogSig !== App.logRenderSig) {
+    App.logRenderSig = nextLogSig;
+    if (!merged.length) {
+      body.innerHTML = `<div style="color:var(--term-muted);">${App.clearedActive ? "已清空清屏前记录，点击上方「恢复清屏前日志」可还原。" : "当前筛选条件下暂无日志。"}</div>`;
+    } else {
+      body.innerHTML = merged.map(it => {
+        const src = it.source_zh || SOURCE_ZH[it.source] || "系统";
+        const tag = it.tag_zh || TAG_ZH[it.tag] || it.tag || "信息";
+        // 后端 raw=1 时 it.text 已返回去掉重复时间戳的原始正文，避免双时间戳重复
+        const displayTxt = it.text || "";
+        const title = it.raw && it.raw !== displayTxt ? ` title="${escapeHtml("原始日志：" + it.raw)}"` : "";
+        const sessHtml = it.session ? `<span class="log-sess">[${escapeHtml(it.session)}]</span>` : "";
+        return `<div class="log-line"${title}><span class="log-time">[${escapeHtml(it.time)}]</span><span class="log-src">${escapeHtml(src)}</span>${sessHtml}<span class="log-tag log-tag-${escapeHtml(it.tag)}">${escapeHtml(tag)}</span><span>${escapeHtml(displayTxt)}</span></div>`;
+      }).join("");
+    }
+    if (App.autoScroll) body.scrollTop = body.scrollHeight;
   }
-  if (App.autoScroll) body.scrollTop = body.scrollHeight;
 
   const totalMatched = Math.max(merged.length, Number(App.logMeta?.totalMatched || 0));
   const files = Array.isArray(App.logMeta?.files) ? App.logMeta.files : [];
@@ -5181,6 +5645,11 @@ async function loadCatalog(force = false) {
       App.draftPool = [...(data.current_match.gpu_pool || [])];
       App.draftAutoCache = App.policy.autoCacheDrive !== false;
       App.matchPreview = data.current_match;
+    } else if (!App.draftDirty && data.current_match) {
+      // 未修改草稿时直接复用 catalog 已计算的 current_match，消除首屏多余的 /api/match-preview 串行往返
+      App.matchPreview = data.current_match;
+      App.draftModel = data.current_match.model;
+      App.draftPool = [...(data.current_match.gpu_pool || [])];
     } else if (App.draftModel) {
       await refreshMatchPreview(false);
     }
@@ -5218,8 +5687,20 @@ async function fetchLogs(limitOverride) {
   });
   if (effFull) params.set("full", "1");
   if (App.logRawMode) params.set("raw", "1");
-  const data = await apiRequest(`/api/logs?${params.toString()}`);
+  const qs = params.toString();
+  const reqHeaders = (App.logEtag && App.logEtagQuery === qs) ? { "If-None-Match": App.logEtag } : {};
+  const resp = await apiFetchRaw(`/api/logs?${qs}`, { headers: reqHeaders });
   if (seq !== App.logSeq) return;
+  if (resp.status === 304) return;
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.msg || `请求失败（HTTP ${resp.status}）`);
+  }
+  const nextEtag = resp.headers.get("ETag") || "";
+  if (nextEtag) {
+    App.logEtag = nextEtag;
+    App.logEtagQuery = qs;
+  }
   App.rawLogs = (data.logs || []).map(it => {
     const ts = Date.parse((it.full_time || "").replace(" ", "T"));
     return { ...it, _ts: Number.isNaN(ts) ? 0 : ts };
@@ -5288,6 +5769,11 @@ async function syncStatus() {
     App.vpsTunnel = s.vps_tunnel || null;
     App.driveCache = s.drive_cache || null;
     App.driveQuota = s.drive_quota || null;
+    const prevDriveRefreshing = Boolean(App.driveRefreshing);
+    App.driveRefreshing = Boolean(s.drive_refreshing);
+    if (prevDriveRefreshing && !App.driveRefreshing && !App.catalogInFlight) {
+      loadCatalog(false).catch(() => {});
+    }
     App.authHealth = s.auth_health || null;
     App.preflight = s.preflight || null;
     App.keepalive = s.keepalive || null;
@@ -5295,7 +5781,7 @@ async function syncStatus() {
     App.acquireMetrics = s.acquire_metrics || null;
     App.acquireAlert = s.acquire_alert || null;
     App.external = s.external || null;
-    if (s.endpoint) App.endpoint = s.endpoint;
+    if (s.endpoint) App.endpoint = resolveDisplayEndpoint(s.endpoint);
 
     // 多通道强感知提醒（冻结横幅 + 清脆提示音 + 页签标题 + 桌面通知）
     const pubOk = Boolean(App.publicHealth?.ok);
@@ -5411,17 +5897,19 @@ async function syncStatus() {
     App.online = false;
     renderCockpit();
   } finally {
-    if (App.online && (App.logDrawerOpen || App.pollTick === 1 || ((App.running || App.hasMachine || App.stopping) && App.pollTick % 3 === 0))) {
-      try { await fetchLogs(App.logDrawerOpen ? undefined : 50); } catch (_) {}
+    App.syncInFlight = false;
+    // 异步非阻塞拉取日志，绝不拖慢 syncStatus 完结与首屏渲染
+    if (App.online && !App.logsInFlight && (App.logDrawerOpen || App.pollTick === 1 || ((App.running || App.hasMachine || App.stopping) && App.pollTick % 3 === 0))) {
+      App.logsInFlight = true;
+      fetchLogs(App.logDrawerOpen ? undefined : 50).catch(() => {}).finally(() => { App.logsInFlight = false; });
     }
     if (App.online && App.orbOpen && App.orbKaOpen && App.pollTick % 2 === 0) {
       loadOrbKeepaliveLogs();
     }
-    App.syncInFlight = false;
   }
 }
 
-async function sendAction(action, extra = {}, okToast = "操作已提交") {
+async function sendAction(action, extra = {}, okToast = "操作已提交", opts = {}) {
   try {
     const res = await apiRequest("/api/action", {
       method: "POST",
@@ -5429,7 +5917,7 @@ async function sendAction(action, extra = {}, okToast = "操作已提交") {
     });
     pushLocalEvent(res.msg || okToast, "ACTION");
     showToast(res.msg || okToast);
-    await syncStatus();
+    if (!opts.skipSync) await syncStatus();
     return res;
   } catch (err) {
     pushLocalEvent(`操作失败：${err.message}`, "ERROR");
@@ -5600,6 +6088,158 @@ async function loadRemoteLogs(kind) {
 function openModal(id) { document.getElementById(id)?.classList.add("open"); }
 function closeModal(id) { document.getElementById(id)?.classList.remove("open"); }
 
+/* ===== 一站式前端配置中心（Colab OAuth + Google Drive 双模式 + 访问入口） ===== */
+function switchSetupPane(paneId) {
+  document.querySelectorAll("#setupTabs .modal-tab-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.setupPane === paneId);
+  });
+  document.querySelectorAll("#setupModal .tab-pane").forEach(pane => {
+    pane.classList.toggle("active", pane.id === paneId);
+  });
+}
+
+function switchSetupDriveMode(mode) {
+  App.setup.driveMode = mode === "oauth" ? "oauth" : "paste";
+  document.querySelectorAll("#setupDriveModeSeg [data-drive-mode]").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.driveMode === App.setup.driveMode);
+  });
+  const pasteEl = document.getElementById("setupDriveModePaste");
+  const oauthEl = document.getElementById("setupDriveModeOauth");
+  if (pasteEl) pasteEl.style.display = App.setup.driveMode === "paste" ? "flex" : "none";
+  if (oauthEl) oauthEl.style.display = App.setup.driveMode === "oauth" ? "flex" : "none";
+}
+
+function switchSetupVpsMode(mode) {
+  App.setup.vpsMode = mode === "vps" ? "vps" : "local";
+  document.querySelectorAll("#setupVpsModeSeg [data-vps-mode]").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.vpsMode === App.setup.vpsMode);
+  });
+  const vpsFields = document.getElementById("setupVpsFields");
+  const localHint = document.getElementById("setupLocalHint");
+  if (vpsFields) vpsFields.style.display = App.setup.vpsMode === "vps" ? "flex" : "none";
+  if (localHint) {
+    const port = Number(document.getElementById("setupLocalPort")?.value) || 18080;
+    const h = window.location.hostname || "127.0.0.1";
+    const fmtH = h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
+    localHint.textContent = App.setup.vpsMode === "vps"
+      ? "VPS 公网模式下，通过 FRP 将推理服务暴露到固定公网域名，同时保留本地转发端口备用。"
+      : `免 VPS 模式下，对话入口自动按你当前访问控制台的地址展示：http://${fmtH}:${port}/v1`;
+  }
+}
+
+function setSetupResultBox(id, kind, html) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (!html) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  el.className = `result-box ${kind || ""}`.trim();
+  el.innerHTML = html;
+  el.style.display = "block";
+}
+
+async function loadSetupStatus() {
+  const colabBox = document.getElementById("setupColabStatusBox");
+  const driveBox = document.getElementById("setupDriveStatusBox");
+  const vpsBox = document.getElementById("setupVpsStatusBox");
+  try {
+    const data = await apiRequest("/api/setup/status");
+    App.setup.lastStatus = data;
+
+    // 1. Colab 状态
+    const c = data.colab || {};
+    const btnLogout = document.getElementById("btnSetupColabLogout");
+    if (btnLogout) btnLogout.style.display = c.authorized || c.token_present ? "inline-flex" : "none";
+    if (colabBox) {
+      if (c.authorized && c.balance != null) {
+        colabBox.className = "result-box ok";
+        colabBox.innerHTML = `<strong>✓ Colab 已登录授权</strong> · 算力余额 <strong class="mono">${escapeHtml(Number(c.balance).toFixed(1))} CU</strong>（如需换号可先退出再重新授权）`;
+      } else if (c.authorized || c.token_present) {
+        colabBox.className = "result-box";
+        colabBox.innerHTML = `<strong>已检测到本地 Colab 凭据</strong>${c.error ? `（状态提示：${escapeHtml(c.error)}，如已失效请重新生成链接登录）` : ""}`;
+      } else if (!c.cli_installed) {
+        colabBox.className = "result-box err";
+        colabBox.innerHTML = `<strong>未检测到 google-colab-cli 环境</strong>：网页 OAuth 授权需在 Docker 容器或已安装 colab-cli 的环境中执行。`;
+      } else {
+        colabBox.className = "result-box err";
+        colabBox.innerHTML = `<strong>尚未登录 Colab 账号</strong>：请按下方两步在浏览器完成官方 Google 授权绑定。`;
+      }
+    }
+
+    // 2. Drive 状态
+    const d = data.drive || {};
+    if (d.configured && App.setup.driveOauthState) {
+      App.setup.driveOauthState = "";
+      document.getElementById("setupDriveUrlBox")?.classList.remove("show");
+    }
+    const dirInp = document.getElementById("setupDriveDirInput");
+    if (dirInp && d.drive_dir) dirInp.value = d.drive_dir;
+    const btnClear = document.getElementById("btnSetupDriveClear");
+    if (btnClear) btnClear.style.display = d.configured ? "inline-flex" : "none";
+    if (driveBox) {
+      const qFree = d.quota?.known ? ` · 剩余 ${escapeHtml(d.quota.free_text || "")}` : "";
+      if (d.available && !d.stale) {
+        driveBox.className = "result-box ok";
+        driveBox.innerHTML = `<strong>✓ Google Drive 已连接</strong>（目录 <code>gdrive:${escapeHtml(d.drive_dir || "LLM_Models")}</code>${qFree}${d.has_custom_client ? " · 已用自建 OAuth Client" : ""}）`;
+      } else if (d.configured) {
+        driveBox.className = "result-box err";
+        driveBox.innerHTML = `<strong>已保存 rclone.conf 但实时连接失败</strong>：${escapeHtml(d.error || "凭据可能过期，请重新粘贴或重新授权")}`;
+      } else {
+        driveBox.className = "result-box";
+        driveBox.innerHTML = `<strong>尚未配置 Google Drive</strong>：云盘属于可选项；绑定后可秒启私有模型，不绑定也可直接搜索 Hugging Face 公开模型。`;
+      }
+    }
+
+    // 3. VPS / 访问入口状态
+    const v = data.vps || {};
+    const displayEp = resolveDisplayEndpoint({
+      access_mode: v.access_mode || (v.mode === "vps" ? "vps_frp" : "local_forward"),
+      base_url: v.base_url,
+      display_host: v.display_host,
+      local_port: v.local_port,
+    });
+    const portInp = document.getElementById("setupLocalPort");
+    if (portInp) portInp.value = String(v.local_port || 18080);
+    const hostInp = document.getElementById("setupVpsHost");
+    if (hostInp) hostInp.value = v.vps_host || "";
+    const subInp = document.getElementById("setupVpsSubdomain");
+    if (subInp) subInp.value = v.llm_subdomain || "";
+    const frpInp = document.getElementById("setupVpsFrpToken");
+    if (frpInp) {
+      frpInp.value = "";
+      frpInp.placeholder = v.has_frp_token
+        ? "FRP_TOKEN 已配置（留空保持原密钥不变，输入新值可覆盖）"
+        : "FRP 隧道密钥（FRP_TOKEN，必填）";
+    }
+    const apiInp = document.getElementById("setupApiToken");
+    if (apiInp) {
+      apiInp.value = "";
+      apiInp.placeholder = v.has_api_token
+        ? "API_TOKEN 已配置（留空保持不变，输入新值可覆盖）"
+        : "可选：自定义推理 API Key（API_TOKEN；留空保持不变或自动生成）";
+    }
+    switchSetupVpsMode(v.mode === "vps" ? "vps" : "local");
+    if (vpsBox) {
+      vpsBox.className = "result-box ok";
+      vpsBox.innerHTML = `<strong>当前入口模式：${v.mode === "vps" ? "VPS + FRP 固定公网域名" : "免 VPS 本机直连（按访问入口动态显示）"}</strong><br>客户端 OpenAI Base URL：<code class="mono">${escapeHtml(displayEp.base_url)}/v1</code>`;
+    }
+  } catch (err) {
+    if (colabBox) { colabBox.className = "result-box err"; colabBox.textContent = `加载配置状态失败：${err.message}`; }
+  }
+}
+
+function openSetupModal(paneId = "setupPaneColab") {
+  closeModal("healthHubModal");
+  switchSetupPane(paneId);
+  setSetupResultBox("setupColabResultBox", "", "");
+  setSetupResultBox("setupDriveResultBox", "", "");
+  setSetupResultBox("setupVpsResultBox", "", "");
+  openModal("setupModal");
+  loadSetupStatus();
+}
+
 /* ===== 启动与事件绑定 ===== */
 document.addEventListener("DOMContentLoaded", () => {
   initTimeSelectors();
@@ -5608,12 +6248,38 @@ document.addEventListener("DOMContentLoaded", () => {
   const unlockAudioOnce = () => { ensureAudioCtx(); };
   document.addEventListener("pointerdown", unlockAudioOnce, { passive: true });
   document.addEventListener("keydown", unlockAudioOnce, { passive: true });
+  const schedulePollTimers = () => {
+    if (App.syncTimerId) clearInterval(App.syncTimerId);
+    if (App.tickTimerId) clearInterval(App.tickTimerId);
+    const hidden = Boolean(document.hidden);
+    // 标签页切到后台自动降频至 12s 并暂停 1s UI 动效 tick；回到前台立即恢复高频同步
+    App.syncTimerId = setInterval(syncStatus, hidden ? 12000 : 2500);
+    App.tickTimerId = hidden ? 0 : setInterval(updateDynamicStepTick, 1000);
+  };
+  let _setupReturnLastMs = 0;
+  const refreshSetupOnReturn = () => {
+    if (!document.getElementById("setupModal")?.classList.contains("open")) return;
+    const now = Date.now();
+    if (now - _setupReturnLastMs < 500) return;
+    _setupReturnLastMs = now;
+    loadSetupStatus();
+    if (App.setup.driveOauthState) loadCatalog(false);
+  };
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && App.titleAlertPrefix) setTitleAlert("");
+    schedulePollTimers();
+    if (!document.hidden) {
+      if (App.titleAlertPrefix) setTitleAlert("");
+      syncStatus();
+      updateDynamicStepTick();
+      refreshSetupOnReturn();
+    }
   });
-  syncStatus().then(() => loadCatalog(false));
-  setInterval(syncStatus, 2500);
-  setInterval(updateDynamicStepTick, 1000);
+  window.addEventListener("focus", () => {
+    if (App.setup.driveOauthState) refreshSetupOnReturn();
+  });
+  // 首屏并行拉取状态与云盘目录，彻底打平原先 4 级串行瀑布
+  Promise.all([syncStatus(), loadCatalog(false)]);
+  schedulePollTimers();
 
   // 顶栏提示音开关
   document.getElementById("btnSoundToggle").onclick = () => {
@@ -5782,9 +6448,10 @@ document.addEventListener("DOMContentLoaded", () => {
     renderCockpit();
     try {
       await Promise.all([
-        sendAction("refresh_probes", {}, "环境检测已全部刷新"),
+        sendAction("refresh_probes", {}, "环境检测已全部刷新", { skipSync: true }),
         loadCatalog(true),
       ]);
+      await syncStatus();
     } finally {
       App.envRefreshing = false;
       if (btn) btn.disabled = false;
@@ -5793,14 +6460,222 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   // 顶栏工具入口
+  document.getElementById("btnOpenSetup").onclick = () => {
+    const pf = computeClientPreflight();
+    const targetPane = !pf.colabOk ? "setupPaneColab" : (!pf.driveOk && pf.needDrive ? "setupPaneDrive" : "setupPaneColab");
+    openSetupModal(targetPane);
+  };
+  document.getElementById("btnAlertSetupColab").onclick = () => openSetupModal("setupPaneColab");
+  document.getElementById("btnAlertSetupVps").onclick = () => openSetupModal("setupPaneVps");
+  document.getElementById("btnQuickConfigDrive").onclick = () => openSetupModal("setupPaneDrive");
   document.getElementById("btnTopDiag").onclick = openDiag;
   document.getElementById("btnTopRemote").onclick = openRemote;
 
-  // 环境连接检测条交互（每格直达动作 + 防重入保护）
+  // 配置中心弹窗交互（Colab + Drive + VPS）
+  document.querySelectorAll("#setupTabs .modal-tab-btn").forEach(btn => {
+    btn.onclick = () => switchSetupPane(btn.dataset.setupPane);
+  });
+  document.querySelectorAll("#setupDriveModeSeg [data-drive-mode]").forEach(btn => {
+    btn.onclick = () => switchSetupDriveMode(btn.dataset.driveMode);
+  });
+  document.querySelectorAll("#setupVpsModeSeg [data-vps-mode]").forEach(btn => {
+    btn.onclick = () => switchSetupVpsMode(btn.dataset.vpsMode);
+  });
+  document.getElementById("setupLocalPort").oninput = () => switchSetupVpsMode(App.setup.vpsMode);
+
+  // Colab OAuth 网页授权
+  document.getElementById("btnSetupColabStart").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    setSetupResultBox("setupColabResultBox", "", "");
+    try {
+      const res = await apiRequest("/api/setup/colab/start", { method: "POST", body: JSON.stringify({}) });
+      App.setup.colabFlowId = res.flow_id || "";
+      const urlBox = document.getElementById("setupColabUrlBox");
+      const link = document.getElementById("setupColabAuthLink");
+      if (link) { link.href = res.auth_url; link.textContent = "打开官方 Google Colab 授权页 →"; }
+      if (urlBox) urlBox.classList.add("show");
+      setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "授权链接已生成")}`);
+      document.getElementById("setupColabCodeInput")?.focus();
+    } catch (err) {
+      setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  };
+  document.getElementById("btnSetupColabCopyUrl").onclick = async () => {
+    const href = document.getElementById("setupColabAuthLink")?.href || "";
+    if (!href || href === "#") return;
+    const ok = await copyTextFallback(href);
+    showToast(ok ? "已复制 Google 授权链接" : "复制失败，请右键链接复制");
+  };
+  document.getElementById("btnSetupColabFinish").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const code = (document.getElementById("setupColabCodeInput")?.value || "").trim();
+    try {
+      const res = await apiRequest("/api/setup/colab/finish", {
+        method: "POST",
+        body: JSON.stringify({ flow_id: App.setup.colabFlowId, code }),
+      });
+      document.getElementById("setupColabCodeInput").value = "";
+      document.getElementById("setupColabUrlBox")?.classList.remove("show");
+      App.setup.colabFlowId = "";
+      setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "Colab 授权完成")}`);
+      showToast("Colab 账号绑定成功");
+      await Promise.all([loadSetupStatus(), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  };
+  document.getElementById("btnSetupColabLogout").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/setup/colab/logout", { method: "POST", body: JSON.stringify({}) });
+      setSetupResultBox("setupColabResultBox", "", escapeHtml(res.msg || "已退出登录"));
+      showToast("已退出 Colab 登录");
+      await Promise.all([loadSetupStatus(), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  };
+
+  // Google Drive 粘贴/上传配置 + OAuth 网页授权 + 解绑
+  document.getElementById("setupDriveFileInput").onchange = ev => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file) return;
+    if (file.size > 32768) {
+      setSetupResultBox("setupDriveResultBox", "err", "✗ 文件超过 32KB 上限，请确认选择的是 rclone.conf 或 token JSON 文件");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      document.getElementById("setupDriveRawInput").value = String(reader.result || "");
+      showToast(`已载入文件 ${file.name}，点击「保存并测试连通」生效`);
+    };
+    reader.readAsText(file, "utf-8");
+  };
+  document.getElementById("btnSetupDriveSavePaste").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const rawConf = (document.getElementById("setupDriveRawInput")?.value || "").trim();
+    const driveDir = (document.getElementById("setupDriveDirInput")?.value || "").trim();
+    setSetupResultBox("setupDriveResultBox", "", "正在保存配置并实时测试 Google Drive 连通性…");
+    try {
+      const res = await apiRequest("/api/setup/drive/save", {
+        method: "POST",
+        body: JSON.stringify({ raw_conf: rawConf, drive_dir: driveDir }),
+      });
+      document.getElementById("setupDriveRawInput").value = "";
+      setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "Google Drive 连接成功")}`);
+      showToast("Google Drive 已连通，正在刷新云盘列表");
+      await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      await Promise.all([loadSetupStatus(), loadCatalog(false)]);
+    } finally { btn.disabled = false; }
+  };
+  document.getElementById("btnSetupDriveOauthStart").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const clientId = (document.getElementById("setupDriveClientId")?.value || "").trim();
+    const clientSecret = (document.getElementById("setupDriveClientSecret")?.value || "").trim();
+    const driveDir = (document.getElementById("setupDriveDirInput")?.value || "").trim();
+    try {
+      const res = await apiRequest("/api/setup/drive/oauth/start", {
+        method: "POST",
+        body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, drive_dir: driveDir }),
+      });
+      App.setup.driveOauthState = res.state || "";
+      const link = document.getElementById("setupDriveAuthLink");
+      if (link) { link.href = res.auth_url; link.textContent = "打开 Google Drive 授权页 →"; }
+      document.getElementById("setupDriveUrlBox")?.classList.add("show");
+      setSetupResultBox(
+        "setupDriveResultBox", "ok",
+        `✓ ${escapeHtml(res.msg || "授权链接已生成")}<br><span style="font-size:11.5px;">回调地址：<code class="mono">${escapeHtml(res.redirect_uri || "")}</code>（需在 Google Cloud OAuth 客户端的已获授权重定向 URI 中放行）</span>`
+      );
+    } catch (err) {
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      await Promise.all([loadSetupStatus(), loadCatalog(false)]);
+    } finally { btn.disabled = false; }
+  };
+  document.getElementById("btnSetupDriveCopyUrl").onclick = async () => {
+    const href = document.getElementById("setupDriveAuthLink")?.href || "";
+    if (!href || href === "#") return;
+    const ok = await copyTextFallback(href);
+    showToast(ok ? "已复制 Google Drive 授权链接" : "复制失败，请右键链接复制");
+  };
+  document.getElementById("btnSetupDriveOauthFinish").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const code = (document.getElementById("setupDriveCodeInput")?.value || "").trim();
+    try {
+      const res = await apiRequest("/api/setup/drive/oauth/finish", {
+        method: "POST",
+        body: JSON.stringify({ state: App.setup.driveOauthState, code }),
+      });
+      document.getElementById("setupDriveCodeInput").value = "";
+      document.getElementById("setupDriveClientSecret").value = "";
+      document.getElementById("setupDriveUrlBox")?.classList.remove("show");
+      App.setup.driveOauthState = "";
+      setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "Google Drive 授权完成")}`);
+      showToast("Google Drive 绑定成功");
+      await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      await Promise.all([loadSetupStatus(), loadCatalog(false)]);
+    } finally { btn.disabled = false; }
+  };
+  document.getElementById("btnSetupDriveClear").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/setup/drive/clear", { method: "POST", body: JSON.stringify({}) });
+      document.getElementById("setupDriveRawInput").value = "";
+      setSetupResultBox("setupDriveResultBox", "", escapeHtml(res.msg || "已解绑云盘"));
+      showToast("已解绑 Google Drive 云盘");
+      await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      await Promise.all([loadSetupStatus(), loadCatalog(false)]);
+    } finally { btn.disabled = false; }
+  };
+
+  // 访问入口（本机转发 / VPS+FRP）保存
+  document.getElementById("btnSetupVpsSave").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const payload = {
+      mode: App.setup.vpsMode,
+      local_port: Number(document.getElementById("setupLocalPort")?.value) || 18080,
+      vps_host: (document.getElementById("setupVpsHost")?.value || "").trim(),
+      llm_subdomain: (document.getElementById("setupVpsSubdomain")?.value || "").trim(),
+      frp_token: (document.getElementById("setupVpsFrpToken")?.value || "").trim(),
+      api_token: (document.getElementById("setupApiToken")?.value || "").trim(),
+    };
+    try {
+      const res = await apiRequest("/api/setup/vps/save", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("setupVpsFrpToken").value = "";
+      document.getElementById("setupApiToken").value = "";
+      if (res.endpoint) App.endpoint = resolveDisplayEndpoint(res.endpoint);
+      setSetupResultBox("setupVpsResultBox", "ok", `✓ ${escapeHtml(res.msg || "访问入口已更新")}`);
+      showToast("访问入口配置已保存");
+      await Promise.all([loadSetupStatus(), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupVpsResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  };
+
+  // 环境连接检测条交互（未配置时直达对应配置页签，已配置则执行诊断/刷新）
   document.getElementById("btnEnvRefreshAll").onclick = ev => refreshAllEnv(ev.currentTarget);
   document.getElementById("btnOpenHealthHub").onclick = () => openModal("healthHubModal");
-  document.getElementById("envCardColab").onclick = openDiag;
+  document.getElementById("envCardColab").onclick = () => {
+    if ((App.authHealth && !App.authHealth.ok) || !App.usage?.known) {
+      openSetupModal("setupPaneColab");
+    } else {
+      openDiag();
+    }
+  };
   document.getElementById("envCardDrive").onclick = async ev => {
+    if (!App.driveData?.available) {
+      openSetupModal("setupPaneDrive");
+      return;
+    }
     const card = ev.currentTarget;
     if (card.disabled || App.catalogInFlight) return;
     card.disabled = true;
@@ -5816,13 +6691,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
   document.getElementById("envCardGpu").onclick = openRemote;
-  document.getElementById("envCardVps").onclick = async ev => {
-    const card = ev.currentTarget;
-    if (card.disabled) return;
-    card.disabled = true;
-    try { await sendAction("refresh_probes", {}, "已刷新 VPS 隧道探针"); }
-    finally { card.disabled = false; }
-  };
+  document.getElementById("envCardVps").onclick = () => openSetupModal("setupPaneVps");
   document.getElementById("envCardPublic").onclick = () => openModal("selftestModal");
 
   // 模型来源切换（云盘 vs HF）
@@ -5849,22 +6718,21 @@ document.addEventListener("DOMContentLoaded", () => {
     finally { b.disabled = false; }
   };
 
-  // 快捷场景预设
-  document.getElementById("presetDriveV3").onclick = () => {
-    switchSrcTab("drive");
-    const target = (App.driveData?.models || []).find(m => m.id === "qwen4-35b-a3b-iq3-xxs-v3");
-    if (target) chooseDraftModel(target, true);
-    else showToast("正在加载云盘模型列表，请稍候再点");
-  };
-  document.getElementById("presetG4Flagship").onclick = () => {
-    switchSrcTab("drive");
-    const target = (App.driveData?.models || []).find(m => m.id === "qwen4-35b-a3b-allowa4");
-    if (target) chooseDraftModel(target, true);
-    else showToast("正在加载云盘模型列表，请稍候再点");
-  };
+  // 快捷找模型与云盘直达
   document.getElementById("presetHfLight").onclick = () => {
     switchSrcTab("hf");
     runHfSearch("Qwen2.5-7B-Instruct GGUF");
+  };
+  document.getElementById("presetHfMid").onclick = () => {
+    switchSrcTab("hf");
+    runHfSearch("Qwen3-14B GGUF");
+  };
+  document.getElementById("presetHfBig").onclick = () => {
+    switchSrcTab("hf");
+    runHfSearch("Qwen2.5-32B-Instruct GGUF");
+  };
+  document.getElementById("presetDriveSetup").onclick = () => {
+    openSetupModal("setupPaneDrive");
   };
 
   // HF 搜索

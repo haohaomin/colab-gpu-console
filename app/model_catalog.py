@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -177,6 +178,12 @@ DRIVE_INDEX_STALE_TTL = 45.0
 DRIVE_STORAGE_BUFFER_BYTES = 512 * 1024 * 1024  # 回传安全余量 512 MiB
 DRIVE_INDEX_LOCK = threading.Lock()
 DRIVE_SCAN_RUN_LOCK = threading.Lock()
+_DRIVE_REFRESH_STATE = {
+    "refreshing": False,
+    "conf_path": "",
+    "event": None,
+    "generation": 0,
+}
 DRIVE_INDEX_CACHE = {
     "checked_monotonic": 0.0,
     "checked_at": "",
@@ -187,7 +194,64 @@ DRIVE_INDEX_CACHE = {
     "error": "",
     "rclone_bin": "",
     "conf_path": "",
+    "generation": 0,
 }
+
+
+def _clone_model_dict(model):
+    """轻量复制模型字典与资产列表，替代高频 json.loads(json.dumps(...)) 开销。"""
+    cloned = dict(model)
+    assets = model.get("assets")
+    if isinstance(assets, list):
+        cloned["assets"] = [dict(a) if isinstance(a, dict) else a for a in assets]
+    compat = model.get("compatible_gpus")
+    if isinstance(compat, list):
+        cloned["compatible_gpus"] = list(compat)
+    return cloned
+
+
+def _snapshot_drive_cache(refreshing=False):
+    snap = {}
+    for k, v in DRIVE_INDEX_CACHE.items():
+        if k in ("checked_monotonic", "generation"):
+            continue
+        if isinstance(v, list):
+            snap[k] = [dict(x) if isinstance(x, dict) else x for x in v]
+        elif isinstance(v, dict):
+            snap[k] = dict(v)
+        else:
+            snap[k] = v
+    snap["refreshing"] = bool(refreshing)
+    return snap
+
+
+def _read_drive_disk_snapshot(conf_path, snap_path, drive_dir="LLM_Models"):
+    """从磁盘快照快速加载上次成功索引，仅在存在 rclone.conf 且目录名一致时启用。"""
+    if not conf_path.is_file() or not snap_path.is_file():
+        return None
+    try:
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        if not isinstance(snap, dict):
+            return None
+        snap_dir = snap.get("drive_dir")
+        # 兼容老快照（无 drive_dir 字段仅允许匹配默认 LLM_Models）；新快照严格按目录隔离防串显
+        if snap_dir is None:
+            if drive_dir != "LLM_Models":
+                return None
+        elif str(snap_dir) != str(drive_dir):
+            return None
+        snap_files = snap.get("files")
+        if isinstance(snap_files, list) and snap_files:
+            quota = snap.get("quota") if isinstance(snap.get("quota"), dict) else {"known": False}
+            return {
+                "checked_at": str(snap.get("checked_at") or ""),
+                "files": snap_files,
+                "quota": quota,
+                "drive_dir": str(drive_dir),
+            }
+    except Exception:
+        pass
+    return None
 
 
 def format_storage_size(size_bytes):
@@ -429,18 +493,19 @@ def _put_cached_hf_asset_meta(repo, remote_path, size, sha256):
 def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify_remote_hf=False):
     """规范化已选模型结构。
 
-    strict=True 时对非法文件名、分片 GGUF、空资产、缺失有效体积直接抛出 ValueError，
-    防止通过伪造客户端字段绕过显存门槛或触发路径/参数注入。
+    strict=True 时对空模型、非法文件名、分片 GGUF、空资产、缺失有效体积直接抛出 ValueError，
+    防止通过伪造客户端字段绕过显存门槛或触发路径/参数注入；
+    strict=False 且未选模型时返回 None（保持干净初始态，不再强制预选内置模型）。
     """
     drive_map = drive_files_by_name or {}
     if not isinstance(raw, dict) or not raw:
         if strict:
-            raise ValueError("缺少目标模型配置（selectedModel）")
-        return enrich_model_with_drive(BUILTIN_MODELS[0], drive_map)
+            raise ValueError("请先在左侧选择目标模型（selectedModel）")
+        return None
 
     mid = str(raw.get("id") or "").strip()
     if mid in BUILTIN_BY_ID and not raw.get("custom"):
-        base = json.loads(json.dumps(BUILTIN_BY_ID[mid]))
+        base = _clone_model_dict(BUILTIN_BY_ID[mid])
         if raw.get("model_id"):
             base["model_id"] = slugify_model_id(str(raw.get("model_id")))
         return enrich_model_with_drive(base, drive_map)
@@ -520,7 +585,7 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
     if not clean_assets:
         if strict:
             raise ValueError("缺少有效的 .gguf 或 .ninfer 模型资产文件")
-        return enrich_model_with_drive(BUILTIN_MODELS[0], drive_map)
+        return None
 
     # 权威体积校正：优先使用 HF 短期缓存（或按需查 HF）与 Drive 真实大小，防止客户端伪造 size 绕过显存校验
     for asset in clean_assets:
@@ -597,7 +662,7 @@ def check_asset_drive_status(asset, drive_files_by_name):
 
 def enrich_model_with_drive(model, drive_files_by_name):
     """补充体积 GB、兼容机型、每个资产及整体的 Drive 命中状态。"""
-    m = json.loads(json.dumps(model))
+    m = _clone_model_dict(model)
     drive_map = drive_files_by_name or {}
     statuses = []
     total_size = 0
@@ -639,33 +704,61 @@ def _drive_snapshot_file(private_dir):
     return Path(private_dir) / "drive-index-cache.json"
 
 
-def _drive_models_dir():
-    raw = (os.environ.get("DRIVE_MODELS_DIR") or "LLM_Models").strip()
-    if not raw or "/" in raw or "\\" in raw or ".." in raw:
-        return "LLM_Models"
+def sanitize_drive_models_dir(raw_dir):
+    raw = str(raw_dir or "").strip()
+    if (
+        not raw
+        or raw in (".", "..")
+        or any(ch in raw for ch in ("/", "\\", ":", "\r", "\n"))
+        or ".." in raw
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+        or len(raw) > 80
+    ):
+        return ""
     return raw
 
 
-def scan_drive_files(private_dir, force=False):
-    """通过容器内 rclone lsjson 实时扫描 Google Drive 模型目录（300s 内存缓存 + 磁盘快照兜底）。"""
-    drive_dir = _drive_models_dir()
+def _drive_models_dir(private_dir=None):
+    if private_dir is not None:
+        cfg_path = Path(private_dir) / "console_config.json"
+        if cfg_path.is_file():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    custom = sanitize_drive_models_dir(cfg_data.get("driveModelsDir"))
+                    if custom:
+                        return custom
+            except Exception:
+                pass
+    env_dir = sanitize_drive_models_dir(os.environ.get("DRIVE_MODELS_DIR"))
+    return env_dir or "LLM_Models"
+
+
+def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
+    """实际执行 Google Drive 扫描（带健康态 lsjson/about 并发、代际防竞态与磁盘快照降级）。"""
+    drive_dir = _drive_models_dir(private_dir)
     conf_path = Path(private_dir) / "credentials" / "rclone.conf"
     snap_path = _drive_snapshot_file(private_dir)
+    conf_str = f"{conf_path}::{drive_dir}"
     with DRIVE_SCAN_RUN_LOCK:
         now = time.monotonic()
         with DRIVE_INDEX_LOCK:
+            if expected_gen is not None and _DRIVE_REFRESH_STATE.get("generation", 0) != expected_gen:
+                return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
             cache_ttl = DRIVE_INDEX_STALE_TTL if (DRIVE_INDEX_CACHE.get("stale") or not DRIVE_INDEX_CACHE.get("available")) else DRIVE_INDEX_TTL
+            was_healthy = bool(
+                DRIVE_INDEX_CACHE.get("checked_monotonic", 0.0) > 0
+                and DRIVE_INDEX_CACHE.get("conf_path") == conf_str
+                and DRIVE_INDEX_CACHE.get("available")
+                and not DRIVE_INDEX_CACHE.get("stale")
+            )
             if (
                 not force
                 and DRIVE_INDEX_CACHE["checked_monotonic"] > 0
-                and DRIVE_INDEX_CACHE["conf_path"] == str(conf_path)
+                and DRIVE_INDEX_CACHE["conf_path"] == conf_str
                 and (now - DRIVE_INDEX_CACHE["checked_monotonic"]) < cache_ttl
             ):
-                return {
-                    k: (list(v) if isinstance(v, list) else v)
-                    for k, v in DRIVE_INDEX_CACHE.items()
-                    if k != "checked_monotonic"
-                }
+                return _snapshot_drive_cache(refreshing=False)
 
         rclone_bin = shutil.which("rclone") or ""
         checked_at = datetime.now().strftime("%H:%M:%S")
@@ -677,7 +770,7 @@ def scan_drive_files(private_dir, force=False):
             "quota": {"known": False},
             "error": "",
             "rclone_bin": rclone_bin,
-            "conf_path": str(conf_path),
+            "conf_path": conf_str,
         }
 
         if not rclone_bin:
@@ -693,7 +786,14 @@ def scan_drive_files(private_dir, force=False):
             if "[gdrive]" not in conf_text:
                 result["error"] = "rclone.conf 中未配置 [gdrive] 远端"
             else:
+                # 若上次扫描已知健康，并发拉取 lsjson 与 about 缩短 30%~40% 耗时；
+                # 首次或上次失败时先跑 lsjson，避免限流/断网时向 Google 发双倍请求
+                quota_future = None
+                quota_pool = None
                 try:
+                    if was_healthy:
+                        quota_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drive-quota")
+                        quota_future = quota_pool.submit(probe_drive_quota, rclone_bin, conf_path)
                     proc = subprocess.run(
                         [
                             rclone_bin,
@@ -736,7 +836,13 @@ def scan_drive_files(private_dir, force=False):
                                 "format": detect_model_format(name),
                             })
                         files.sort(key=lambda x: (0 if x["kind"] == "weight" else 1, -x["size"], x["name"]))
-                        quota = probe_drive_quota(rclone_bin, conf_path)
+                        if quota_future is not None:
+                            try:
+                                quota = quota_future.result(timeout=16)
+                            except Exception:
+                                quota = {"known": False}
+                        else:
+                            quota = probe_drive_quota(rclone_bin, conf_path)
                         result["available"] = True
                         result["files"] = files
                         result["quota"] = quota
@@ -745,6 +851,7 @@ def scan_drive_files(private_dir, force=False):
                             tmp_snap = snap_path.with_suffix(".json.tmp")
                             tmp_snap.write_text(json.dumps({
                                 "checked_at": checked_at,
+                                "drive_dir": drive_dir,
                                 "files": files,
                                 "quota": quota,
                             }, ensure_ascii=False), encoding="utf-8")
@@ -755,39 +862,173 @@ def scan_drive_files(private_dir, force=False):
                     result["error"] = f"扫描 gdrive:{drive_dir} 超时（>45s）"
                 except Exception as exc:
                     result["error"] = f"扫描 Drive 异常（{type(exc).__name__}）"
+                finally:
+                    if quota_pool is not None:
+                        quota_pool.shutdown(wait=False)
 
-        # 若本次实时扫描因 Google 公共限流偶发失败，但磁盘存在最近成功快照，则优雅复用并显式标记 stale
-        if not result["available"] and conf_path.is_file() and snap_path.is_file():
-            try:
-                snap = json.loads(snap_path.read_text(encoding="utf-8"))
-                snap_files = snap.get("files") if isinstance(snap, dict) else None
-                if isinstance(snap_files, list) and snap_files:
-                    result["available"] = True
-                    result["stale"] = True
-                    result["files"] = snap_files
-                    if isinstance(snap.get("quota"), dict):
-                        result["quota"] = snap["quota"]
-                    result["checked_at"] = f"{snap.get('checked_at', '')} (快照)".strip()
-            except Exception:
-                pass
+        # 若本次实时扫描因 Google 公共限流偶发失败，但磁盘存在同目录最近成功快照，则优雅复用并显式标记 stale
+        if not result["available"]:
+            snap = _read_drive_disk_snapshot(conf_path, snap_path, drive_dir)
+            if snap:
+                result["available"] = True
+                result["stale"] = True
+                result["files"] = snap["files"]
+                result["quota"] = snap["quota"]
+                result["checked_at"] = f"{snap['checked_at']} (快照)".strip()
 
         with DRIVE_INDEX_LOCK:
+            cur_gen = _DRIVE_REFRESH_STATE.get("generation", 0)
+            if expected_gen is not None and cur_gen != expected_gen:
+                return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
+            if DRIVE_INDEX_CACHE.get("conf_path") and DRIVE_INDEX_CACHE.get("conf_path") != conf_str and expected_gen is not None:
+                return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
             DRIVE_INDEX_CACHE.update(result)
             DRIVE_INDEX_CACHE["checked_monotonic"] = time.monotonic()
+            DRIVE_INDEX_CACHE["generation"] = cur_gen
+            return _snapshot_drive_cache(refreshing=False)
 
-        return result
+
+def _drive_refresh_worker(private_dir, force, ev, gen):
+    try:
+        _execute_drive_scan_sync(private_dir, force=force, expected_gen=gen)
+    finally:
+        with DRIVE_INDEX_LOCK:
+            if _DRIVE_REFRESH_STATE.get("event") is ev:
+                _DRIVE_REFRESH_STATE["refreshing"] = False
+                _DRIVE_REFRESH_STATE["event"] = None
+        ev.set()
 
 
-def build_drive_models_catalog(private_dir, force=False):
-    """返回 Drive 实时文件索引 + 可直接选用的模型列表（含内置双文件组合与 Drive 独立权重）。"""
-    scan = scan_drive_files(private_dir, force=force)
-    files_by_name = {f["name"]: f for f in scan["files"]}
+def scan_drive_files(private_dir, force=False, nonblocking=False):
+    """扫描 Google Drive 模型目录（300s 内存缓存 + 磁盘快照兜底 + Singleflight 单飞）。
+
+    - nonblocking=True 且 force=False 时：绝不等待 rclone 或 DRIVE_SCAN_RUN_LOCK，
+      始终毫秒级返回当前内存/磁盘快照，并在缓存缺失或过期时派单飞后台线程刷新；
+    - nonblocking=False 时：命中有效缓存直接返回；否则单飞合并并发扫描请求并同步等待完成。
+    """
+    drive_dir = _drive_models_dir(private_dir)
+    conf_path = Path(private_dir) / "credentials" / "rclone.conf"
+    snap_path = _drive_snapshot_file(private_dir)
+    conf_str = f"{conf_path}::{drive_dir}"
+    now = time.monotonic()
+
+    if nonblocking and not force:
+        with DRIVE_INDEX_LOCK:
+            has_cache = DRIVE_INDEX_CACHE["checked_monotonic"] > 0 and DRIVE_INDEX_CACHE["conf_path"] == conf_str
+            cache_ttl = DRIVE_INDEX_STALE_TTL if (DRIVE_INDEX_CACHE.get("stale") or not DRIVE_INDEX_CACHE.get("available")) else DRIVE_INDEX_TTL
+            is_fresh = has_cache and ((now - DRIVE_INDEX_CACHE["checked_monotonic"]) < cache_ttl)
+            if is_fresh:
+                return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
+
+            if not has_cache:
+                # 首次冷启动或切换 conf_path/drive_dir：递增代际号防止旧目录在途线程覆盖新目录缓存
+                if DRIVE_INDEX_CACHE["conf_path"] != conf_str:
+                    _DRIVE_REFRESH_STATE["generation"] = _DRIVE_REFRESH_STATE.get("generation", 0) + 1
+                snap = _read_drive_disk_snapshot(conf_path, snap_path, drive_dir)
+                if snap:
+                    DRIVE_INDEX_CACHE.update({
+                        "checked_monotonic": 0.0,
+                        "checked_at": f"{snap['checked_at']} (快照)".strip(),
+                        "available": True,
+                        "stale": False,
+                        "files": snap["files"],
+                        "quota": snap["quota"],
+                        "error": "",
+                        "conf_path": conf_str,
+                        "generation": _DRIVE_REFRESH_STATE.get("generation", 0),
+                    })
+                elif DRIVE_INDEX_CACHE["conf_path"] != conf_str:
+                    DRIVE_INDEX_CACHE.update({
+                        "checked_monotonic": 0.0,
+                        "checked_at": "",
+                        "available": False,
+                        "stale": False,
+                        "files": [],
+                        "quota": {"known": False},
+                        "error": "",
+                        "conf_path": conf_str,
+                        "generation": _DRIVE_REFRESH_STATE.get("generation", 0),
+                    })
+
+            need_spawn = (not _DRIVE_REFRESH_STATE["refreshing"]) or (_DRIVE_REFRESH_STATE.get("conf_path") != conf_str)
+            if need_spawn:
+                gen = _DRIVE_REFRESH_STATE.get("generation", 0) + 1
+                ev = threading.Event()
+                _DRIVE_REFRESH_STATE["refreshing"] = True
+                _DRIVE_REFRESH_STATE["conf_path"] = conf_str
+                _DRIVE_REFRESH_STATE["event"] = ev
+                _DRIVE_REFRESH_STATE["generation"] = gen
+                try:
+                    threading.Thread(
+                        target=_drive_refresh_worker,
+                        args=(private_dir, True, ev, gen),
+                        daemon=True,
+                        name="drive-scan-async",
+                    ).start()
+                except Exception:
+                    if _DRIVE_REFRESH_STATE.get("event") is ev:
+                        _DRIVE_REFRESH_STATE["refreshing"] = False
+                        _DRIVE_REFRESH_STATE["event"] = None
+                    ev.set()
+                    return _snapshot_drive_cache(refreshing=False)
+            return _snapshot_drive_cache(refreshing=True)
+
+    # 同步路径：先无重锁检查内存缓存（避免缓存命中还要在 DRIVE_SCAN_RUN_LOCK 排队）
+    wait_event = None
+    own_event = None
+    own_gen = None
+    with DRIVE_INDEX_LOCK:
+        has_cache = DRIVE_INDEX_CACHE["checked_monotonic"] > 0 and DRIVE_INDEX_CACHE["conf_path"] == conf_str
+        cache_ttl = DRIVE_INDEX_STALE_TTL if (DRIVE_INDEX_CACHE.get("stale") or not DRIVE_INDEX_CACHE.get("available")) else DRIVE_INDEX_TTL
+        if not force and has_cache and (now - DRIVE_INDEX_CACHE["checked_monotonic"]) < cache_ttl:
+            return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
+        # Singleflight：若已有同配置的扫描正在执行，复用本次扫描结果，避免多个 rclone 并发撞限流
+        if _DRIVE_REFRESH_STATE["refreshing"] and _DRIVE_REFRESH_STATE["conf_path"] == conf_str and _DRIVE_REFRESH_STATE["event"] is not None:
+            wait_event = _DRIVE_REFRESH_STATE["event"]
+        else:
+            own_gen = _DRIVE_REFRESH_STATE.get("generation", 0) + 1
+            own_event = threading.Event()
+            _DRIVE_REFRESH_STATE["refreshing"] = True
+            _DRIVE_REFRESH_STATE["conf_path"] = conf_str
+            _DRIVE_REFRESH_STATE["event"] = own_event
+            _DRIVE_REFRESH_STATE["generation"] = own_gen
+
+    if wait_event is not None:
+        wait_event.wait(timeout=65.0)
+        with DRIVE_INDEX_LOCK:
+            return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
+
+    try:
+        return _execute_drive_scan_sync(private_dir, force=force, expected_gen=own_gen)
+    finally:
+        with DRIVE_INDEX_LOCK:
+            if _DRIVE_REFRESH_STATE.get("event") is own_event:
+                _DRIVE_REFRESH_STATE["refreshing"] = False
+                _DRIVE_REFRESH_STATE["event"] = None
+        if own_event is not None:
+            own_event.set()
+
+
+def build_drive_models_catalog(private_dir, force=False, nonblocking=False):
+    """返回 Drive 实时文件索引 + 仅基于云盘真实存在文件生成的模型列表（云盘未连或空目录绝不硬塞内置模型）。"""
+    drive_dir = _drive_models_dir(private_dir)
+    if nonblocking:
+        try:
+            scan = scan_drive_files(private_dir, force=force, nonblocking=True)
+        except TypeError:
+            scan = scan_drive_files(private_dir, force=force)
+    else:
+        scan = scan_drive_files(private_dir, force=force)
+    files_by_name = {f["name"]: f for f in (scan.get("files") or [])}
 
     models = []
-    for bm in BUILTIN_MODELS:
-        models.append(enrich_model_with_drive(bm, files_by_name))
+    # 仅当用户云盘确实存有对应权重文件时，才按内置双文件元数据组装展示；未配云盘或无文件时保持绝对干净
+    if scan.get("available") and files_by_name:
+        for bm in BUILTIN_MODELS:
+            if any(asset["name"] in files_by_name for asset in bm["assets"]):
+                models.append(enrich_model_with_drive(bm, files_by_name))
 
-    for f in scan["files"]:
+    for f in (scan.get("files") or []):
         if f["kind"] != "weight" or f["name"] in BUILTIN_ASSET_NAMES:
             continue
         if "mmproj" in f["name"].lower() or is_sharded_gguf(f["name"]):
@@ -817,18 +1058,20 @@ def build_drive_models_catalog(private_dir, force=False):
                 }
             ],
             "builtin": False,
-            "note": f"来自 Google Drive（gdrive:{_drive_models_dir()}，{f['size_gb']} GiB）",
+            "note": f"来自 Google Drive（gdrive:{drive_dir}，{f['size_gb']} GiB）",
         }
         models.append(enrich_model_with_drive(custom_model, files_by_name))
 
-    runtimes = [f for f in scan["files"] if f["kind"] == "runtime"]
+    runtimes = [f for f in (scan.get("files") or []) if f["kind"] == "runtime"]
     return {
-        "available": scan["available"],
+        "available": bool(scan.get("available")),
         "stale": bool(scan.get("stale")),
-        "checked_at": scan["checked_at"],
-        "error": scan["error"],
+        "refreshing": bool(scan.get("refreshing")),
+        "drive_dir": drive_dir,
+        "checked_at": scan.get("checked_at", ""),
+        "error": scan.get("error", ""),
         "quota": scan.get("quota") or {"known": False},
-        "files": scan["files"],
+        "files": scan.get("files") or [],
         "files_by_name": files_by_name,
         "runtimes": runtimes,
         "models": models,
@@ -1108,6 +1351,36 @@ def evaluate_strict_match(selected_model, gpu_pool, drive_files_by_name=None, st
             seen.add(g)
             ordered_pool.append(g)
 
+    if model is None:
+        matrix = [
+            {
+                "id": gpu["id"],
+                "label": gpu["label"],
+                "short": gpu["short"],
+                "vram_gb": gpu["vram_gb"],
+                "api_gpu": gpu["api_gpu"],
+                "high_mem": gpu["high_mem"],
+                "session": gpu["session"],
+                "note": gpu["note"],
+                "compatible": True,
+                "selected": gpu["id"] in seen,
+                "headroom_gb": gpu["vram_gb"],
+                "engine": "",
+                "reason": "请先在左侧选择模型，系统将自动校验显存与引擎兼容性",
+            }
+            for gpu in GPU_CATALOG
+        ]
+        return {
+            "valid": False,
+            "unselected": True,
+            "errors": ["请先在左侧选择想运行的模型（连接 Google Drive 云盘或搜索 Hugging Face）"],
+            "model": None,
+            "gpu_pool": ordered_pool,
+            "recommended_gpus": [],
+            "gpu_matrix": matrix,
+            "rate_limit_note": "",
+        }
+
     engine = model["engine"]
     min_vram = int(model["min_vram_gb"])
     matrix = []
@@ -1207,6 +1480,7 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
     match = evaluate_strict_match(model, [gpu_id], drive_files_by_name, strict=True)
     if not match["valid"]:
         raise ValueError("；".join(match["errors"]))
+    drive_dir = sanitize_drive_models_dir((cfg or {}).get("driveModelsDir")) or _drive_models_dir()
     return {
         "schema_version": 1,
         "gpu_id": gpu_id,
@@ -1220,6 +1494,7 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
         "repo": model.get("repo") or "",
         "max_context": int(model.get("max_context") or 32768),
         "auto_cache_drive": bool((cfg or {}).get("autoCacheDrive", True)),
+        "drive_models_dir": drive_dir,
         "assets": model["assets"],
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }

@@ -192,9 +192,19 @@ colab upload -s "$SESSION" "$ROOT/scripts/ninfer/deploy-unified-remote.sh" /cont
 
 # 本地预解析短效 Google Drive API v3 清单与 access_token（零 rclone 入 Colab，防平台 18~60s 秒杀回收）
 RCLONE_LOCAL="$ROOT/private/credentials/rclone.conf"
+SPEC_DRIVE_DIR="$(python3 - "$SPEC_JSON" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(str(d.get("drive_models_dir") or "").strip())
+except Exception:
+    pass
+PY
+)"
+EFFECTIVE_DRIVE_DIR="${DRIVE_MODELS_DIR:-${SPEC_DRIVE_DIR:-LLM_Models}}"
 if [ -f "$RCLONE_LOCAL" ] && grep -Eq '^[[:space:]]*\[gdrive\][[:space:]]*$' "$RCLONE_LOCAL" 2>/dev/null; then
   DRIVE_API_TMP="$TMPD/drive-api.json"
-  if python3 "$ROOT/scripts/ninfer/prepare_drive_token.py" "$DRIVE_API_TMP" "$RCLONE_LOCAL" >>"$LOG" 2>&1 \
+  if DRIVE_MODELS_DIR="$EFFECTIVE_DRIVE_DIR" python3 "$ROOT/scripts/ninfer/prepare_drive_token.py" "$DRIVE_API_TMP" "$RCLONE_LOCAL" >>"$LOG" 2>&1 \
      && [ -s "$DRIVE_API_TMP" ] \
      && colab upload -s "$SESSION" "$DRIVE_API_TMP" /content/.drive-api.json >>"$LOG" 2>&1; then
     note "已直传短效云盘直连凭据到 /content/.drive-api.json（原生 HTTPS 直连 Drive API v3，零 rclone 秒启）"

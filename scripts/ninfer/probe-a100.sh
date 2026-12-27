@@ -11,7 +11,7 @@ export COLAB_CLI_REQUEST_TIMEOUT=30
 mkdir -p "$ROOT/private/logs"
 TMP="$(mktemp -d)" || exit 1
 trap 'rm -f "$TMP/deploy.log"; rmdir "$TMP"' EXIT
-DOMAIN="$(awk -F= '/^LLM_SUBDOMAIN=/{print $2;exit}' "$ROOT/private/credentials/ninfer.env")"
+DOMAIN="$(awk -F= '/^LLM_SUBDOMAIN=/{print $2;exit}' "$ROOT/private/credentials/ninfer.env" | tr -d "\"'[:space:]")"
 report() { printf '%s %s %s\n' "$1" "$(date '+%F %T')" "$2" | tee "$STATUS" >>"$LOG"; }
 probe() {
   case "$(python3 "$ROOT/scripts/ninfer/colab_state.py" session "$SESSION")" in

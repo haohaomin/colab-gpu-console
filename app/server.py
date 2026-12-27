@@ -5,12 +5,19 @@
 支持本机直接运行和 Docker 容器部署。
 """
 
+import base64
+import configparser
+import gzip
+import hashlib
 import hmac
 import http.server
+import inspect
 import ipaddress
 import json
 import os
 import re
+import secrets
+import shutil
 import signal
 import socket
 import socketserver
@@ -23,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _APP_DIR = str(Path(__file__).resolve().parent)
@@ -346,6 +353,142 @@ OP_LOCK = threading.Lock()
 DIAG_LOCK = threading.Lock()
 ACTIVE_OP_STATE = {"kind": ""}
 
+# 性能基础设施：常驻探针线程池、进程内 colab_cli 互斥锁、文件解析缓存与日志轮转锁
+PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="probe-worker")
+_COLAB_CLI_LOCK = threading.Lock()
+_FILE_CACHE_LOCK = threading.Lock()
+_ENV_KV_CACHE = {}
+_CONFIG_FILE_CACHE = {"key": None, "value": None}
+_ACQUIRE_METRICS_CACHE = {}
+_DEPLOY_SUBSTAGE_CACHE = {}
+_DRIVE_CACHE_STATUS_CACHE = {"key": None, "value": None}
+_HTML_ASSET_CACHE = {"key": None, "raw": b"", "gzip": b"", "etag": ""}
+_API_LOGS_CACHE = {}
+_LOG_ROTATE_LOCK = threading.Lock()
+_HAS_PROCFS = os.path.isdir("/proc")
+
+# 单飞事件映射，防止冷启动或并发强刷叠加多个外部子进程
+_PROBE_EVENTS = {
+    "session": None,
+    "usage": None,
+    "health": None,
+    "vps": None,
+}
+
+LOG_ROTATE_MAX_BYTES = max(0, int(os.environ.get("COLAB_LOG_MAX_BYTES", str(20 * 1024 * 1024)) or 0))
+LOG_ROTATE_KEEP_BYTES = max(256 * 1024, min(4 * 1024 * 1024, (LOG_ROTATE_MAX_BYTES // 10) if LOG_ROTATE_MAX_BYTES else 2 * 1024 * 1024))
+GZIP_MIN_BYTES = 1024
+
+
+def _file_sig(path):
+    """获取文件轻量指纹 (mtime_ns, size)；不存在返回 None。"""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _fast_parse_ymdhms_ts(day_str, clock_str):
+    """快速将 YYYY-MM-DD + HH:MM:SS 转为本地 Unix 时间戳，比 strptime 快 5~8 倍。"""
+    try:
+        return int(datetime(
+            int(day_str[0:4]),
+            int(day_str[5:7]),
+            int(day_str[8:10]),
+            int(clock_str[0:2]),
+            int(clock_str[3:5]),
+            int(clock_str[6:8]),
+        ).timestamp())
+    except (ValueError, IndexError, OverflowError):
+        return 0
+
+
+def _clone_config_dict(cfg):
+    cloned = dict(cfg)
+    if isinstance(cfg.get("gpuPool"), list):
+        cloned["gpuPool"] = list(cfg["gpuPool"])
+    sm = cfg.get("selectedModel")
+    if isinstance(sm, dict):
+        cloned["selectedModel"] = model_catalog._clone_model_dict(sm)
+    return cloned
+
+
+def rotate_log_if_needed(path, max_bytes=None, keep_bytes=None):
+    """日志超限时原地截断保留末尾内容，保持 inode 不变，兼容外部 bash O_APPEND 持续追加。"""
+    limit = LOG_ROTATE_MAX_BYTES if max_bytes is None else int(max_bytes)
+    if limit <= 0:
+        return False
+    keep = LOG_ROTATE_KEEP_BYTES if keep_bytes is None else max(4096, int(keep_bytes))
+    keep = min(keep, max(4096, limit // 2))
+    p = Path(path)
+    try:
+        if p.is_symlink() or not p.is_file():
+            return False
+        size = p.stat().st_size
+        if size <= limit:
+            return False
+    except OSError:
+        return False
+    with _LOG_ROTATE_LOCK:
+        try:
+            if p.is_symlink() or not p.is_file():
+                return False
+            size = p.stat().st_size
+            if size <= limit:
+                return False
+            with open(p, "r+b") as f:
+                f.seek(max(0, size - keep), os.SEEK_SET)
+                tail = f.read()
+                if b"\n" in tail:
+                    tail = tail.split(b"\n", 1)[1]
+                f.seek(0, os.SEEK_SET)
+                f.write(tail)
+                f.truncate(len(tail))
+            return True
+        except OSError:
+            return False
+
+
+def rotate_all_logs():
+    """低频巡检 LOG_DIR 下全部日志，防止长期挂机导致磁盘与查询开销线性膨胀。"""
+    if LOG_ROTATE_MAX_BYTES <= 0 or not LOG_DIR.is_dir():
+        return 0
+    rotated = 0
+    try:
+        for lf in LOG_DIR.glob("*.log"):
+            if rotate_log_if_needed(lf):
+                rotated += 1
+    except OSError:
+        pass
+    return rotated
+
+
+def _get_drive_scan(force=False, nonblocking=True):
+    """统一调用 Drive 扫描入口：非强刷默认非阻塞读缓存，同时 100% 兼容测试 mock。"""
+    fn = model_catalog.scan_drive_files
+    if nonblocking and not force:
+        try:
+            sig = inspect.signature(fn)
+            if "nonblocking" in sig.parameters:
+                return fn(PRIVATE_DIR, force=False, nonblocking=True)
+        except (TypeError, ValueError):
+            pass
+    return fn(PRIVATE_DIR, force=force)
+
+
+def _build_drive_catalog(force=False, nonblocking=True):
+    """统一调用 Drive 模型目录构建：非强刷默认非阻塞，兼容测试 mock。"""
+    fn = model_catalog.build_drive_models_catalog
+    if nonblocking and not force:
+        try:
+            sig = inspect.signature(fn)
+            if "nonblocking" in sig.parameters:
+                return fn(PRIVATE_DIR, force=False, nonblocking=True)
+        except (TypeError, ValueError):
+            pass
+    return fn(PRIVATE_DIR, force=force)
+
 USAGE_CACHE_TTL = 45.0
 USAGE_CACHE_LOCK = threading.Lock()
 USAGE_CACHE = {
@@ -400,7 +543,8 @@ DEFAULT_CONFIG = {
     "mode": "both",
     "gpuPool": ["g4", "a100"],
     "targetMachines": 1,
-    "selectedModel": model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
+    "selectedModel": None,
+    "driveModelsDir": "",
     "autoCacheDrive": True,
     "retryWait": 90,
     "maxRetryWait": 600,
@@ -482,19 +626,13 @@ def normalize_config(raw):
     else:
         mode = _derive_mode_from_pool(gpu_pool)
 
-    # 若未显式指定 selectedModel，则按所选机型池匹配默认内置模型
+    # 全新部署保持干净初始态：未显式选择模型时为 None，不再强制预选私有内置模型
     raw_model = src.get("selectedModel")
     if isinstance(raw_model, dict) and raw_model:
         selected_model = model_catalog.normalize_selected_model(raw_model)
     else:
-        default_model_id = (
-            "qwen4-35b-a3b-allowa4"
-            if gpu_pool == ["g4"]
-            else "qwen4-35b-a3b-iq3-xxs-v3"
-        )
-        selected_model = model_catalog.normalize_selected_model(
-            model_catalog.BUILTIN_BY_ID[default_model_id]
-        )
+        selected_model = None
+    drive_models_dir = model_catalog.sanitize_drive_models_dir(src.get("driveModelsDir"))
 
     stop_mode = str(src.get("stopMode", DEFAULT_CONFIG["stopMode"])).lower()
     if stop_mode == "manual":
@@ -533,6 +671,7 @@ def normalize_config(raw):
         "gpuPool": gpu_pool,
         "targetMachines": target_machines,
         "selectedModel": selected_model,
+        "driveModelsDir": drive_models_dir,
         "autoCacheDrive": bool(src.get("autoCacheDrive", True)),
         "retryWait": retry_wait,
         "maxRetryWait": max_retry_wait,
@@ -557,13 +696,22 @@ def normalize_config(raw):
 
 
 def load_config():
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            return normalize_config(data)
-        except Exception:
-            pass
-    return DEFAULT_CONFIG.copy()
+    sig = _file_sig(CONFIG_FILE)
+    if sig is None:
+        return _clone_config_dict(DEFAULT_CONFIG)
+    cache_key = (str(CONFIG_FILE), sig)
+    with _FILE_CACHE_LOCK:
+        if _CONFIG_FILE_CACHE["key"] == cache_key and _CONFIG_FILE_CACHE["value"] is not None:
+            return _clone_config_dict(_CONFIG_FILE_CACHE["value"])
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        normalized = normalize_config(data)
+        with _FILE_CACHE_LOCK:
+            _CONFIG_FILE_CACHE["key"] = cache_key
+            _CONFIG_FILE_CACHE["value"] = normalized
+        return _clone_config_dict(normalized)
+    except Exception:
+        return _clone_config_dict(DEFAULT_CONFIG)
 
 
 def save_config(cfg):
@@ -574,6 +722,10 @@ def save_config(cfg):
         os.chmod(CONFIG_FILE, 0o600)
     except OSError:
         pass
+    sig = _file_sig(CONFIG_FILE)
+    with _FILE_CACHE_LOCK:
+        _CONFIG_FILE_CACHE["key"] = (str(CONFIG_FILE), sig) if sig is not None else None
+        _CONFIG_FILE_CACHE["value"] = _clone_config_dict(clean) if sig is not None else None
     return clean
 
 
@@ -617,32 +769,41 @@ def read_tail_with_meta(path, max_bytes=65536):
 
 
 def read_env_kv(path):
-    """内部只读解析 env 文件，绝不直接向前端序列化。"""
+    """内部只读解析 env 文件（带 mtime/size 缓存），绝不直接向前端序列化。"""
+    sig = _file_sig(path)
+    if sig is None:
+        return {}
+    key = (str(path), sig)
+    with _FILE_CACHE_LOCK:
+        cached = _ENV_KV_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
     result = {}
     try:
-        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for raw in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            key, val = line.split("=", 1)
-            key = key.strip()
+            k, val = line.split("=", 1)
+            k = k.strip()
             val = val.strip().strip('"').strip("'")
-            if key:
-                result[key] = val
+            if k:
+                result[k] = val
     except OSError:
-        pass
+        return {}
+    with _FILE_CACHE_LOCK:
+        if len(_ENV_KV_CACHE) > 64:
+            _ENV_KV_CACHE.clear()
+        _ENV_KV_CACHE[key] = dict(result)
     return result
 
 
 def parse_status_timestamp(status_line):
     """从状态行中提取 YYYY-MM-DD HH:MM:SS 并转为时间戳。"""
-    match = re.search(r"\b(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b", status_line or "")
+    match = re.search(r"\b(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\b", status_line or "")
     if not match:
         return 0
-    try:
-        return int(datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").timestamp())
-    except ValueError:
-        return 0
+    return _fast_parse_ymdhms_ts(match.group(1), match.group(2))
 
 
 def load_active_deploy_plan():
@@ -808,6 +969,63 @@ def is_policy_dirty(cfg, runtime_meta):
     return False
 
 
+def _procfs_read_pid_state_cmd(pid):
+    """在 Linux /proc 下微秒级读取进程状态与命令行，彻底消除 ps 子进程 fork。"""
+    if not _HAS_PROCFS:
+        return None
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_txt.rfind(")")
+        if rparen < 0:
+            return None
+        rest = stat_txt[rparen + 1 :].lstrip()
+        if not rest:
+            return None
+        state = rest.split(None, 1)[0].upper()
+        cmd_raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        command = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        return state, command
+    except OSError:
+        return ("MISSING", "")
+
+
+def _procfs_find_matching(needle, parent_pid=None):
+    """在 Linux /proc 下扫描匹配子进程或命令行（零 pgrep fork）。"""
+    if not _HAS_PROCFS:
+        return None
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            if parent_pid is not None:
+                try:
+                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
+                    rparen = stat_txt.rfind(")")
+                    if rparen < 0:
+                        continue
+                    fields = stat_txt[rparen + 1 :].split()
+                    if len(fields) < 2 or int(fields[1]) != parent_pid:
+                        continue
+                    if "Z" in fields[0].upper() or "X" in fields[0].upper():
+                        continue
+                except (OSError, ValueError):
+                    continue
+            try:
+                cmd = Path(entry.path, "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            if not cmd:
+                continue
+            if isinstance(needle, re.Pattern):
+                if needle.search(cmd):
+                    return True
+            elif needle in cmd:
+                return True
+        return False
+    except OSError:
+        return None
+
+
 def get_running_process():
     """只把仍在执行 daily-window.sh _run 的非僵尸进程视为运行中。"""
     if not PID_FILE.exists():
@@ -817,6 +1035,14 @@ def get_running_process():
         if not pid_str.isdigit():
             return None, False
         pid = int(pid_str)
+        procfs_info = _procfs_read_pid_state_cmd(pid)
+        if procfs_info is not None:
+            state, command = procfs_info
+            if state == "MISSING" or "Z" in state or "X" in state:
+                return None, False
+            if "daily-window.sh" not in command or "_run" not in command:
+                return None, False
+            return pid, bool(PAUSE_FILE.exists() or "T" in state)
         proc = subprocess.run(
             ["ps", "-p", str(pid), "-o", "pid=,stat=,command="],
             text=True,
@@ -890,27 +1116,222 @@ def _snapshot_session_cache():
     }
 
 
-def _refresh_cloud_sessions():
+def _inprocess_probe_enabled():
+    val = (os.environ.get("COLAB_PROBE_INPROCESS") or "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def _get_inprocess_colab_client_non_interactive(cli_state):
+    """在已持有 _COLAB_CLI_LOCK 时安全获取 colab_cli.client，严禁未授权时触发交互式 input() 卡死。"""
+    import builtins
+
+    if getattr(cli_state, "_client", None) is not None:
+        return cli_state.client
+
+    # 先快速检查是否已存在本地 OAuth 凭据，未授权直接跳过避免刷出 OAuth URL 或等待 stdin
     try:
-        proc = subprocess.run(
-            ["colab", "sessions"],
-            stdin=subprocess.DEVNULL,
-            text=True,
-            capture_output=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        known, items, error = False, [], f"查询不可用（{type(exc).__name__}）"
-    else:
-        if proc.returncode == 0:
-            known, items, error = parse_sessions_output(proc.stdout)
+        from colab_cli import auth as cli_auth
+        has_token = False
+        getter = getattr(cli_auth, "_get_token_from_keyring", None)
+        if callable(getter) and getter():
+            has_token = True
+        legacy_path = getattr(cli_auth, "LEGACY_TOKEN_PATH", "")
+        if not has_token and legacy_path and os.path.exists(legacy_path):
+            has_token = True
+        if not has_token:
+            return None
+    except Exception:
+        pass
+
+    # 双保险：调用期间拦截任何企图阻塞等待终端输入的 input()
+    orig_input = builtins.input
+
+    def _deny_input(*_args, **_kwargs):
+        raise EOFError("non-interactive colab_cli probe blocked input()")
+
+    builtins.input = _deny_input
+    try:
+        return cli_state.client
+    finally:
+        builtins.input = orig_input
+
+
+def _query_cloud_sessions_inprocess():
+    """第三阶段优化：进程内直接通过 colab_cli 查询分配列表，避免每次冷启 Python 解释器。
+
+    若 colab_cli 未安装、未授权、接口变动或调用异常，返回 None 以无缝回退至 CLI 子进程。
+    """
+    if not _inprocess_probe_enabled():
+        return None
+    try:
+        from colab_cli.common import state as cli_state
+    except Exception:
+        return None
+    try:
+        with _COLAB_CLI_LOCK:
+            client = _get_inprocess_colab_client_non_interactive(cli_state)
+            if client is None:
+                return None
+            assignments = client.list_assignments()
+            try:
+                from colab_cli.state import StateStore
+                store_map = StateStore().list() or {}
+            except Exception:
+                store_map = cli_state.store.list() or {}
+        ep_to_name = {}
+        for s_name, s_obj in store_map.items():
+            ep_val = str(getattr(s_obj, "endpoint", "") or "").strip()
+            if ep_val and ep_val not in ep_to_name:
+                ep_to_name[ep_val] = str(s_name)
+        items = []
+        seen = set()
+        for a in assignments or []:
+            endpoint = str(getattr(a, "endpoint", "") or "").strip()
+            if not endpoint:
+                continue
+            name = ep_to_name.get(endpoint, "?")
+            raw_acc = getattr(getattr(a, "accelerator", None), "value", getattr(a, "accelerator", ""))
+            hw = str(raw_acc or "CPU").strip().upper()
+            if "." in hw:
+                hw = hw.split(".")[-1]
+            if hw == "NONE":
+                hw = "CPU"
+            raw_shape = getattr(a, "machine_shape", None)
+            if raw_shape is None:
+                raw_shape = getattr(a, "shape", None)
+            shape = str(getattr(raw_shape, "name", raw_shape or "")).strip().upper()
+            dedup_key = (name, endpoint) if name == "?" else (name, "")
+            if dedup_key in seen:
+                return False, [], "会话列表中存在重复项"
+            seen.add(dedup_key)
+            orphaned = (name == "?")
+            short_ep = endpoint[-8:] if len(endpoint) > 8 else endpoint
+            items.append({
+                "name": name,
+                "endpoint": endpoint,
+                "hardware": hw,
+                "shape": shape,
+                "orphaned": orphaned,
+                "display_name": f"未登记 {hw} 实例（{short_ep}）" if orphaned else name,
+            })
+        return True, items, ""
+    except Exception:
+        return None
+
+
+def _query_colab_usage_inprocess():
+    """第三阶段优化：进程内直接查询 colab_cli 算力余额，异常或接口不匹配时返回 None 自动回退 CLI。"""
+    if not _inprocess_probe_enabled():
+        return None
+    try:
+        from colab_cli.common import state as cli_state
+    except Exception:
+        return None
+    try:
+        with _COLAB_CLI_LOCK:
+            client = _get_inprocess_colab_client_non_interactive(cli_state)
+            if client is None:
+                return None
+            # google-colab-cli 0.8.1 真实方法名为 get_consumption_user_info()，同时兼容 ccu_info/user_info
+            getter = (
+                getattr(client, "get_consumption_user_info", None)
+                or getattr(client, "get_ccu_info", None)
+                or getattr(client, "get_user_info", None)
+            )
+            if not callable(getter):
+                return None
+            info = getter()
+            assignments = None
+            if hasattr(info, "assignments_count"):
+                assignments = int(getattr(info, "assignments_count"))
+            elif hasattr(info, "active_assignments"):
+                assignments = int(getattr(info, "active_assignments"))
+            elif isinstance(info, dict) and ("assignments_count" in info or "active_assignments" in info):
+                assignments = int(info.get("assignments_count") if "assignments_count" in info else info.get("active_assignments"))
+            if assignments is None:
+                assignments = len(client.list_assignments() or [])
+        if isinstance(info, dict):
+            bal_raw = info.get("paid_compute_units_balance", info.get("current_balance", info.get("balance")))
+            rate_raw = info.get("consumption_rate_hourly", info.get("usage_rate", info.get("rate")))
         else:
-            hint = (proc.stderr or proc.stdout or "").strip().splitlines()
-            tail = hint[-1][:120] if hint else ""
-            known, items = False, []
-            error = f"查询返回码 {proc.returncode}" + (f"：{tail}" if tail else "")
+            bal_raw = getattr(
+                info,
+                "paid_compute_units_balance",
+                getattr(info, "current_balance", getattr(info, "balance", None)),
+            )
+            rate_raw = getattr(info, "consumption_rate_hourly", getattr(info, "usage_rate", getattr(info, "rate", None)))
+        if bal_raw is None or rate_raw is None:
+            return None
+        return {
+            "known": True,
+            "balance": float(bal_raw),
+            "rate": float(rate_raw),
+            "assignments": int(assignments),
+            "error": "",
+        }
+    except Exception:
+        return None
+
+
+def _run_probe_singleflight(probe_key, lock, cache_dict, refresh_fn_name, ev):
+    """统一执行单飞探针刷新并在结束时仅按当前事件归属原子复位 refreshing 与唤醒等待者。"""
+    try:
+        return globals()[refresh_fn_name]()
+    finally:
+        with lock:
+            if _PROBE_EVENTS.get(probe_key) is ev:
+                cache_dict["refreshing"] = False
+                _PROBE_EVENTS[probe_key] = None
+        ev.set()
+
+
+def _start_probe_async(probe_key, lock, cache_dict, refresh_fn_name):
+    """在已持有对应 lock 的上下文内安全派生后台单飞刷新线程，启动失败时兜底复位状态。"""
+    ev = threading.Event()
+    cache_dict["refreshing"] = True
+    _PROBE_EVENTS[probe_key] = ev
+    try:
+        threading.Thread(
+            target=_run_probe_singleflight,
+            args=(probe_key, lock, cache_dict, refresh_fn_name, ev),
+            daemon=True,
+        ).start()
+    except Exception:
+        if _PROBE_EVENTS.get(probe_key) is ev:
+            cache_dict["refreshing"] = False
+            _PROBE_EVENTS[probe_key] = None
+        ev.set()
+
+
+def _refresh_cloud_sessions():
+    with SESSION_CACHE_LOCK:
+        start_epoch = SESSION_CACHE.get("epoch", 0)
+    inproc = _query_cloud_sessions_inprocess()
+    if inproc is not None:
+        known, items, error = inproc
+    else:
+        try:
+            proc = subprocess.run(
+                ["colab", "sessions"],
+                stdin=subprocess.DEVNULL,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            known, items, error = False, [], f"查询不可用（{type(exc).__name__}）"
+        else:
+            if proc.returncode == 0:
+                known, items, error = parse_sessions_output(proc.stdout)
+            else:
+                hint = (proc.stderr or proc.stdout or "").strip().splitlines()
+                tail = hint[-1][:120] if hint else ""
+                known, items = False, []
+                error = f"查询返回码 {proc.returncode}" + (f"：{tail}" if tail else "")
     checked_at = datetime.now().strftime("%H:%M:%S")
     with SESSION_CACHE_LOCK:
+        if SESSION_CACHE.get("epoch", 0) != start_epoch:
+            return _snapshot_session_cache()
         failures = 0 if known else SESSION_CACHE["consecutive_failures"] + 1
         SESSION_CACHE.update({
             "checked_monotonic": time.monotonic(),
@@ -919,28 +1340,42 @@ def _refresh_cloud_sessions():
             "items": items,
             "error": error,
             "consecutive_failures": failures,
-            "refreshing": False,
         })
+        if _PROBE_EVENTS["session"] is None:
+            SESSION_CACHE["refreshing"] = False
         return _snapshot_session_cache()
 
 
 def get_cloud_sessions(force=False):
-    """读取云端活跃会话，带短缓存与后台异步刷新，避免阻塞轮询请求。"""
+    """读取云端活跃会话，带短缓存、Singleflight 单飞去重与后台异步刷新。"""
     now = time.monotonic()
+    wait_event = None
+    own_event = None
     with SESSION_CACHE_LOCK:
         cached = SESSION_CACHE
         if not force and cached["checked_monotonic"]:
             if now - cached["checked_monotonic"] >= SESSION_CACHE_TTL and not cached["refreshing"]:
-                cached["refreshing"] = True
-                threading.Thread(target=_refresh_cloud_sessions, daemon=True).start()
+                _start_probe_async("session", SESSION_CACHE_LOCK, SESSION_CACHE, "_refresh_cloud_sessions")
             return _snapshot_session_cache()
-        cached["refreshing"] = True
-    return _refresh_cloud_sessions()
+        if cached["refreshing"] and _PROBE_EVENTS["session"] is not None:
+            wait_event = _PROBE_EVENTS["session"]
+        else:
+            own_event = threading.Event()
+            cached["refreshing"] = True
+            _PROBE_EVENTS["session"] = own_event
+    if wait_event is not None:
+        wait_event.wait(timeout=18.0)
+        with SESSION_CACHE_LOCK:
+            return _snapshot_session_cache()
+    return _run_probe_singleflight("session", SESSION_CACHE_LOCK, SESSION_CACHE, "_refresh_cloud_sessions", own_event)
 
 
 def has_child_process(pid, needle):
     if not pid:
         return False
+    procfs_res = _procfs_find_matching(needle, parent_pid=int(pid))
+    if procfs_res is not None:
+        return procfs_res
     try:
         proc = subprocess.run(
             ["pgrep", "-P", str(pid), "-f", needle],
@@ -960,18 +1395,27 @@ def is_keepalive_running(session_name=""):
         if pid_path.exists():
             try:
                 kp = int(pid_path.read_text(encoding="utf-8").strip())
-                proc = subprocess.run(
-                    ["ps", "-p", str(kp), "-o", "stat=,command="],
-                    text=True,
-                    capture_output=True,
-                    timeout=2,
-                )
-                out = proc.stdout.strip()
-                if out and "Z" not in out.split()[0].upper() and "keepalive.sh" in out:
-                    return True
+                procfs_info = _procfs_read_pid_state_cmd(kp)
+                if procfs_info is not None:
+                    state, command = procfs_info
+                    if state != "MISSING" and "Z" not in state and "X" not in state and "keepalive.sh" in command:
+                        return True
+                else:
+                    proc = subprocess.run(
+                        ["ps", "-p", str(kp), "-o", "stat=,command="],
+                        text=True,
+                        capture_output=True,
+                        timeout=2,
+                    )
+                    out = proc.stdout.strip()
+                    if out and "Z" not in out.split()[0].upper() and "keepalive.sh" in out:
+                        return True
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
     pattern = rf"keepalive\.sh {re.escape(session_name)}(\s|$)" if session_name else "keepalive.sh"
+    procfs_res = _procfs_find_matching(re.compile(pattern))
+    if procfs_res is not None:
+        return procfs_res
     try:
         proc = subprocess.run(
             ["pgrep", "-f", pattern],
@@ -1122,12 +1566,28 @@ def watch_stop_process(proc):
                 pass
 
 
+_ACQUIRE_LINE_RE = re.compile(
+    rf"^(\d{{4}}-\d{{2}}-\d{{2}}) (\d{{2}}:\d{{2}}:\d{{2}}) \[({GPU_SLUG_PATTERN})\] (.*)$"
+)
+_STREAK_RE = re.compile(r"连败\s*(\d+)\s*次")
+_WAIT_RE = re.compile(r"退避\s*(\d+)s")
+_CB_STREAK_RE = re.compile(r"连续失败\s*(\d+)\s*次")
+
+
 def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_interval=90):
-    """解析抢卡日志，输出尝试次数、连败数、退避间隔、熔断态与完整错误。"""
-    text = read_tail(log_path, max_bytes=262144)
+    """解析抢卡日志（带文件指纹缓存 + 快速时间解析），输出尝试次数、连败数、退避间隔与熔断态。"""
     today = datetime.now().strftime("%Y-%m-%d")
+    slug_tuple = tuple(slugs)
+    sig = _file_sig(log_path)
+    cache_key = (str(log_path), sig, today, slug_tuple, int(since_epoch or 0), int(default_interval or 90))
+    with _FILE_CACHE_LOCK:
+        cached = _ACQUIRE_METRICS_CACHE.get(cache_key)
+        if cached is not None:
+            return {k: dict(v) for k, v in cached.items()}
+
+    text = read_tail(log_path, max_bytes=262144) if sig is not None else ""
     per_slug = {}
-    for slug in slugs:
+    for slug in slug_tuple:
         per_slug[slug] = {
             "attempts_today": 0,
             "attempts_round": 0,
@@ -1142,22 +1602,16 @@ def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_
             "circuit_reason": "",
         }
 
-    times_by_slug = {slug: [] for slug in slugs}
+    times_by_slug = {slug: [] for slug in slug_tuple}
     for raw in text.splitlines():
-        m = re.match(
-            rf"^(\d{{4}}-\d{{2}}-\d{{2}}) (\d{{2}}:\d{{2}}:\d{{2}}) \[({GPU_SLUG_PATTERN})\] (.*)$",
-            raw.strip(),
-        )
+        m = _ACQUIRE_LINE_RE.match(raw.strip())
         if not m:
             continue
         day, clock, slug, body = m.group(1), m.group(2), m.group(3), m.group(4)
         if slug not in per_slug:
             continue
-        ts_str = f"{day} {clock}"
-        try:
-            dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-            ts_epoch = int(dt.timestamp())
-        except ValueError:
+        ts_epoch = _fast_parse_ymdhms_ts(day, clock)
+        if ts_epoch <= 0:
             continue
 
         is_today = (day == today)
@@ -1170,7 +1624,7 @@ def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_
             if is_round:
                 entry["attempts_round"] += 1
             if is_round or (since_epoch == 0 and is_today):
-                m_streak = re.search(r"连败\s*(\d+)\s*次", body)
+                m_streak = _STREAK_RE.search(body)
                 if m_streak:
                     entry["fail_streak"] = int(m_streak.group(1))
                 else:
@@ -1181,13 +1635,13 @@ def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_
                 entry["circuit_open"] = False
                 entry["circuit_reason"] = ""
                 entry["explicit_wait"] = 0
-                m_wait = re.search(r"退避\s*(\d+)s", body)
+                m_wait = _WAIT_RE.search(body)
                 if m_wait:
                     entry["explicit_wait"] = int(m_wait.group(1))
                 times_by_slug[slug].append(ts_epoch)
         elif body.startswith("CIRCUIT_OPEN"):
             if is_round or (since_epoch == 0 and is_today):
-                m_cb_streak = re.search(r"连续失败\s*(\d+)\s*次", body)
+                m_cb_streak = _CB_STREAK_RE.search(body)
                 if m_cb_streak:
                     entry["fail_streak"] = int(m_cb_streak.group(1))
                 entry["circuit_open"] = True
@@ -1223,6 +1677,11 @@ def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_
                 if gaps:
                     entry["retry_interval"] = int(sum(gaps) / len(gaps))
             entry["next_retry_at"] = ts_list[-1] + entry["retry_interval"]
+
+    with _FILE_CACHE_LOCK:
+        if len(_ACQUIRE_METRICS_CACHE) > 32:
+            _ACQUIRE_METRICS_CACHE.clear()
+        _ACQUIRE_METRICS_CACHE[cache_key] = {k: dict(v) for k, v in per_slug.items()}
     return per_slug
 
 
@@ -1281,10 +1740,12 @@ def get_external_runtime():
 
 
 def _snapshot_cache(cache_dict):
-    return {k: v for k, v in cache_dict.items() if k not in ("checked_monotonic", "refreshing")}
+    return {k: v for k, v in cache_dict.items() if k not in ("checked_monotonic", "refreshing", "epoch")}
 
 
 def _refresh_colab_usage():
+    with USAGE_CACHE_LOCK:
+        start_epoch = USAGE_CACHE.get("epoch", 0)
     result = {
         "checked_at": datetime.now().strftime("%H:%M:%S"),
         "known": False,
@@ -1293,55 +1754,72 @@ def _refresh_colab_usage():
         "assignments": None,
         "error": "",
     }
-    try:
-        proc = subprocess.run(
-            ["colab", "usage"],
-            stdin=subprocess.DEVNULL,
-            text=True,
-            capture_output=True,
-            timeout=15,
-        )
-        if proc.returncode == 0:
-            balance = re.findall(
-                r"^Current balance: (\d+(?:\.\d+)?) compute units$", proc.stdout, re.M
+    inproc = _query_colab_usage_inprocess()
+    if inproc is not None:
+        result.update(inproc)
+    else:
+        try:
+            proc = subprocess.run(
+                ["colab", "usage"],
+                stdin=subprocess.DEVNULL,
+                text=True,
+                capture_output=True,
+                timeout=15,
             )
-            rate = re.findall(r"^Usage rate: (\d+(?:\.\d+)?)/hr$", proc.stdout, re.M)
-            assigns = re.findall(r"^Active assignments: (\d+)$", proc.stdout, re.M)
-            if len(balance) == 1 and len(rate) == 1 and len(assigns) == 1:
-                result.update(
-                    known=True,
-                    balance=float(balance[0]),
-                    rate=float(rate[0]),
-                    assignments=int(assigns[0]),
+            if proc.returncode == 0:
+                balance = re.findall(
+                    r"^Current balance: (\d+(?:\.\d+)?) compute units$", proc.stdout, re.M
                 )
+                rate = re.findall(r"^Usage rate: (\d+(?:\.\d+)?)/hr$", proc.stdout, re.M)
+                assigns = re.findall(r"^Active assignments: (\d+)$", proc.stdout, re.M)
+                if len(balance) == 1 and len(rate) == 1 and len(assigns) == 1:
+                    result.update(
+                        known=True,
+                        balance=float(balance[0]),
+                        rate=float(rate[0]),
+                        assignments=int(assigns[0]),
+                    )
+                else:
+                    result["error"] = "用量输出格式无法确认"
             else:
-                result["error"] = "用量输出格式无法确认"
-        else:
-            hint = (proc.stderr or proc.stdout or "").strip().splitlines()
-            tail = hint[-1][:120] if hint else ""
-            result["error"] = f"查询返回码 {proc.returncode}" + (f"：{tail}" if tail else "")
-    except (OSError, subprocess.SubprocessError) as exc:
-        result["error"] = f"查询不可用（{type(exc).__name__}）"
+                hint = (proc.stderr or proc.stdout or "").strip().splitlines()
+                tail = hint[-1][:120] if hint else ""
+                result["error"] = f"查询返回码 {proc.returncode}" + (f"：{tail}" if tail else "")
+        except (OSError, subprocess.SubprocessError) as exc:
+            result["error"] = f"查询不可用（{type(exc).__name__}）"
     with USAGE_CACHE_LOCK:
+        if USAGE_CACHE.get("epoch", 0) != start_epoch:
+            return _snapshot_cache(USAGE_CACHE)
         failures = 0 if result["known"] else USAGE_CACHE["consecutive_failures"] + 1
         result["consecutive_failures"] = failures
         USAGE_CACHE.update(result)
         USAGE_CACHE["checked_monotonic"] = time.monotonic()
-        USAGE_CACHE["refreshing"] = False
+        if _PROBE_EVENTS["usage"] is None:
+            USAGE_CACHE["refreshing"] = False
         return _snapshot_cache(USAGE_CACHE)
 
 
 def get_colab_usage(force=False):
-    """只读查询算力余额与消耗速率，带短缓存与后台异步刷新。"""
+    """只读查询算力余额与消耗速率，带短缓存、Singleflight 单飞去重与后台异步刷新。"""
     now = time.monotonic()
+    wait_event = None
+    own_event = None
     with USAGE_CACHE_LOCK:
         if not force and USAGE_CACHE["checked_monotonic"]:
             if now - USAGE_CACHE["checked_monotonic"] >= USAGE_CACHE_TTL and not USAGE_CACHE["refreshing"]:
-                USAGE_CACHE["refreshing"] = True
-                threading.Thread(target=_refresh_colab_usage, daemon=True).start()
+                _start_probe_async("usage", USAGE_CACHE_LOCK, USAGE_CACHE, "_refresh_colab_usage")
             return _snapshot_cache(USAGE_CACHE)
-        USAGE_CACHE["refreshing"] = True
-    return _refresh_colab_usage()
+        if USAGE_CACHE["refreshing"] and _PROBE_EVENTS["usage"] is not None:
+            wait_event = _PROBE_EVENTS["usage"]
+        else:
+            own_event = threading.Event()
+            USAGE_CACHE["refreshing"] = True
+            _PROBE_EVENTS["usage"] = own_event
+    if wait_event is not None:
+        wait_event.wait(timeout=18.0)
+        with USAGE_CACHE_LOCK:
+            return _snapshot_cache(USAGE_CACHE)
+    return _run_probe_singleflight("usage", USAGE_CACHE_LOCK, USAGE_CACHE, "_refresh_colab_usage", own_event)
 
 
 def resolve_local_api_token():
@@ -1355,13 +1833,37 @@ def resolve_local_api_token():
     return ""
 
 
-def resolve_endpoint_info():
-    """读取对话入口摘要（自动识别 VPS 固定公网 vs 无 VPS 本机转发模式，绝不暴露密钥）。"""
+_SAFE_DISPLAY_HOST_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?)$")
+
+
+def _extract_display_host(request_host):
+    """从 HTTP Host / X-Forwarded-Host 中安全提取展示主机名（去除端口与非法字符）。"""
+    raw = str(request_host or "").strip()
+    if not raw:
+        return ""
+    raw = raw.split(",", 1)[0].strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "/", "\\", " ", "@", "?", "#")):
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return ""
+        host = raw[: end + 1]
+    else:
+        host = raw.rsplit(":", 1)[0] if ":" in raw else raw
+    host = host.strip()
+    if not host or not _SAFE_DISPLAY_HOST_RE.fullmatch(host):
+        return ""
+    return host
+
+
+def resolve_endpoint_info(request_host=""):
+    """读取对话入口摘要（VPS 公网固定域名 vs 免 VPS 按当前访问主机动态展示，绝不暴露密钥）。"""
     kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
     vps_host = (kv.get("VPS_HOST") or "").strip()
     frp_token = (kv.get("FRP_TOKEN") or "").strip()
     subdomain = (kv.get("LLM_SUBDOMAIN") or "").strip()
-    model_id = (kv.get("MODEL_ID") or "qwen4-35b-a3b-uncensored").strip()
+    model_id = (kv.get("MODEL_ID") or "").strip()
     local_port = clamp_int(
         kv.get("LOCAL_FORWARD_PORT") or os.environ.get("COLAB_LOCAL_LLM_PORT") or 18080,
         1024,
@@ -1375,6 +1877,7 @@ def resolve_endpoint_info():
             "access_label": "VPS 固定公网",
             "access_hint": f"给 AI 客户端填的固定地址：https://{subdomain}/v1（未开机显示 502 属正常待机）",
             "subdomain": subdomain,
+            "display_host": subdomain,
             "health_url": f"https://{subdomain}/health",
             "base_url": f"https://{subdomain}",
             "vps_host": vps_host,
@@ -1382,13 +1885,15 @@ def resolve_endpoint_info():
             "model_id": model_id,
             "env_ready": bool(kv.get("API_TOKEN")),
         }
+    display_host = _extract_display_host(request_host) or "127.0.0.1"
     return {
         "access_mode": "local_forward",
         "access_label": "本机直连转发",
-        "access_hint": f"未配置 VPS/域名，已自动切换本机转发：http://127.0.0.1:{local_port}/v1（免域名免 VPS）",
-        "subdomain": f"127.0.0.1:{local_port}",
+        "access_hint": f"未配置 VPS/域名，已自动按当前访问入口映射：http://{display_host}:{local_port}/v1（免域名免 VPS）",
+        "subdomain": f"{display_host}:{local_port}",
+        "display_host": display_host,
         "health_url": f"http://127.0.0.1:{local_port}/health",
-        "base_url": f"http://127.0.0.1:{local_port}",
+        "base_url": f"http://{display_host}:{local_port}",
         "vps_host": "",
         "local_port": local_port,
         "model_id": model_id,
@@ -1420,21 +1925,32 @@ def _refresh_public_health():
     with HEALTH_CACHE_LOCK:
         HEALTH_CACHE.update(result)
         HEALTH_CACHE["checked_monotonic"] = time.monotonic()
-        HEALTH_CACHE["refreshing"] = False
+        if _PROBE_EVENTS["health"] is None:
+            HEALTH_CACHE["refreshing"] = False
         return _snapshot_cache(HEALTH_CACHE)
 
 
 def get_public_health(force=False):
-    """检查公网推理服务健康端点（带短缓存与后台异步刷新）。"""
+    """检查公网推理服务健康端点（带短缓存、Singleflight 单飞去重与后台异步刷新）。"""
     now = time.monotonic()
+    wait_event = None
+    own_event = None
     with HEALTH_CACHE_LOCK:
         if not force and HEALTH_CACHE["checked_monotonic"]:
             if now - HEALTH_CACHE["checked_monotonic"] >= HEALTH_CACHE_TTL and not HEALTH_CACHE["refreshing"]:
-                HEALTH_CACHE["refreshing"] = True
-                threading.Thread(target=_refresh_public_health, daemon=True).start()
+                _start_probe_async("health", HEALTH_CACHE_LOCK, HEALTH_CACHE, "_refresh_public_health")
             return _snapshot_cache(HEALTH_CACHE)
-        HEALTH_CACHE["refreshing"] = True
-    return _refresh_public_health()
+        if HEALTH_CACHE["refreshing"] and _PROBE_EVENTS["health"] is not None:
+            wait_event = _PROBE_EVENTS["health"]
+        else:
+            own_event = threading.Event()
+            HEALTH_CACHE["refreshing"] = True
+            _PROBE_EVENTS["health"] = own_event
+    if wait_event is not None:
+        wait_event.wait(timeout=8.0)
+        with HEALTH_CACHE_LOCK:
+            return _snapshot_cache(HEALTH_CACHE)
+    return _run_probe_singleflight("health", HEALTH_CACHE_LOCK, HEALTH_CACHE, "_refresh_public_health", own_event)
 
 
 def _refresh_vps_tunnel_status():
@@ -1476,41 +1992,81 @@ def _refresh_vps_tunnel_status():
     with VPS_CACHE_LOCK:
         VPS_CACHE.update(result)
         VPS_CACHE["checked_monotonic"] = time.monotonic()
-        VPS_CACHE["refreshing"] = False
+        if _PROBE_EVENTS["vps"] is None:
+            VPS_CACHE["refreshing"] = False
         return _snapshot_cache(VPS_CACHE)
 
 
 def get_vps_tunnel_status(force=False):
-    """探测 VPS 侧 frps 7000/tcp 控制端口连通性（带短缓存与后台异步刷新）。"""
+    """探测 VPS 侧 frps 7000/tcp 控制端口连通性（带短缓存、Singleflight 单飞去重与后台异步刷新）。"""
     now = time.monotonic()
+    wait_event = None
+    own_event = None
     with VPS_CACHE_LOCK:
         if not force and VPS_CACHE["checked_monotonic"]:
             if now - VPS_CACHE["checked_monotonic"] >= VPS_CACHE_TTL and not VPS_CACHE["refreshing"]:
-                VPS_CACHE["refreshing"] = True
-                threading.Thread(target=_refresh_vps_tunnel_status, daemon=True).start()
+                _start_probe_async("vps", VPS_CACHE_LOCK, VPS_CACHE, "_refresh_vps_tunnel_status")
             return _snapshot_cache(VPS_CACHE)
-        VPS_CACHE["refreshing"] = True
-    return _refresh_vps_tunnel_status()
+        if VPS_CACHE["refreshing"] and _PROBE_EVENTS["vps"] is not None:
+            wait_event = _PROBE_EVENTS["vps"]
+        else:
+            own_event = threading.Event()
+            VPS_CACHE["refreshing"] = True
+            _PROBE_EVENTS["vps"] = own_event
+    if wait_event is not None:
+        wait_event.wait(timeout=8.0)
+        with VPS_CACHE_LOCK:
+            return _snapshot_cache(VPS_CACHE)
+    return _run_probe_singleflight("vps", VPS_CACHE_LOCK, VPS_CACHE, "_refresh_vps_tunnel_status", own_event)
 
 
 def fetch_status_probes(force=False):
-    """并行拉取四项外部探针（冷启动或强制刷新时缩短总耗时）。"""
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        f_cloud = pool.submit(get_cloud_sessions, force)
-        f_usage = pool.submit(get_colab_usage, force)
-        f_health = pool.submit(get_public_health, force)
-        f_vps = pool.submit(get_vps_tunnel_status, force)
-        return {
-            "cloud": f_cloud.result(),
-            "usage": f_usage.result(),
-            "public_health": f_health.result(),
-            "vps_tunnel": f_vps.result(),
-        }
+    """拉取四项外部探针：热缓存非强刷直取零排队，冷启动或强刷复用常驻线程池并行执行。"""
+    if not force:
+        all_warm = bool(
+            SESSION_CACHE["checked_monotonic"]
+            and USAGE_CACHE["checked_monotonic"]
+            and HEALTH_CACHE["checked_monotonic"]
+            and VPS_CACHE["checked_monotonic"]
+        )
+        if all_warm:
+            return {
+                "cloud": get_cloud_sessions(False),
+                "usage": get_colab_usage(False),
+                "public_health": get_public_health(False),
+                "vps_tunnel": get_vps_tunnel_status(False),
+            }
+    f_cloud = PROBE_EXECUTOR.submit(get_cloud_sessions, force)
+    f_usage = PROBE_EXECUTOR.submit(get_colab_usage, force)
+    f_health = PROBE_EXECUTOR.submit(get_public_health, force)
+    f_vps = PROBE_EXECUTOR.submit(get_vps_tunnel_status, force)
+    return {
+        "cloud": f_cloud.result(),
+        "usage": f_usage.result(),
+        "public_health": f_health.result(),
+        "vps_tunnel": f_vps.result(),
+    }
 
 
 def get_drive_cache_status():
-    """真实读取本地 rclone 凭据状态与最近一次部署缓存恢复记录，替代假演练开关。"""
+    """真实读取本地 rclone 凭据状态与最近一次部署缓存恢复记录（带文件指纹缓存）。"""
     rclone_path = PRIVATE_DIR / "credentials" / "rclone.conf"
+    env_path = PRIVATE_DIR / "credentials" / "ninfer.env"
+    log_sigs = []
+    for log_name in ("deploy-unified.log", "deploy-g4.log", "deploy-a100.log"):
+        for base in (LOG_DIR, HOST_RUNTIME_DIR / "logs"):
+            lf = base / log_name
+            log_sigs.append((str(lf), _file_sig(lf)))
+    cache_key = (str(rclone_path), _file_sig(rclone_path), str(env_path), _file_sig(env_path), tuple(log_sigs))
+    with _FILE_CACHE_LOCK:
+        if _DRIVE_CACHE_STATUS_CACHE["key"] == cache_key and _DRIVE_CACHE_STATUS_CACHE["value"] is not None:
+            cached_val = _DRIVE_CACHE_STATUS_CACHE["value"]
+            return {
+                **cached_val,
+                "rclone_remotes": list(cached_val["rclone_remotes"]),
+                "last_cache": dict(cached_val["last_cache"]) if cached_val["last_cache"] else None,
+            }
+
     rclone_ready = False
     rclone_remotes = []
     if rclone_path.is_file():
@@ -1555,7 +2111,7 @@ def get_drive_cache_status():
         channel_text = "仅原生 Drive / HF 备用（未配置本地 rclone.conf [gdrive]）"
         channel_state = "degraded"
 
-    return {
+    res_obj = {
         "env_ready": ep["env_ready"],
         "rclone_ready": rclone_ready,
         "rclone_remotes": rclone_remotes,
@@ -1563,10 +2119,18 @@ def get_drive_cache_status():
         "channel_text": channel_text,
         "last_cache": last_cache,
     }
+    with _FILE_CACHE_LOCK:
+        _DRIVE_CACHE_STATUS_CACHE["key"] = cache_key
+        _DRIVE_CACHE_STATUS_CACHE["value"] = {
+            **res_obj,
+            "rclone_remotes": list(rclone_remotes),
+            "last_cache": dict(last_cache) if last_cache else None,
+        }
+    return res_obj
 
 
 def detect_deploy_substage(session_name="", min_mtime=0, allow_completed=True, log_override=None):
-    """从最近部署日志推断细分部署阶段；支持 min_mtime 与 allow_completed 防旧日志串台。"""
+    """从最近部署日志推断细分部署阶段（带文件指纹缓存）；支持 min_mtime 与 allow_completed 防旧日志串台。"""
     if session_name == "?":
         return ""
     if log_override is not None:
@@ -1597,6 +2161,13 @@ def detect_deploy_substage(session_name="", min_mtime=0, allow_completed=True, l
             lf = cand
     if lf is None:
         return ""
+    lf_sig = _file_sig(lf)
+    cache_key = (str(lf), lf_sig, int(min_mtime or 0), bool(allow_completed))
+    with _FILE_CACHE_LOCK:
+        cached_sub = _DEPLOY_SUBSTAGE_CACHE.get(cache_key)
+        if cached_sub is not None:
+            return cached_sub
+
     tail = read_tail(lf, max_bytes=32768)
     lines = [line.strip() for line in tail.splitlines() if line.strip()]
     if not lines:
@@ -1623,40 +2194,59 @@ def detect_deploy_substage(session_name="", min_mtime=0, allow_completed=True, l
         else:
             return ""
     recent_lines = batch_lines[-30:]
+    detected = ""
     # 倒序扫描最新真实阶段信号，忽略纯文件上传提示，彻底避免上传 supervise.py 误判为“拉起守护”
     for line in reversed(recent_lines):
         if line.startswith("[colab] Uploaded "):
             continue
         if "部署完成，公网健康检查通过" in line or "本机直连转发健康检查通过" in line:
-            return "部署完成，入口健康检查通过" if allow_completed else ""
+            detected = "部署完成，入口健康检查通过" if allow_completed else ""
+            break
         if "DEPLOY_FAILED" in line or "远程部署失败" in line or "部署失败" in line:
-            return "远端部署报错，请查日志"
+            detected = "远端部署报错，请查日志"
+            break
         if "后台回传 Drive" in line:
-            return "推理在线，后台回传 Drive 中"
+            detected = "推理在线，后台回传 Drive 中"
+            break
         if "新批次后端已就绪" in line or ("后端已就绪" in line and "验证公网" in line):
-            return "后端就绪，验证对话链路"
+            detected = "后端就绪，验证对话链路"
+            break
         if "SUPERVISING:" in line or "启动 supervise.py" in line:
-            return "拉起推理引擎与隧道守护"
+            detected = "拉起推理引擎与隧道守护"
+            break
         m_build = re.search(r"\[(\d+/\d+)\]\s+(?:Building|Linking)\b", line)
         if m_build:
-            return f"正在编译推理引擎（{m_build.group(1)}）"
+            detected = f"正在编译推理引擎（{m_build.group(1)}）"
+            break
         if "回退源码编译" in line or "cmake" in line.lower():
-            return "缓存未命中，源码编译中"
+            detected = "缓存未命中，源码编译中"
+            break
         if "CACHE stage=drive_api" in line or "CACHE stage=rclone" in line or "CACHE stage=drive" in line:
-            return "从 Google 云盘极速拉取缓存"
+            detected = "从 Google 云盘极速拉取缓存"
+            break
         if "CACHE stage=hf" in line or "hf download" in line or "Downloaded" in line:
-            return "从 Hugging Face 下载权重"
+            detected = "从 Hugging Face 下载权重"
+            break
         if "开始恢复" in line or "CACHE source_plan" in line or "CACHE stage=" in line:
-            return "核对云盘缓存与权重"
+            detected = "核对云盘缓存与权重"
+            break
         if "下载 llama-server" in line or "llama-server" in line:
-            return "准备 llama.cpp 推理引擎"
+            detected = "准备 llama.cpp 推理引擎"
+            break
         if "安装 rclone" in line or "下载并校验官方 rclone" in line or "安装 frpc" in line or "安装 zstd" in line:
-            return "安装系统依赖与隧道"
+            detected = "安装系统依赖与隧道"
+            break
         if "启动远程部署" in line:
-            return "已下发远端脚本，等待启动"
+            detected = "已下发远端脚本，等待启动"
+            break
         if "渲染并上传配置" in line or "已生成云盘直连凭据" in line:
-            return "渲染并上传配置与凭据"
-    return ""
+            detected = "渲染并上传配置与凭据"
+            break
+    with _FILE_CACHE_LOCK:
+        if len(_DEPLOY_SUBSTAGE_CACHE) > 32:
+            _DEPLOY_SUBSTAGE_CACHE.clear()
+        _DEPLOY_SUBSTAGE_CACHE[cache_key] = detected
+    return detected
 
 
 def get_auth_health(cloud, usage):
@@ -2052,14 +2642,15 @@ def evaluate_preflight_gate(cfg, auth_health, usage, drive_scan, vps_tunnel, mod
     if not colab_ok:
         blockers.append(f"Colab 未就绪：{colab_detail}")
 
-    # 2. Google Drive 云盘（智能按需必检：选云盘/内置模型或开启自动回传时必检；纯 HF 且关回传放行）
+    # 2. Google Drive 云盘（智能按需必检：选云盘/内置模型或开启自动回传时必检；纯 HF 或未选模型且关回传放行）
     model_obj = (model_match or {}).get("model") or (cfg or {}).get("selectedModel") or {}
+    has_selected_model = isinstance(model_obj, dict) and bool(model_obj.get("file") or model_obj.get("assets"))
     model_source = str(model_obj.get("source") or "").lower()
     model_is_builtin = bool(model_obj.get("builtin"))
     model_drive_hit = str(model_obj.get("drive_status") or "") == "hit"
     auto_cache = bool((cfg or {}).get("autoCacheDrive", True))
     is_pure_hf = (model_source == "hf") and not model_is_builtin and not model_drive_hit
-    need_drive = auto_cache or not is_pure_hf
+    need_drive = auto_cache or (has_selected_model and not is_pure_hf)
 
     drive_avail = bool((drive_scan or {}).get("available"))
     drive_stale = bool((drive_scan or {}).get("stale"))
@@ -2172,7 +2763,7 @@ def run_inference_selftest():
         ((active_plan or {}).get("selectedModel") or {}).get("model_id")
         or (cfg.get("selectedModel") or {}).get("model_id")
         or kv.get("MODEL_ID")
-        or "qwen4-35b-a3b-uncensored"
+        or ""
     )
     if not token:
         return {"ok": False, "msg": "缺少 API_TOKEN（请先上线模型或在 ninfer.env 中配置），无法发起带鉴权的推理验收"}
@@ -2333,6 +2924,7 @@ def start_window_with_config(cfg):
     target_machines = clamp_int(cfg.get("targetMachines", 1), 1, 3, 1)
 
     env = os.environ.copy()
+    env["DRIVE_MODELS_DIR"] = model_catalog._drive_models_dir(PRIVATE_DIR)
     env["GPU_POOL"] = ",".join(gpu_pool)
     env["TARGET_MACHINES"] = str(target_machines)
     env["ACQUIRE_INTERVAL"] = str(cfg.get("retryWait", 90))
@@ -2402,8 +2994,10 @@ def _auto_start_marker_path():
 def _append_window_log(msg):
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_DIR / "daily-window.log", "a", encoding="utf-8") as f:
+        wf = LOG_DIR / "daily-window.log"
+        with open(wf, "a", encoding="utf-8") as f:
             f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+        rotate_log_if_needed(wf)
     except OSError:
         pass
 
@@ -2505,9 +3099,22 @@ def maybe_trigger_auto_start(now_dt=None):
 
 
 def _auto_start_daemon():
+    last_rotate_mono = 0.0
+    disabled_cfg_sig = None
     while True:
         try:
-            maybe_trigger_auto_start()
+            cur_sig = _file_sig(CONFIG_FILE)
+            # 配置未变化且上次已确认关闭定时启动时，直接跳过解析与锁竞争
+            if disabled_cfg_sig is None or cur_sig != disabled_cfg_sig:
+                res = maybe_trigger_auto_start()
+                if res.get("status") == "disabled":
+                    disabled_cfg_sig = cur_sig
+                else:
+                    disabled_cfg_sig = None
+            now_mono = time.monotonic()
+            if now_mono - last_rotate_mono >= 600.0:
+                last_rotate_mono = now_mono
+                rotate_all_logs()
         except Exception:
             pass
         time.sleep(15)
@@ -2527,7 +3134,8 @@ def adopt_orphan_session(endpoint, start_deploy=False):
             return {"ok": False, "msg": f"无法加载 colab_cli 组件：{type(exc).__name__}"}
 
         try:
-            assignments = cli_state.client.list_assignments()
+            with _COLAB_CLI_LOCK:
+                assignments = cli_state.client.list_assignments()
         except Exception as exc:
             return {"ok": False, "msg": f"查询云端分配列表失败：{type(exc).__name__}"}
 
@@ -2554,34 +3162,35 @@ def adopt_orphan_session(endpoint, start_deploy=False):
         else:
             slug = "g4"
 
-        existing = cli_state.store.list() or {}
-        # 若该 endpoint 已登记过，直接复用原会话名，绝不重复写入多个本地条目
-        already_named = next(
-            (name for name, obj in existing.items() if getattr(obj, "endpoint", "") == ep),
-            "",
-        )
-        if already_named:
-            sess_name = already_named
-        else:
-            candidates = [f"{slug}-ninfer"] + [f"{slug}-ninfer-{idx}" for idx in range(2, 16)]
-            sess_name = next((c for c in candidates if c not in existing), "")
-            if not sess_name:
-                return {"ok": False, "msg": f"本地 {slug} 会话槽位已满，请先清理无用会话后重试"}
+        with _COLAB_CLI_LOCK:
+            existing = cli_state.store.list() or {}
+            # 若该 endpoint 已登记过，直接复用原会话名，绝不重复写入多个本地条目
+            already_named = next(
+                (name for name, obj in existing.items() if getattr(obj, "endpoint", "") == ep),
+                "",
+            )
+            if already_named:
+                sess_name = already_named
+            else:
+                candidates = [f"{slug}-ninfer"] + [f"{slug}-ninfer-{idx}" for idx in range(2, 16)]
+                sess_name = next((c for c in candidates if c not in existing), "")
+                if not sess_name:
+                    return {"ok": False, "msg": f"本地 {slug} 会话槽位已满，请先清理无用会话后重试"}
 
-        rpi = target.runtime_proxy_info
-        v_val = getattr(target.variant, "value", target.variant)
-        variant_str = {0: "DEFAULT", 1: "GPU", 2: "TPU"}.get(v_val, "GPU")
-        st = SessionState(
-            name=sess_name,
-            token=rpi.token,
-            url=rpi.url,
-            endpoint=ep,
-            token_expires_at=rpi.expires_at(),
-            variant=variant_str,
-            accelerator=acc,
-            machine_shape=shape_str,
-        )
-        cli_state.store.add(st)
+            rpi = target.runtime_proxy_info
+            v_val = getattr(target.variant, "value", target.variant)
+            variant_str = {0: "DEFAULT", 1: "GPU", 2: "TPU"}.get(v_val, "GPU")
+            st = SessionState(
+                name=sess_name,
+                token=rpi.token,
+                url=rpi.url,
+                endpoint=ep,
+                token_expires_at=rpi.expires_at(),
+                variant=variant_str,
+                accelerator=acc,
+                machine_shape=shape_str,
+            )
+            cli_state.store.add(st)
         get_cloud_sessions(force=True)
         _append_window_log(f"已认领云端孤儿实例 {ep}（{acc}/{shape_str}）为受控会话「{sess_name}」")
 
@@ -2751,10 +3360,743 @@ def wake_paused_process(pid):
         pass
 
 
+# 账号与云盘前端直配：短期 OAuth 会话状态（10 分钟过期自动清理，绝不落盘明文）
+_OAUTH_FLOWS_LOCK = threading.Lock()
+_OAUTH_FLOW_TTL = 600.0
+_COLAB_OAUTH_FLOWS = {}
+_DRIVE_OAUTH_FLOWS = {}
+
+
+def _prune_oauth_flows(store):
+    now = time.monotonic()
+    expired = [k for k, v in store.items() if (now - v.get("created", 0.0)) > _OAUTH_FLOW_TTL]
+    for k in expired:
+        store.pop(k, None)
+    while len(store) > 8:
+        oldest = min(store.items(), key=lambda kv: kv[1].get("created", 0.0))[0]
+        store.pop(oldest, None)
+
+
+def _write_private_file_0600(path, content):
+    """原子写入 0600 权限敏感凭据文件，并立即清理相关文件缓存。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+        os.chmod(p, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    with _FILE_CACHE_LOCK:
+        _ENV_KV_CACHE.clear()
+        _DRIVE_CACHE_STATUS_CACHE.update({"key": None, "value": None})
+
+
+def _extract_oauth_code(raw):
+    """兼容用户直接粘贴授权码，或粘贴 Google 重定向后的完整回调 URL。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s or "code=" in s:
+        try:
+            parsed = urllib.parse.urlparse(s if "://" in s else f"http://local/?{s.lstrip('?')}")
+            qs = urllib.parse.parse_qs(parsed.query)
+            if qs.get("code") and qs["code"][0].strip():
+                return qs["code"][0].strip()
+        except Exception:
+            pass
+    return s.splitlines()[0].strip()
+
+
+def _has_local_colab_token():
+    """非交互检查本地是否已保存 Colab OAuth 凭据。"""
+    try:
+        from colab_cli import auth as cli_auth
+        getter = getattr(cli_auth, "_get_token_from_keyring", None)
+        if callable(getter) and getter():
+            return True, True
+        legacy_path = getattr(cli_auth, "LEGACY_TOKEN_PATH", "")
+        if legacy_path and os.path.exists(legacy_path):
+            return True, True
+        return True, False
+    except Exception:
+        return False, False
+
+
+def _reset_colab_caches():
+    with SESSION_CACHE_LOCK:
+        ev = _PROBE_EVENTS.get("session")
+        _PROBE_EVENTS["session"] = None
+        if ev is not None:
+            ev.set()
+        SESSION_CACHE.update({
+            "checked_monotonic": 0.0,
+            "checked_at": "",
+            "known": False,
+            "items": [],
+            "error": "",
+            "consecutive_failures": 0,
+            "refreshing": False,
+            "epoch": SESSION_CACHE.get("epoch", 0) + 1,
+        })
+    with USAGE_CACHE_LOCK:
+        ev = _PROBE_EVENTS.get("usage")
+        _PROBE_EVENTS["usage"] = None
+        if ev is not None:
+            ev.set()
+        USAGE_CACHE.update({
+            "checked_monotonic": 0.0,
+            "checked_at": "",
+            "known": False,
+            "balance": None,
+            "rate": None,
+            "assignments": None,
+            "error": "",
+            "consecutive_failures": 0,
+            "refreshing": False,
+            "epoch": USAGE_CACHE.get("epoch", 0) + 1,
+        })
+
+
+def _reset_drive_cache_state():
+    with model_catalog.DRIVE_INDEX_LOCK:
+        next_gen = model_catalog._DRIVE_REFRESH_STATE.get("generation", 0) + 1
+        ev = model_catalog._DRIVE_REFRESH_STATE.get("event")
+        model_catalog._DRIVE_REFRESH_STATE.update({
+            "refreshing": False,
+            "conf_path": "",
+            "event": None,
+            "generation": next_gen,
+        })
+        if ev is not None:
+            ev.set()
+        model_catalog.DRIVE_INDEX_CACHE.update({
+            "checked_monotonic": 0.0,
+            "checked_at": "",
+            "available": False,
+            "stale": False,
+            "files": [],
+            "quota": {"known": False},
+            "error": "",
+            "conf_path": "",
+            "generation": next_gen,
+        })
+    with _FILE_CACHE_LOCK:
+        _DRIVE_CACHE_STATUS_CACHE.update({"key": None, "value": None})
+
+
+def get_setup_status(request_host=""):
+    """汇总前端配置中心所需的安全状态摘要（严禁回显任何 token/secret）。"""
+    cli_installed, token_present = _has_local_colab_token()
+    with USAGE_CACHE_LOCK:
+        usage_snap = _snapshot_cache(USAGE_CACHE)
+    with SESSION_CACHE_LOCK:
+        cloud_snap = _snapshot_session_cache()
+
+    rclone_path = PRIVATE_DIR / "credentials" / "rclone.conf"
+    rclone_configured = False
+    has_custom_drive_client = False
+    if rclone_path.is_file():
+        try:
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.read(rclone_path, encoding="utf-8")
+            if "gdrive" in cp and (cp["gdrive"].get("token") or "").strip():
+                rclone_configured = True
+                has_custom_drive_client = bool((cp["gdrive"].get("client_id") or "").strip())
+        except Exception:
+            pass
+
+    drive_dir = model_catalog._drive_models_dir(PRIVATE_DIR)
+    drive_snap = _get_drive_scan(force=False, nonblocking=True)
+    kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
+    ep = resolve_endpoint_info(request_host=request_host)
+    return {
+        "ok": True,
+        "colab": {
+            "cli_installed": cli_installed,
+            "token_present": token_present,
+            "authorized": bool(usage_snap.get("known") or cloud_snap.get("known") or token_present),
+            "balance": usage_snap.get("balance"),
+            "rate": usage_snap.get("rate"),
+            "error": usage_snap.get("error") or cloud_snap.get("error") or "",
+        },
+        "drive": {
+            "rclone_installed": bool(shutil.which("rclone")),
+            "configured": rclone_configured,
+            "has_custom_client": has_custom_drive_client,
+            "drive_dir": drive_dir,
+            "available": bool(drive_snap.get("available")),
+            "stale": bool(drive_snap.get("stale")),
+            "error": drive_snap.get("error") or "",
+            "quota": drive_snap.get("quota") or {"known": False},
+        },
+        "vps": {
+            "mode": "vps" if ep["access_mode"] == "vps_frp" else "local",
+            "access_mode": ep["access_mode"],
+            "base_url": ep["base_url"],
+            "display_host": ep["display_host"],
+            "vps_host": (kv.get("VPS_HOST") or "").strip(),
+            "llm_subdomain": (kv.get("LLM_SUBDOMAIN") or "").strip(),
+            "local_port": ep["local_port"],
+            "has_frp_token": bool((kv.get("FRP_TOKEN") or "").strip()),
+            "has_api_token": bool((kv.get("API_TOKEN") or "").strip()),
+        },
+    }
+
+
+def setup_colab_start():
+    """生成官方 Google Colab OAuth 授权链接，供用户在浏览器点开登录获取授权码。"""
+    try:
+        from importlib import resources as _resources
+        from colab_cli import auth as cli_auth
+        from google_auth_oauthlib.flow import InstalledAppFlow
+    except Exception as exc:
+        return {
+            "ok": False,
+            "msg": f"当前运行环境未安装 google-colab-cli 依赖（{type(exc).__name__}），请在 Docker 容器内使用网页授权",
+        }
+
+    client_config = None
+    cfg_path = os.path.expanduser("~/.colab-cli-oauth-config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                client_config = json.load(fh)
+        except Exception:
+            client_config = None
+    if not client_config:
+        try:
+            res_file = _resources.files("colab_cli").joinpath("oauth_config.json")
+            if res_file.is_file():
+                client_config = json.loads(res_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "msg": f"读取 colab_cli 内置 OAuth 配置失败：{type(exc).__name__}"}
+    if not client_config:
+        return {"ok": False, "msg": "未找到 colab_cli OAuth 客户端配置"}
+
+    try:
+        scopes = getattr(cli_auth, "PUBLIC_SCOPES", None)
+        redirect_uri = getattr(cli_auth, "REMOTE_REDIRECT_URI", "https://sdk.cloud.google.com/applicationdefaultauthcode.html")
+        flow = InstalledAppFlow.from_client_config(client_config, scopes)
+        flow.redirect_uri = redirect_uri
+        auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
+    except Exception as exc:
+        return {"ok": False, "msg": f"生成 Google 授权链接失败：{type(exc).__name__}"}
+
+    flow_id = secrets.token_urlsafe(18)
+    with _OAUTH_FLOWS_LOCK:
+        _prune_oauth_flows(_COLAB_OAUTH_FLOWS)
+        _COLAB_OAUTH_FLOWS[flow_id] = {"flow": flow, "created": time.monotonic()}
+    return {
+        "ok": True,
+        "flow_id": flow_id,
+        "auth_url": auth_url,
+        "msg": "请点击打开 Google 授权链接，登录同意后复制授权码粘贴到下方完成绑定",
+    }
+
+
+def setup_colab_finish(flow_id, raw_code):
+    """使用用户粘贴的 Google 授权码换取凭据、写入 keyring 并立即刷新探针。"""
+    fid = str(flow_id or "").strip()
+    code = _extract_oauth_code(raw_code)
+    if not fid:
+        return {"ok": False, "msg": "缺少授权会话标识，请先点击「生成 Google 授权链接」"}
+    if not code:
+        return {"ok": False, "msg": "请先粘贴 Google 页面返回的授权码"}
+
+    with _OAUTH_FLOWS_LOCK:
+        _prune_oauth_flows(_COLAB_OAUTH_FLOWS)
+        entry = _COLAB_OAUTH_FLOWS.get(fid)
+        if not entry:
+            return {"ok": False, "msg": "该授权会话已过期（超过 10 分钟），请重新点击生成授权链接"}
+        if entry.get("in_flight"):
+            return {"ok": False, "msg": "授权码正在校验中，请勿重复点击"}
+        entry["in_flight"] = True
+
+    try:
+        from colab_cli import auth as cli_auth
+        from colab_cli.common import state as cli_state
+    except Exception as exc:
+        with _OAUTH_FLOWS_LOCK:
+            if fid in _COLAB_OAUTH_FLOWS:
+                _COLAB_OAUTH_FLOWS[fid]["in_flight"] = False
+        return {"ok": False, "msg": f"加载 colab_cli 组件失败：{type(exc).__name__}"}
+
+    flow = entry["flow"]
+    try:
+        flow.oauth2session.scope = None
+        token = flow.fetch_token(code=code)
+        flow.oauth2session.scope = token.get("scope")
+        creds = flow.credentials
+        with _COLAB_CLI_LOCK:
+            cli_auth._save_token_to_keyring(creds.to_json())
+            cli_state._client = None
+    except Exception as exc:
+        with _OAUTH_FLOWS_LOCK:
+            if fid in _COLAB_OAUTH_FLOWS:
+                _COLAB_OAUTH_FLOWS[fid]["in_flight"] = False
+        return {"ok": False, "msg": f"授权码换取凭据失败（请检查授权码是否完整或已过期）：{redact_secrets(str(exc)[:180])}"}
+
+    with _OAUTH_FLOWS_LOCK:
+        _COLAB_OAUTH_FLOWS.pop(fid, None)
+
+    _reset_colab_caches()
+    probes = fetch_status_probes(force=True)
+    usage = probes["usage"]
+    _append_window_log("已通过网页配置中心完成 Colab 账号 OAuth 授权绑定")
+    if usage.get("known"):
+        msg = f"Colab 账号绑定成功！当前算力余额 {usage['balance']} CU（活跃 {usage.get('assignments', 0)} 台）"
+    else:
+        msg = "Colab 授权凭据已保存，正在刷新账户状态（如仍显示异常请检查网络或点刷新检测）"
+    return {"ok": True, "msg": msg, "usage": usage, "cloud": probes["cloud"]}
+
+
+def setup_colab_logout():
+    """退出并清除本机/容器内 Colab OAuth 凭据，便于重新绑定或切换账号。"""
+    cleared = False
+    try:
+        import keyring as _kr
+        from colab_cli import auth as cli_auth
+        from colab_cli.common import state as cli_state
+
+        with _COLAB_CLI_LOCK:
+            svc = getattr(cli_auth, "KEYRING_SERVICE_NAME", "google-colab-cli")
+            usr = getattr(cli_auth, "KEYRING_USERNAME", "oauth_token")
+            try:
+                _kr.delete_password(svc, usr)
+                cleared = True
+            except Exception:
+                pass
+            legacy_path = getattr(cli_auth, "LEGACY_TOKEN_PATH", "")
+            if legacy_path and os.path.exists(legacy_path):
+                try:
+                    os.unlink(legacy_path)
+                    cleared = True
+                except OSError:
+                    pass
+            cli_state._client = None
+    except Exception:
+        pass
+    _reset_colab_caches()
+    _append_window_log("已通过网页配置中心清除 Colab 账号授权")
+    return {"ok": True, "cleared": cleared, "msg": "已退出 Colab 登录并清除本地凭据"}
+
+
+_RCLONE_SAFE_DRIVE_KEYS = ("scope", "client_id", "client_secret", "team_drive", "root_folder_id")
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def _has_control_or_newline(val):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in str(val or ""))
+
+
+def _is_safe_env_secret(val):
+    s = str(val or "")
+    if not s or len(s) > 512 or _has_control_or_newline(s):
+        return False
+    return not any(ch in s for ch in ("'", '"', "$", "`", "\\", " ", "\t"))
+
+
+def _is_safe_host_or_ip(val, *, allow_private_ip=True):
+    s = str(val or "").strip()
+    if not s or len(s) > 253 or _has_control_or_newline(s):
+        return False
+    if any(ch in s for ch in ("/", "?", "#", "@", ":", " ", "\t", "$", "`", "\\", "'", '"')):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(s)
+        if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+            return False
+        if not allow_private_ip and (ip_obj.is_private or ip_obj.is_loopback):
+            return False
+        return True
+    except ValueError:
+        pass
+    return bool(_SAFE_HOSTNAME_RE.match(s))
+
+
+def _build_rclone_gdrive_conf(token_obj, client_id="", client_secret="", extra_fields=None):
+    """构造标准安全 [gdrive] rclone.conf 文本（仅允许白名单安全字段，杜绝 INI 注入与任意文件读取键）。"""
+    fields = {"type": "drive", "scope": "drive"}
+    if isinstance(extra_fields, dict):
+        for k in _RCLONE_SAFE_DRIVE_KEYS:
+            v = str(extra_fields.get(k) or "").strip()
+            if not v:
+                continue
+            if _has_control_or_newline(v):
+                raise ValueError(f"{k} 不能包含换行或控制字符")
+            fields[k] = v
+    cid = str(client_id or "").strip()
+    csec = str(client_secret or "").strip()
+    for label, val in (("client_id", cid), ("client_secret", csec)):
+        if val and _has_control_or_newline(val):
+            raise ValueError(f"{label} 不能包含换行或控制字符")
+    if cid:
+        fields["client_id"] = cid
+    if csec:
+        fields["client_secret"] = csec
+    lines = ["[gdrive]"]
+    for k in ("type", "scope", "client_id", "client_secret", "team_drive", "root_folder_id"):
+        if fields.get(k):
+            lines.append(f"{k} = {fields[k]}")
+    lines.append(f"token = {json.dumps(token_obj, ensure_ascii=False, separators=(',', ':'))}")
+    return "\n".join(lines) + "\n"
+
+
+def _persist_drive_dir_in_config(drive_dir_raw):
+    if drive_dir_raw is None:
+        return model_catalog._drive_models_dir(PRIVATE_DIR)
+    clean_dir = model_catalog.sanitize_drive_models_dir(drive_dir_raw)
+    if str(drive_dir_raw).strip() and not clean_dir:
+        raise ValueError("云盘目录名无效（仅支持单层目录名，禁止包含 / \\ .. 或换行）")
+    cfg = load_config()
+    cfg["driveModelsDir"] = clean_dir
+    save_config(cfg)
+    return clean_dir or model_catalog._drive_models_dir(PRIVATE_DIR)
+
+
+def setup_drive_save(data):
+    """通过粘贴/上传 rclone.conf 或 token JSON 配置 Google Drive 并立即实测连通。"""
+    raw_conf = str(data.get("raw_conf") or "").strip()
+    token_json_raw = str(data.get("token_json") or "").strip()
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    drive_dir_in = data.get("drive_dir")
+    conf_path = PRIVATE_DIR / "credentials" / "rclone.conf"
+
+    try:
+        effective_dir = _persist_drive_dir_in_config(drive_dir_in)
+    except ValueError as exc:
+        return {"ok": False, "msg": str(exc)}
+
+    final_conf = ""
+    if raw_conf:
+        if len(raw_conf) > 32768:
+            return {"ok": False, "msg": "rclone.conf 内容过大（上限 32KB）"}
+        # 若用户直接把纯 JSON token 贴进了 rclone.conf 框，智能自动识别为 token_json
+        if raw_conf.startswith("{") and raw_conf.endswith("}"):
+            token_json_raw = raw_conf
+        else:
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read_string(raw_conf)
+            except configparser.Error as exc:
+                return {"ok": False, "msg": f"rclone.conf 格式解析失败：{str(exc)[:140]}"}
+            target_sec = "gdrive" if "gdrive" in cp else ""
+            if not target_sec:
+                drive_secs = [s for s in cp.sections() if (cp[s].get("type") or "").strip().lower() == "drive"]
+                if len(drive_secs) == 1:
+                    target_sec = drive_secs[0]
+                else:
+                    return {"ok": False, "msg": "rclone.conf 中未找到 [gdrive] 配置段（或唯一的 type = drive 配置段）"}
+            sec = cp[target_sec]
+            raw_tok = (sec.get("token") or "").strip()
+            if not raw_tok:
+                return {"ok": False, "msg": f"[{target_sec}] 中缺少 token 字段"}
+            try:
+                tok_obj = json.loads(raw_tok)
+                if not isinstance(tok_obj, dict) or not (tok_obj.get("access_token") or tok_obj.get("refresh_token")):
+                    raise ValueError("token 缺少 access_token/refresh_token")
+            except Exception as exc:
+                return {"ok": False, "msg": f"rclone.conf 的 token JSON 格式无效：{exc}"}
+            extra = {}
+            for k in _RCLONE_SAFE_DRIVE_KEYS:
+                if k in sec and str(sec.get(k) or "").strip():
+                    extra[k] = str(sec.get(k)).strip()
+            try:
+                final_conf = _build_rclone_gdrive_conf(
+                    tok_obj,
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    extra_fields=extra,
+                )
+            except ValueError as exc:
+                return {"ok": False, "msg": str(exc)}
+
+    if not final_conf and token_json_raw:
+        try:
+            tok_obj = json.loads(token_json_raw)
+            if not isinstance(tok_obj, dict) or not (tok_obj.get("access_token") or tok_obj.get("refresh_token")):
+                raise ValueError("JSON 中缺少 access_token 或 refresh_token")
+            final_conf = _build_rclone_gdrive_conf(tok_obj, client_id=client_id, client_secret=client_secret)
+        except Exception as exc:
+            return {"ok": False, "msg": f"Token JSON 格式无效（请粘贴 rclone authorize 输出的大括号 JSON）：{exc}"}
+
+    if final_conf:
+        _write_private_file_0600(conf_path, final_conf)
+    elif not conf_path.is_file():
+        return {"ok": False, "msg": "请粘贴 rclone.conf 原文、上传文件或粘贴 Token JSON"}
+
+    # 无论更新凭据还是仅修改云盘目录名，均清空旧磁盘快照防止串显旧目录模型
+    try:
+        model_catalog._drive_snapshot_file(PRIVATE_DIR).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    _reset_drive_cache_state()
+    scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=True)
+    _append_window_log(f"已通过网页配置中心更新 Google Drive 配置（目录 gdrive:{effective_dir}）")
+    if scan.get("available") and not scan.get("stale"):
+        w_cnt = sum(1 for f in (scan.get("files") or []) if f.get("kind") == "weight")
+        free_txt = (scan.get("quota") or {}).get("free_text") or ""
+        msg = f"Google Drive 连接成功！目录 {effective_dir} 扫描到 {w_cnt} 个模型权重" + (f"（云盘剩余 {free_txt}）" if free_txt else "")
+        return {"ok": True, "saved": True, "verified": True, "msg": msg, "drive": scan}
+    return {
+        "ok": False,
+        "saved": True,
+        "verified": False,
+        "msg": f"配置已保存，但实时连接测试未通过：{scan.get('error') or '请核对凭据或网络'}",
+        "drive": scan,
+    }
+
+
+def setup_drive_oauth_start(data, callback_url):
+    """基于用户自建 Google OAuth Client 生成标准 PKCE 授权链接（支持本机自动回调或粘贴授权码）。"""
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    drive_dir_in = data.get("drive_dir")
+    if not client_id or not client_secret:
+        return {"ok": False, "msg": "请同时填写 Google OAuth Client ID 与 Client Secret"}
+    if any(ch in client_id or ch in client_secret for ch in ("\r", "\n", " ")):
+        return {"ok": False, "msg": "Client ID 或 Client Secret 格式无效"}
+
+    try:
+        effective_dir = _persist_drive_dir_in_config(drive_dir_in)
+    except ValueError as exc:
+        return {"ok": False, "msg": str(exc)}
+
+    state_id = secrets.token_urlsafe(20)
+    code_verifier = secrets.token_urlsafe(48)
+    challenge_bytes = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    code_challenge = base64.urlsafe_b64encode(challenge_bytes).decode("ascii").rstrip("=")
+    # 强制使用服务端计算的控制台回调 URL，拒绝客户端任意 redirect_uri 注入
+    redirect_uri = str(callback_url or "http://127.0.0.1:18888/api/setup/drive/oauth/callback").strip()
+    parsed_cb = urllib.parse.urlparse(redirect_uri)
+    if parsed_cb.scheme not in ("http", "https") or not parsed_cb.netloc or _has_control_or_newline(redirect_uri):
+        return {"ok": False, "msg": "无效的 OAuth 回调地址"}
+
+    params = urllib.parse.urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/drive",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state_id,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    })
+    auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
+    with _OAUTH_FLOWS_LOCK:
+        _prune_oauth_flows(_DRIVE_OAUTH_FLOWS)
+        _DRIVE_OAUTH_FLOWS[state_id] = {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+            "drive_dir": effective_dir,
+            "created": time.monotonic(),
+            "done": False,
+        }
+    return {
+        "ok": True,
+        "state": state_id,
+        "auth_url": auth_url,
+        "redirect_uri": redirect_uri,
+        "msg": "请打开下方 Google 授权链接同意访问 Drive；本机访问将自动完成回调，远程访问可把跳转后的完整地址栏粘贴到下方",
+    }
+
+
+def setup_drive_oauth_exchange(state_id, raw_code):
+    """用 Google OAuth 授权码换取 Drive Token 并自动生成 [gdrive] rclone.conf。"""
+    sid = str(state_id or "").strip()
+    code = _extract_oauth_code(raw_code)
+    if not sid:
+        return {"ok": False, "msg": "缺少授权 state，请重新生成 Drive 授权链接"}
+    if not code:
+        return {"ok": False, "msg": "请粘贴 Google 回调地址栏或授权码"}
+
+    with _OAUTH_FLOWS_LOCK:
+        _prune_oauth_flows(_DRIVE_OAUTH_FLOWS)
+        entry = _DRIVE_OAUTH_FLOWS.get(sid)
+        if not entry:
+            return {"ok": False, "msg": "Drive 授权会话已过期（超过 10 分钟），请重新生成授权链接"}
+        if entry.get("done"):
+            return {"ok": True, "msg": "该 Drive 授权已完成，无需重复提交"}
+        if entry.get("in_flight"):
+            return {"ok": False, "msg": "Drive 授权正在处理中，请勿重复提交"}
+        entry["in_flight"] = True
+
+    form_data = urllib.parse.urlencode({
+        "client_id": entry["client_id"],
+        "client_secret": entry["client_secret"],
+        "code": code,
+        "code_verifier": entry["code_verifier"],
+        "grant_type": "authorization_code",
+        "redirect_uri": entry["redirect_uri"],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=form_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            tok_resp = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except urllib.error.HTTPError as exc:
+        with _OAUTH_FLOWS_LOCK:
+            if sid in _DRIVE_OAUTH_FLOWS:
+                _DRIVE_OAUTH_FLOWS[sid]["in_flight"] = False
+        err_body = exc.read().decode("utf-8", errors="ignore")[:200]
+        return {"ok": False, "msg": f"Google Token 换取失败（HTTP {exc.code}）：{redact_secrets(err_body)}"}
+    except Exception as exc:
+        with _OAUTH_FLOWS_LOCK:
+            if sid in _DRIVE_OAUTH_FLOWS:
+                _DRIVE_OAUTH_FLOWS[sid]["in_flight"] = False
+        return {"ok": False, "msg": f"连接 Google OAuth 失败：{type(exc).__name__}"}
+
+    access_token = str(tok_resp.get("access_token") or "").strip()
+    refresh_token = str(tok_resp.get("refresh_token") or "").strip()
+    if not access_token:
+        with _OAUTH_FLOWS_LOCK:
+            if sid in _DRIVE_OAUTH_FLOWS:
+                _DRIVE_OAUTH_FLOWS[sid]["in_flight"] = False
+        return {"ok": False, "msg": "Google 未返回有效 access_token，请重试"}
+    expires_in = clamp_int(tok_resp.get("expires_in"), 60, 86400, 3599)
+    expiry_iso = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rclone_tok = {
+        "access_token": access_token,
+        "token_type": str(tok_resp.get("token_type") or "Bearer"),
+        "refresh_token": refresh_token,
+        "expiry": expiry_iso,
+    }
+    conf_text = _build_rclone_gdrive_conf(
+        rclone_tok,
+        client_id=entry["client_id"],
+        client_secret=entry["client_secret"],
+    )
+    _write_private_file_0600(PRIVATE_DIR / "credentials" / "rclone.conf", conf_text)
+    try:
+        model_catalog._drive_snapshot_file(PRIVATE_DIR).unlink(missing_ok=True)
+    except OSError:
+        pass
+    with _OAUTH_FLOWS_LOCK:
+        if sid in _DRIVE_OAUTH_FLOWS:
+            _DRIVE_OAUTH_FLOWS[sid]["done"] = True
+            _DRIVE_OAUTH_FLOWS.pop(sid, None)
+
+    _reset_drive_cache_state()
+    scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=True)
+    _append_window_log(f"已通过网页 OAuth 完成 Google Drive 绑定（目录 gdrive:{entry['drive_dir']}）")
+    if scan.get("available") and not scan.get("stale"):
+        w_cnt = sum(1 for f in (scan.get("files") or []) if f.get("kind") == "weight")
+        free_txt = (scan.get("quota") or {}).get("free_text") or ""
+        msg = f"Google Drive 网页授权成功！目录 {entry['drive_dir']} 发现 {w_cnt} 个模型权重" + (f"（剩 {free_txt}）" if free_txt else "")
+        return {"ok": True, "saved": True, "verified": True, "msg": msg, "drive": scan}
+    return {
+        "ok": False,
+        "saved": True,
+        "verified": False,
+        "msg": f"Drive OAuth 凭据已保存，但实时扫描测试未通过：{scan.get('error') or '请点击刷新重试'}",
+        "drive": scan,
+    }
+
+
+def setup_drive_clear():
+    """解绑 Google Drive：移除本地 rclone.conf 与磁盘快照，恢复干净未连接态。"""
+    conf_path = PRIVATE_DIR / "credentials" / "rclone.conf"
+    snap_path = model_catalog._drive_snapshot_file(PRIVATE_DIR)
+    for p in (conf_path, snap_path):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _reset_drive_cache_state()
+    _append_window_log("已通过网页配置中心解绑 Google Drive 云盘配置")
+    return {"ok": True, "msg": "已解绑 Google Drive 云盘配置并清空本地缓存"}
+
+
+def setup_vps_save(data, request_host=""):
+    """网页配置对话访问入口（免 VPS 本机直连转发 vs VPS + FRP 公网固定域名）。"""
+    mode = str(data.get("mode") or "local").strip().lower()
+    if mode not in ("local", "vps"):
+        return {"ok": False, "msg": "访问模式仅支持 local 或 vps"}
+
+    env_path = PRIVATE_DIR / "credentials" / "ninfer.env"
+    kv = read_env_kv(env_path)
+    local_port = clamp_int(data.get("local_port", kv.get("LOCAL_FORWARD_PORT") or 18080), 1024, 65535, 18080)
+    kv["LOCAL_FORWARD_PORT"] = str(local_port)
+
+    api_token = str(data.get("api_token") or "").strip()
+    if api_token:
+        if not _is_safe_env_secret(api_token):
+            return {"ok": False, "msg": "API_TOKEN 含非法字符（禁止空格、引号、$、`、\\ 或换行）"}
+        kv["API_TOKEN"] = api_token
+
+    if mode == "local":
+        for k in ("VPS_HOST", "FRP_TOKEN", "LLM_SUBDOMAIN"):
+            kv.pop(k, None)
+    else:
+        vps_host = str(data.get("vps_host") or "").strip()
+        llm_subdomain = str(data.get("llm_subdomain") or "").strip()
+        frp_token = str(data.get("frp_token") or "").strip() or (kv.get("FRP_TOKEN") or "").strip()
+        if not _is_safe_host_or_ip(vps_host, allow_private_ip=True):
+            return {"ok": False, "msg": "VPS_HOST 必须是合法 IP 或域名（禁止路径、端口、空格或 Shell 特殊字符）"}
+        if not _is_safe_host_or_ip(llm_subdomain, allow_private_ip=False):
+            return {"ok": False, "msg": "LLM_SUBDOMAIN 必须是合法公网域名或公网 IP（禁止路径、空格或内网地址）"}
+        if not _is_safe_env_secret(frp_token):
+            return {"ok": False, "msg": "FRP_TOKEN 必填且不能包含空格、引号、$、`、\\ 或换行"}
+        kv["VPS_HOST"] = vps_host
+        kv["LLM_SUBDOMAIN"] = llm_subdomain
+        kv["FRP_TOKEN"] = frp_token
+
+    # 使用 bash 单引号写盘并严格校验键名与值，彻底杜绝 . "$ENV_FILE" 时的命令替换注入
+    lines = ["# 由 Colab GPU 控制台网页配置中心生成（0600 权限）"]
+    for k in sorted(kv.keys()):
+        if not _ENV_KEY_RE.match(str(k)):
+            continue
+        v = str(kv[k]).strip()
+        if "'" in v or _has_control_or_newline(v):
+            return {"ok": False, "msg": f"环境变量 {k} 包含非法单引号或换行符"}
+        lines.append(f"{k}='{v}'")
+    _write_private_file_0600(env_path, "\n".join(lines) + "\n")
+
+    vps_res = get_vps_tunnel_status(force=True)
+    health_res = get_public_health(force=True)
+    ep = resolve_endpoint_info(request_host=request_host)
+    _append_window_log(f"已更新对话访问入口模式为 {ep['access_label']}（{ep['base_url']}）")
+    return {
+        "ok": True,
+        "msg": f"已保存为【{ep['access_label']}】模式：{ep['base_url']}/v1",
+        "endpoint": ep,
+        "vps_tunnel": vps_res,
+        "public_health": health_res,
+    }
+
+
 class ConsoleHandler(http.server.BaseHTTPRequestHandler):
     """严格白名单路由处理器：绝不向 HTTP 暴露磁盘静态目录。"""
 
+    protocol_version = "HTTP/1.1"
     server_version = f"ColabGpuConsole/{APP_VERSION}"
+
+    def setup(self):
+        super().setup()
+        # HTTP/1.1 持久连接空闲超时，避免空闲 Keep-Alive 占住工作线程
+        try:
+            self.request.settimeout(15.0)
+        except OSError:
+            pass
 
     def log_message(self, format, *args):
         # 减少高频 /api/status 轮询刷屏，只记录错误与写操作
@@ -2766,17 +4108,113 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
 
-    def send_json(self, data, status=200):
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    def _trust_proxy_headers(self):
+        if (os.environ.get("COLAB_TRUST_PROXY_HEADERS") or "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+        peer_ip = ""
+        try:
+            peer_ip = str(self.client_address[0] or "").strip()
+        except Exception:
+            peer_ip = ""
+        return peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _get_request_host(self):
+        if self._trust_proxy_headers():
+            fwd = (self.headers.get("X-Forwarded-Host") or "").strip()
+            if fwd:
+                return fwd
+        return (self.headers.get("Host") or "").strip()
+
+    def _get_request_origin(self):
+        proto = "http"
+        if self._trust_proxy_headers():
+            raw_p = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            if raw_p in ("http", "https"):
+                proto = raw_p
+        host_hdr = self._get_request_host().split(",", 1)[0].strip()
+        if not host_hdr or any(ch in host_hdr for ch in ("\r", "\n", "/", "\\", " ", "@")):
+            host_hdr = f"127.0.0.1:{PORT}"
+        return f"{proto}://{host_hdr}"
+
+    def _client_accepts_gzip(self):
+        ae = (self.headers.get("Accept-Encoding") or "").lower()
+        for part in ae.split(","):
+            seg = part.strip()
+            if not seg:
+                continue
+            enc, _, params = seg.partition(";")
+            if enc.strip() != "gzip":
+                continue
+            q_val = 1.0
+            for p in params.split(";"):
+                k, _, v = p.strip().partition("=")
+                if k.strip() == "q":
+                    try:
+                        q_val = float(v.strip())
+                    except ValueError:
+                        q_val = 0.0
+            return q_val > 0.0
+        return False
+
+    def _etag_matches(self, etag):
+        if not etag:
+            return False
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if not inm:
+            return False
+        if inm == "*":
+            return True
+        norm = etag.removeprefix("W/").strip()
+        for part in inm.split(","):
+            if part.strip().removeprefix("W/").strip() == norm:
+                return True
+        return False
+
+    def _send_encoded_bytes(self, raw_bytes, content_type, status=200, cache_control="no-store", etag=None, gzip_bytes=None, extra_headers=None, close_conn=False):
+        if status == 200 and etag and self._etag_matches(etag):
+            self.send_response(304)
+            self.send_security_headers()
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if close_conn:
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        use_gzip = self._client_accepts_gzip() and (gzip_bytes is not None or len(raw_bytes) >= GZIP_MIN_BYTES)
+        body = (gzip_bytes if gzip_bytes is not None else gzip.compress(raw_bytes, compresslevel=5)) if use_gzip else raw_bytes
         self.send_response(status)
         self.send_security_headers()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", cache_control)
+        if etag:
+            self.send_header("ETag", etag)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        if close_conn:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        if extra_headers:
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(raw)
+        self.wfile.write(body)
 
-    def check_console_auth(self):
+    def send_json(self, data, status=200, etag=None, cache_control="no-store", close_conn=False):
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send_encoded_bytes(
+            raw,
+            "application/json; charset=utf-8",
+            status=status,
+            cache_control=cache_control,
+            etag=etag,
+            close_conn=close_conn,
+        )
+
+    def check_console_auth(self, close_on_fail=False):
         """可选控制台访问令牌校验（仅当设置 COLAB_CONSOLE_AUTH_TOKEN 时启用）。"""
         expected = (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN or "").strip()
         if not expected:
@@ -2796,22 +4234,30 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     break
         if candidate and hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
             return True
-        self.send_json({"ok": False, "msg": "未授权：请提供有效的控制台访问令牌（COLAB_CONSOLE_AUTH_TOKEN）"}, status=401)
+        self.send_json(
+            {"ok": False, "msg": "未授权：请提供有效的控制台访问令牌（COLAB_CONSOLE_AUTH_TOKEN）"},
+            status=401,
+            close_conn=close_on_fail,
+        )
         return False
 
     def validate_write_request(self):
-        """写接口鉴权、CSRF 与内容类型防护。"""
-        if not self.check_console_auth():
+        """写接口鉴权、CSRF 与内容类型防护；提前拒绝时关闭持久连接防止未消费请求体串包。"""
+        if not self.check_console_auth(close_on_fail=True):
             return False
         ctype = (self.headers.get("Content-Type") or "").lower()
         if not ctype.startswith("application/json"):
-            self.send_json({"ok": False, "msg": "写请求必须使用 application/json"}, status=415)
+            self.send_json({"ok": False, "msg": "写请求必须使用 application/json"}, status=415, close_conn=True)
             return False
 
-        host_header = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+        host_header = _extract_display_host(self.headers.get("Host") or "").strip("[]").lower()
         allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
         if host_header:
             allowed_hosts.add(host_header)
+        if self._trust_proxy_headers():
+            fwd_host = _extract_display_host(self.headers.get("X-Forwarded-Host") or "").strip("[]").lower()
+            if fwd_host:
+                allowed_hosts.add(fwd_host)
 
         for hdr_name in ("Origin", "Referer"):
             val = (self.headers.get(hdr_name) or "").strip()
@@ -2820,7 +4266,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             parsed = urllib.parse.urlparse(val)
             origin_host = (parsed.hostname or "").lower()
             if origin_host not in allowed_hosts:
-                self.send_json({"ok": False, "msg": f"拒绝跨站写请求（{hdr_name} 校验未通过）"}, status=403)
+                self.send_json({"ok": False, "msg": f"拒绝跨站写请求（{hdr_name} 校验未通过）"}, status=403, close_conn=True)
                 return False
         return True
 
@@ -2830,24 +4276,58 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html", "/console"):
             target_html = ROOT / "web" / "index.html"
-            if not target_html.exists():
+            sig = _file_sig(target_html)
+            if sig is None:
                 self.send_json({"ok": False, "msg": "找不到前端页面 web/index.html"}, status=500)
                 return
-            body = target_html.read_bytes()
-            self.send_response(200)
-            self.send_security_headers()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            html_key = (str(target_html), sig)
+            with _FILE_CACHE_LOCK:
+                if _HTML_ASSET_CACHE["key"] == html_key:
+                    raw_html = _HTML_ASSET_CACHE["raw"]
+                    gz_html = _HTML_ASSET_CACHE["gzip"]
+                    etag_html = _HTML_ASSET_CACHE["etag"]
+                else:
+                    raw_html = None
+            if raw_html is None:
+                try:
+                    raw_html = target_html.read_bytes()
+                except OSError:
+                    self.send_json({"ok": False, "msg": "读取前端页面 web/index.html 失败"}, status=500)
+                    return
+                gz_html = gzip.compress(raw_html, compresslevel=6)
+                etag_html = f'"{hashlib.sha256(raw_html).hexdigest()[:16]}"'
+                with _FILE_CACHE_LOCK:
+                    _HTML_ASSET_CACHE.update({
+                        "key": html_key,
+                        "raw": raw_html,
+                        "gzip": gz_html,
+                        "etag": etag_html,
+                    })
+            # 使用 no-cache + ETag：浏览器每次刷新向本地服务端校验，未改直接 304 秒开，改过立刻更新
+            self._send_encoded_bytes(
+                raw_html,
+                "text/html; charset=utf-8",
+                status=200,
+                cache_control="no-cache",
+                etag=etag_html,
+                gzip_bytes=gz_html,
+            )
             return
 
         if path == "/healthz":
             self.send_json({"ok": True, "service": "colab-gpu-console", "version": APP_VERSION})
             return
 
+        # Google OAuth 回调不带自定义 Token 头，依靠一次性高熵 state 校验防伪造
+        if path == "/api/setup/drive/oauth/callback":
+            self.handle_api_drive_oauth_callback(url.query)
+            return
+
         if path.startswith("/api/") and not self.check_console_auth():
+            return
+
+        if path == "/api/setup/status":
+            self.send_json(get_setup_status(request_host=self._get_request_host()))
             return
 
         if path == "/api/status":
@@ -2889,14 +4369,22 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if not self.validate_write_request():
             return
 
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.send_json(
+                {"ok": False, "msg": "不支持 Transfer-Encoding 分块请求，请使用 Content-Length"},
+                status=501,
+                close_conn=True,
+            )
+            return
+
         url = urllib.parse.urlparse(self.path)
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
-            self.send_json({"ok": False, "msg": "无效的 Content-Length"}, status=400)
+            self.send_json({"ok": False, "msg": "无效的 Content-Length"}, status=400, close_conn=True)
             return
         if length < 0 or length > MAX_POST_BYTES:
-            self.send_json({"ok": False, "msg": "请求体超出大小限制"}, status=413)
+            self.send_json({"ok": False, "msg": "请求体超出大小限制"}, status=413, close_conn=True)
             return
 
         body = self.rfile.read(length).decode("utf-8", errors="ignore") if length else "{}"
@@ -2915,24 +4403,32 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 cfg.pop("gpuPool", None)
                 if "selectedModel" not in patch:
                     cfg.pop("selectedModel", None)
-            has_custom_model = "selectedModel" in patch
+            has_custom_model = "selectedModel" in patch and patch.get("selectedModel") is not None
             cfg.update(patch)
             try:
                 candidate = normalize_config(cfg)
-                drive_files = model_catalog.scan_drive_files(PRIVATE_DIR, force=False).get("files") or []
+                drive_files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
                 drive_map = {f["name"]: f for f in drive_files}
                 raw_selected = patch.get("selectedModel") if has_custom_model else candidate.get("selectedModel")
-                match = model_catalog.evaluate_strict_match(
-                    raw_selected,
-                    candidate.get("gpuPool"),
-                    drive_files_by_name=drive_map,
-                    strict=True,
-                    verify_remote_hf=has_custom_model,
-                )
+                if raw_selected is not None:
+                    match = model_catalog.evaluate_strict_match(
+                        raw_selected,
+                        candidate.get("gpuPool"),
+                        drive_files_by_name=drive_map,
+                        strict=True,
+                        verify_remote_hf=has_custom_model,
+                    )
+                else:
+                    match = model_catalog.evaluate_strict_match(
+                        None,
+                        candidate.get("gpuPool"),
+                        drive_files_by_name=drive_map,
+                        strict=False,
+                    )
             except ValueError as exc:
                 self.send_json({"ok": False, "msg": str(exc)}, status=400)
                 return
-            if not match["valid"]:
+            if raw_selected is not None and not match["valid"]:
                 self.send_json({
                     "ok": False,
                     "msg": "；".join(match["errors"]),
@@ -2942,6 +4438,47 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             candidate["selectedModel"] = match["model"]
             saved = save_config(candidate)
             self.send_json({"ok": True, "msg": "策略配置已成功持久化", "config": saved, "match": match})
+            return
+
+        if url.path == "/api/setup/colab/start":
+            res = setup_colab_start()
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/setup/colab/finish":
+            res = setup_colab_finish(data.get("flow_id"), data.get("code"))
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/setup/colab/logout":
+            res = setup_colab_logout()
+            self.send_json(res)
+            return
+
+        if url.path == "/api/setup/drive/save":
+            res = setup_drive_save(data)
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/setup/drive/oauth/start":
+            cb_url = f"{self._get_request_origin()}/api/setup/drive/oauth/callback"
+            res = setup_drive_oauth_start(data, cb_url)
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/setup/drive/oauth/finish":
+            res = setup_drive_oauth_exchange(data.get("state"), data.get("code"))
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/setup/drive/clear":
+            res = setup_drive_clear()
+            self.send_json(res)
+            return
+
+        if url.path == "/api/setup/vps/save":
+            res = setup_vps_save(data, request_host=self._get_request_host())
+            self.send_json(res, status=200 if res.get("ok") else 400)
             return
 
         if url.path == "/api/match-preview":
@@ -3036,7 +4573,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 vps_now = get_vps_tunnel_status(force=False)
                 auth_now = get_auth_health(session_info, usage_now)
                 preflight = evaluate_preflight_gate(
-                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info()
+                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info(request_host=self._get_request_host())
                 )
                 if not preflight["ready"]:
                     self.send_json(
@@ -3114,7 +4651,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 vps_now = get_vps_tunnel_status(force=False)
                 auth_now = get_auth_health(cloud_now, usage_now)
                 preflight = evaluate_preflight_gate(
-                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info()
+                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info(request_host=self._get_request_host())
                 )
                 if not preflight["ready"]:
                     self.send_json(
@@ -3324,6 +4861,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                             self.send_json({"ok": False, "msg": f"缺少部署脚本 deploy-{slug}.sh"})
                             return
                     env = os.environ.copy()
+                    env["DRIVE_MODELS_DIR"] = model_catalog._drive_models_dir(PRIVATE_DIR)
                     env["NINFER_SESSION"] = sess_name
                     env["NINFER_GPU_ID"] = slug
                     if spec_path_env:
@@ -3420,10 +4958,43 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_json({"ok": False, "msg": f"未知操作: {action}"})
 
+    def handle_api_drive_oauth_callback(self, query):
+        """本机浏览器 Google Drive OAuth 回调：验证 state 后自动落盘并展示简洁中文结果页。"""
+        parsed = urllib.parse.parse_qs(query)
+        err = (parsed.get("error", [""])[0] or "").strip()
+        state_id = (parsed.get("state", [""])[0] or "").strip()
+        code = (parsed.get("code", [""])[0] or "").strip()
+        if err:
+            ok, msg = False, f"Google 授权已取消或被拒绝（{err}）"
+        else:
+            res = setup_drive_oauth_exchange(state_id, code)
+            ok, msg = bool(res.get("ok")), str(res.get("msg") or "")
+        safe_msg = (
+            msg.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+        title = "Google Drive 授权成功" if ok else "Google Drive 授权未完成"
+        badge_bg = "#16a34a" if ok else "#dc2626"
+        html_body = (
+            "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            f"<title>{title}</title>"
+            "<style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}"
+            ".card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px 32px;max-width:460px;box-shadow:0 20px 50px rgba(0,0,0,.35);}"
+            f".badge{{display:inline-block;background:{badge_bg};color:#fff;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;margin-bottom:12px;}}"
+            "h1{font-size:18px;margin:0 0 10px;}p{font-size:14px;line-height:1.6;color:#cbd5e1;margin:0 0 18px;}"
+            "button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer;}</style></head>"
+            f"<body><div class='card'><div class='badge'>{'✓ 已完成' if ok else '✗ 失败'}</div>"
+            f"<h1>{title}</h1><p>{safe_msg}</p>"
+            "<button onclick='window.close()'>关闭本页并返回控制台</button></div></body></html>"
+        ).encode("utf-8")
+        self._send_encoded_bytes(html_body, "text/html; charset=utf-8", status=200 if ok else 400, cache_control="no-store")
+
     def handle_api_catalog(self, query):
         parsed = urllib.parse.parse_qs(query)
         force = (parsed.get("force", ["0"])[0] or "0") == "1"
-        drive = model_catalog.build_drive_models_catalog(PRIVATE_DIR, force=force)
+        drive = _build_drive_catalog(force=force, nonblocking=not force)
         cfg = load_config()
         match = model_catalog.evaluate_strict_match(
             cfg.get("selectedModel"),
@@ -3440,6 +5011,8 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "drive": {
                 "available": drive["available"],
                 "stale": bool(drive.get("stale")),
+                "refreshing": bool(drive.get("refreshing")),
+                "drive_dir": drive.get("drive_dir") or model_catalog._drive_models_dir(PRIVATE_DIR),
                 "checked_at": drive["checked_at"],
                 "error": drive["error"],
                 "quota": drive.get("quota") or {"known": False},
@@ -3454,11 +5027,12 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
     def handle_api_drive_models(self, query):
         parsed = urllib.parse.parse_qs(query)
         force = (parsed.get("force", ["0"])[0] or "0") == "1"
-        drive = model_catalog.build_drive_models_catalog(PRIVATE_DIR, force=force)
+        drive = _build_drive_catalog(force=force, nonblocking=not force)
         self.send_json({
             "ok": True,
             "available": drive["available"],
             "stale": bool(drive.get("stale")),
+            "refreshing": bool(drive.get("refreshing")),
             "checked_at": drive["checked_at"],
             "error": drive["error"],
             "quota": drive.get("quota") or {"known": False},
@@ -3472,7 +5046,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         q = (parsed.get("q", [""])[0] or "").strip()
         fmt = (parsed.get("format", ["all"])[0] or "all").lower()
         limit = clamp_int((parsed.get("limit") or [15])[0], 1, 30, 15)
-        drive_files = model_catalog.scan_drive_files(PRIVATE_DIR, force=False).get("files") or []
+        drive_files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
         drive_map = {f["name"]: f for f in drive_files}
         res = model_catalog.search_hf_models(q, fmt=fmt, limit=limit, drive_files_by_name=drive_map)
         self.send_json(res)
@@ -3480,14 +5054,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
     def handle_api_hf_files(self, query):
         parsed = urllib.parse.parse_qs(query)
         repo = (parsed.get("repo", [""])[0] or "").strip()
-        drive_files = model_catalog.scan_drive_files(PRIVATE_DIR, force=False).get("files") or []
+        drive_files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
         drive_map = {f["name"]: f for f in drive_files}
         res = model_catalog.list_hf_model_files(repo, drive_files_by_name=drive_map)
         self.send_json(res)
 
     def handle_api_match_preview(self, data):
         cfg = load_config()
-        drive = model_catalog.build_drive_models_catalog(PRIVATE_DIR, force=False)
+        drive = _build_drive_catalog(force=False, nonblocking=True)
         selected_model = data.get("selectedModel") if isinstance(data.get("selectedModel"), dict) else cfg.get("selectedModel")
         gpu_pool = data.get("gpuPool") if isinstance(data.get("gpuPool"), list) else cfg.get("gpuPool")
         try:
@@ -3495,7 +5069,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 selected_model,
                 gpu_pool,
                 drive_files_by_name=drive["files_by_name"],
-                strict=True,
+                strict=selected_model is not None,
             )
         except ValueError as exc:
             self.send_json({"ok": False, "msg": str(exc)}, status=400)
@@ -3641,7 +5215,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         vps_tunnel = probes["vps_tunnel"]
         drive_cache = get_drive_cache_status()
         auth_health = get_auth_health(cloud, usage)
-        endpoint_info = resolve_endpoint_info()
+        endpoint_info = resolve_endpoint_info(request_host=self._get_request_host())
         # 仅当存在受控在线机器且确实正在部署或公网已就绪时才解析部署子阶段，严防回退排队(无机器)或孤儿态串显旧部署日志
         is_only_orphan = has_orphan_machine and not managed_items
         deploy_min_mtime = (
@@ -3740,9 +5314,9 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             status_by_slug=acquire_status_map,
         )
 
-        # 使用缓存中的 Drive 索引（绝不阻塞 2.5s 轮询）计算当前严格匹配快照
-        with model_catalog.DRIVE_INDEX_LOCK:
-            cached_drive_files = list(model_catalog.DRIVE_INDEX_CACHE.get("files") or [])
+        # 使用非阻塞 Drive 缓存快照（绝不阻塞 2.5s 轮询，彻底消除 rclone 60s 全局锁卡顿）
+        drive_scan_now = _get_drive_scan(force=False, nonblocking=True)
+        cached_drive_files = list(drive_scan_now.get("files") or [])
         cached_drive_map = {f["name"]: f for f in cached_drive_files}
         model_match = model_catalog.evaluate_strict_match(
             cfg.get("selectedModel"),
@@ -3765,7 +5339,6 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             circuit_msg=acquire_alert.get("msg", ""),
         )
 
-        drive_scan_now = model_catalog.scan_drive_files(PRIVATE_DIR, force=False)
         preflight = evaluate_preflight_gate(
             cfg, auth_health, usage, drive_scan_now, vps_tunnel, model_match, endpoint_info
         )
@@ -3809,6 +5382,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "vps_tunnel": vps_tunnel,
             "drive_cache": drive_cache,
             "drive_quota": drive_scan_now.get("quota") or {"known": False},
+            "drive_refreshing": bool(drive_scan_now.get("refreshing")),
             "auth_health": auth_health,
             "preflight": preflight,
             "gpu_catalog": model_catalog.GPU_CATALOG,
@@ -3816,6 +5390,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "active_plan": active_plan,
             "endpoint": {
                 "base_url": endpoint_info["base_url"],
+                "display_host": endpoint_info["display_host"],
                 "model_id": effective_model_id,
                 "env_ready": endpoint_info["env_ready"],
                 "access_mode": endpoint_info["access_mode"],
@@ -3900,12 +5475,9 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         per_file_bytes = 2 * 1024 * 1024 if (full_mode or download) else max(262144, min(2 * 1024 * 1024, limit * 512))
         per_file_lines = 5000 if (full_mode or download) else max(limit, 500)
 
-        raw_entries = []
-        matched_files = []
-        any_truncated = False
-        ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s*(.*)$")
-
-        for file_idx, (src_name, lf, origin, session_tag) in enumerate(log_specs):
+        filtered_specs = []
+        file_sigs = []
+        for src_name, lf, origin, session_tag in log_specs:
             if source_filter != "all":
                 if source_filter == "host":
                     if origin != "host":
@@ -3914,9 +5486,45 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     continue
             if session_filter and session_tag != session_filter:
                 continue
+            sig = _file_sig(lf)
+            if sig is None:
+                continue
+            filtered_specs.append((src_name, lf, origin, session_tag, sig))
+            file_sigs.append((str(lf), sig[0], sig[1]))
+
+        # 非下载查询：按全部匹配日志文件指纹 + 参数生成强 ETag 与字节缓存，日志未增长直接 304 秒返
+        logs_etag = None
+        logs_cache_key = None
+        if not download:
+            logs_cache_key = (tuple(file_sigs), source_filter, level_filter, session_filter, limit, full_mode, raw_mode)
+            fp_src = json.dumps(logs_cache_key, separators=(",", ":")).encode("utf-8")
+            logs_etag = f'"{hashlib.sha256(fp_src).hexdigest()[:16]}"'
+            if self._etag_matches(logs_etag):
+                self._send_encoded_bytes(b"", "application/json; charset=utf-8", status=200, cache_control="no-cache", etag=logs_etag)
+                return
+            with _FILE_CACHE_LOCK:
+                cached_resp = _API_LOGS_CACHE.get(logs_cache_key)
+            if cached_resp is not None:
+                raw_bytes, gz_bytes = cached_resp
+                self._send_encoded_bytes(
+                    raw_bytes,
+                    "application/json; charset=utf-8",
+                    status=200,
+                    cache_control="no-cache",
+                    etag=logs_etag,
+                    gzip_bytes=gz_bytes,
+                )
+                return
+
+        raw_entries = []
+        matched_files = []
+        any_truncated = False
+        ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s*(.*)$")
+
+        for file_idx, (src_name, lf, origin, session_tag, sig) in enumerate(filtered_specs):
             try:
                 try:
-                    mtime = datetime.fromtimestamp(lf.stat().st_mtime)
+                    mtime = datetime.fromtimestamp(sig[0] / 1e9)
                     mtime_full = mtime.strftime("%Y-%m-%d %H:%M:%S")
                     mtime_short = mtime.strftime("%H:%M:%S")
                 except OSError:
@@ -3977,17 +5585,22 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 for e in sliced
             ) + "\n"
             body = text_out.encode("utf-8")
-            self.send_response(200)
-            self.send_security_headers()
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="colab-gpu-console-logs-{datetime.now().strftime("%Y%m%d-%H%M%S")}.log"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_encoded_bytes(
+                body,
+                "text/plain; charset=utf-8",
+                status=200,
+                cache_control="no-store",
+                extra_headers=[
+                    ("Content-Disposition", f'attachment; filename="colab-gpu-console-logs-{datetime.now().strftime("%Y%m%d-%H%M%S")}.log"'),
+                ],
+            )
             return
 
-        items = [
-            {
+        items = []
+        for full_ts, _, _, short_ts, tag, src_name, rendered_text, raw, session_tag, fname, origin in sliced:
+            safe_text = redact_secrets(rendered_text)
+            safe_raw = safe_text if raw == rendered_text else redact_secrets(raw)
+            items.append({
                 "time": short_ts,
                 "full_time": full_ts,
                 "tag": tag,
@@ -3997,12 +5610,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 "session": session_tag,
                 "file": fname,
                 "origin": origin,
-                "text": redact_secrets(rendered_text),
-                "raw": redact_secrets(raw),
-            }
-            for full_ts, _, _, short_ts, tag, src_name, rendered_text, raw, session_tag, fname, origin in sliced
-        ]
-        self.send_json({
+                "text": safe_text,
+                "raw": safe_raw,
+            })
+        payload_bytes = json.dumps({
             "ok": True,
             "total": len(items),
             "total_matched": total_matched,
@@ -4010,7 +5621,20 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "limit": limit,
             "files": matched_files,
             "logs": items,
-        })
+        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(payload_bytes, compresslevel=5) if len(payload_bytes) >= GZIP_MIN_BYTES else None
+        with _FILE_CACHE_LOCK:
+            if len(_API_LOGS_CACHE) > 24:
+                _API_LOGS_CACHE.clear()
+            _API_LOGS_CACHE[logs_cache_key] = (payload_bytes, gz_bytes)
+        self._send_encoded_bytes(
+            payload_bytes,
+            "application/json; charset=utf-8",
+            status=200,
+            cache_control="no-cache",
+            etag=logs_etag,
+            gzip_bytes=gz_bytes,
+        )
 
     def detect_tag(self, text):
         t = text.upper()
@@ -4047,9 +5671,32 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         return "INFO"
 
 
-class ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
+class ReusableThreadingTCPServer(socketserver.TCPServer):
+    """基于有界常驻线程池的 HTTP 服务器，消除每请求创建/销毁 OS 线程的开销。"""
+
     allow_reuse_address = True
-    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=32):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="http-worker")
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def _handle_request_worker(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request, client_address):
+        self._executor.submit(self._handle_request_worker, request, client_address)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 def ensure_ssh_keypair():

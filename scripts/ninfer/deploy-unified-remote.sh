@@ -45,7 +45,9 @@ fi
 
 ENGINE="$(python3 -c 'import json; print(json.load(open("/content/deploy-spec.json")).get("engine","ninfer"))')"
 AUTO_CACHE="$(python3 -c 'import json; print("true" if json.load(open("/content/deploy-spec.json")).get("auto_cache_drive", True) else "false")')"
-log "开始远端统一部署流程（批次：${DEPLOY_ID}，引擎：${ENGINE}，自动回传 Drive：${AUTO_CACHE}）"
+DRIVE_MODELS_DIR="$(python3 -c 'import json; d = str(json.load(open("/content/deploy-spec.json")).get("drive_models_dir") or "").strip(); print(d if (d and "/" not in d and "\\" not in d and ".." not in d) else "LLM_Models")')"
+export DRIVE_MODELS_DIR
+log "开始远端统一部署流程（批次：${DEPLOY_ID}，引擎：${ENGINE}，自动回传 Drive：${AUTO_CACHE}，云盘目录：${DRIVE_MODELS_DIR}）"
 
 # 1. 基础依赖（curl / git / unzip / zstd；严禁在 Colab 容器内安装 rclone）
 # NInfer 预编译包动态链接 liburing.so.2（及可选 libhwloc），命中云盘预编译缓存时跳过源码编译也必须补齐运行时库
