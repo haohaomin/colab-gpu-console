@@ -1,0 +1,14 @@
+.git
+.gitignore
+.DS_Store
+__pycache__
+*.pyc
+*.pyo
+*.log
+*.pid
+private
+docs
+tests
+acceptance-shots
+.env
+*.env

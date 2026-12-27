@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install system test dependencies (zstd)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+
+      - name: Check Shell scripts syntax (bash -n)
+        run: |
+          for f in colab.sh scripts/ninfer/*.sh; do
+            echo "Checking $f"
+            bash -n "$f"
+          done
+
+      - name: Check Python compilation
+        run: |
+          python3 -m py_compile app/*.py scripts/ninfer/*.py tests/*.py scripts/ninfer/tests/*.py
+
+      - name: Check inline JavaScript syntax in web/index.html
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, tempfile
+          html = pathlib.Path("web/index.html").read_text(encoding="utf-8")
+          blocks = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+          assert blocks, "No <script> block found in web/index.html"
+          for idx, code in enumerate(blocks, 1):
+              if not code.strip():
+                  continue
+              with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as fh:
+                  fh.write(code)
+                  tmp = pathlib.Path(fh.name)
+              res = subprocess.run(["node", "--check", str(tmp)], capture_output=True, text=True)
+              tmp.unlink(missing_ok=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"JS syntax error in script #{idx}:\n{res.stderr}")
+          print(f"Verified {len(blocks)} script blocks successfully")
+          PY
+
+      - name: Run main server & security unit tests
+        run: python3 -B -m unittest discover -s tests -v
+
+      - name: Run ninfer script unit tests
+        run: python3 -B -m unittest discover -s scripts/ninfer/tests -v
+
+  docker-build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Docker image builds cleanly
+        run: docker build -t colab-gpu-console:ci-check .

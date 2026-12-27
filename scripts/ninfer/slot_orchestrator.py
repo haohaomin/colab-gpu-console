@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""Colab 多机并发 / 热备槽位编排器（v6.0）。
+
+由 daily-window.sh _run 在 TARGET_MACHINES >= 2 时调用：
+- 按 target_machines（2~3）派生独立槽位线程，每个槽位独立推进 acquiring -> deploying -> online；
+- 支持同机型多开（如 g4-ninfer + g4-ninfer-2）与兼容混机型补位两用；
+- 所有槽位共享全局 2 次/分钟 rate_limiter.py 防 429；
+- 每个槽位独立维护 acquire_started_at，回收或部署中回退重抢瞬间立刻归零计时并清零连败退避首试；
+- 同机部署非 42 失败最多就地重试 3 次，严禁抛弃在线机重抢造成孤儿泄漏；
+- 若补位槽触发 Google 单号并发上限（TooManyAssignmentsError），仅该槽降频标注 quota_cap，绝不影响已在线节点；
+- 独立 io_lock + 唯一临时文件原子落盘，无多线程写盘竞态；
+- 收到 SIGTERM 或到达截止时间/在线时长上限时，先等待线程退出再并发释放全部活跃槽位并核对退出，零僵尸进程。
+"""
+
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+PRIVATE_DIR = ROOT / "private"
+LOG_DIR = PRIVATE_DIR / "logs"
+WINDOW_LOG = LOG_DIR / "daily-window.log"
+ACQUIRE_LOG = LOG_DIR / "acquire-gpu.log"
+STATUS_FILE = PRIVATE_DIR / "daily-window.status"
+META_FILE = PRIVATE_DIR / "daily-window.meta"
+SLOTS_FILE = PRIVATE_DIR / "cluster-slots.json"
+RATE_STATE = PRIVATE_DIR / ".colab-api-rate.json"
+
+GPU_SPECS = {
+    "g4": ("G4", False),
+    "h100": ("H100", False),
+    "a100": ("A100", True),
+    "a100_std": ("A100", False),
+    "l4": ("L4", False),
+    "t4": ("T4", False),
+}
+
+
+def stamp():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def short_hm():
+    return datetime.now().strftime("%H:%M")
+
+
+def env_int(name, default, low=0, high=10**9):
+    try:
+        v = int(float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        v = default
+    return max(low, min(high, v))
+
+
+def env_bool(name, default=True):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def session_name_for_slot(slug, slot_id):
+    return f"{slug}-ninfer" if slot_id == 1 else f"{slug}-ninfer-{slot_id}"
+
+
+def atomic_write_text(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+class ClusterOrchestrator:
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.io_lock = threading.Lock()
+        self.active_procs = set()
+        self.keepalive_procs = {}  # sess_name -> Popen
+        self.known_sessions = set()  # 所有曾被分配且尚未明确释放的会话，用于兜底释放防泄漏
+        self.all_circuit_open = False
+
+        self.target_machines = env_int("TARGET_MACHINES", 2, 1, 3)
+        raw_pool = os.environ.get("GPU_POOL", "g4")
+        pool = []
+        for item in raw_pool.split(","):
+            s = item.strip().lower()
+            if s == "a100_hm":
+                s = "a100"
+            if s in GPU_SPECS and s not in pool:
+                pool.append(s)
+        self.gpu_pool = pool or ["g4"]
+
+        self.end_epoch = env_int("META_END_EPOCH", 0, 0, 2**31 - 1)
+        self.max_usage_seconds = env_int("META_MAX_USAGE_SECONDS", 0, 0, 86400 * 30)
+        self.retry_wait = env_int("ACQUIRE_INTERVAL", 90, 5, 600)
+        self.max_retry_wait = max(self.retry_wait, env_int("ACQUIRE_MAX_INTERVAL", 600, 30, 1800))
+        self.circuit_breaker = env_int("ACQUIRE_CIRCUIT_BREAKER", 20, 0, 200)
+        self.keepalive_interval = env_int("KEEPALIVE_INTERVAL", 120, 10, 1800)
+        self.keepalive_mode = os.environ.get("KEEPALIVE_MODE", "dual").strip().lower()
+        if self.keepalive_mode not in ("dual", "readonly"):
+            self.keepalive_mode = "dual"
+        self.keepalive_torch_enabled = env_bool("KEEPALIVE_TORCH_ENABLED", True)
+        self.keepalive_torch_interval = env_int("KEEPALIVE_TORCH_INTERVAL", 300, 60, 1800)
+        self.reapply_on_recycle = env_bool("REAPPLY_ON_RECYCLE", True)
+        self.reapply_on_deploy_recycle = env_bool("REAPPLY_ON_DEPLOY_RECYCLE", True)
+        self.assign_backend = os.environ.get("COLAB_ASSIGN_BACKEND", "api").strip().lower()
+        self.rate_limit_max = env_int("COLAB_RATE_LIMIT_MAX_PER_MIN", 2, 1, 20)
+        self.rate_limit_window = env_int("COLAB_RATE_LIMIT_WINDOW", 62, 10, 300)
+
+        now = int(time.time())
+        self.run_started_at = env_int("META_RUN_STARTED_AT", now, 0, 2**31 - 1) or now
+        self.accumulated_usage_seconds = 0
+        self.slots = {}
+        for sid in range(1, self.target_machines + 1):
+            pref_slug = self.gpu_pool[(sid - 1) % len(self.gpu_pool)]
+            self.slots[sid] = {
+                "slot_id": sid,
+                "state": "acquiring",
+                "session": "",
+                "gpu": "",
+                "preferred_gpu": pref_slug,
+                "round": 1,
+                "acquire_started_at": now,
+                "acquired_at": 0,
+                "online_since": 0,
+                "attempts_round": 0,
+                "fail_streak": 0,
+                "next_retry_at": 0,
+                "last_error": "",
+                "quota_cap": False,
+                "deploy_log": str(LOG_DIR / f"deploy-slot-{sid}.log"),
+                "updated_at": stamp(),
+            }
+
+    def log_window(self, msg):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            with self.io_lock:
+                with open(WINDOW_LOG, "a", encoding="utf-8") as f:
+                    f.write(f"{stamp()} {msg}\n")
+        except OSError:
+            pass
+
+    def log_acquire(self, slug, slot_id, msg):
+        """写标准格式供 server.py parse_acquire_log_metrics 与 humanize_log_text 精准解析。"""
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            with self.io_lock:
+                with open(ACQUIRE_LOG, "a", encoding="utf-8") as f:
+                    f.write(f"{stamp()} [{slug}] {msg} [槽位{slot_id}]\n")
+        except OSError:
+            pass
+
+    def current_usage_seconds(self):
+        now = int(time.time())
+        with self.lock:
+            total = self.accumulated_usage_seconds
+            for s in self.slots.values():
+                if s["state"] == "online" and s["online_since"] > 0:
+                    total += max(0, now - s["online_since"])
+            return total
+
+    def window_open(self):
+        if self.stop_event.is_set():
+            return False
+        if self.end_epoch > 0 and int(time.time()) >= self.end_epoch:
+            return False
+        if self.max_usage_seconds > 0 and self.current_usage_seconds() >= self.max_usage_seconds:
+            return False
+        return True
+
+    def write_snapshot(self, stopped_at=0):
+        with self.io_lock:
+            with self.lock:
+                slots_list = [dict(self.slots[k]) for k in sorted(self.slots)]
+                online_slots = [s for s in slots_list if s["state"] == "online"]
+                deploy_slots = [s for s in slots_list if s["state"] == "deploying"]
+                acq_slots = [s for s in slots_list if s["state"] == "acquiring"]
+                earliest_acq = min((s["acquire_started_at"] for s in acq_slots if s["acquire_started_at"] > 0), default=0)
+                earliest_online = min((s["online_since"] for s in online_slots if s["online_since"] > 0), default=0)
+                max_round = max((s["round"] for s in slots_list), default=1)
+                acc_usage = self.accumulated_usage_seconds
+                payload = {
+                    "schema_version": 1,
+                    "target_machines": self.target_machines,
+                    "online_count": len(online_slots),
+                    "deploying_count": len(deploy_slots),
+                    "acquiring_count": len(acq_slots),
+                    "gpu_pool": list(self.gpu_pool),
+                    "updated_at": stamp(),
+                    "slots": slots_list,
+                }
+                if online_slots:
+                    sess_names = ",".join(s["session"] for s in online_slots)
+                    phase_line = f"PHASE {stamp()} 集群在线 {len(online_slots)}/{self.target_machines} ({sess_names}) 服务正常 {short_hm()}"
+                elif deploy_slots:
+                    sess_names = ",".join(s["session"] for s in deploy_slots)
+                    phase_line = f"PHASE {stamp()} 部署 {sess_names} ({len(deploy_slots)}/{self.target_machines}) {short_hm()}"
+                else:
+                    phase_line = f"PHASE {stamp()} 多机抢卡 0/{self.target_machines} {short_hm()}"
+
+            try:
+                atomic_write_text(SLOTS_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
+            except OSError:
+                pass
+            if not self.stop_event.is_set():
+                try:
+                    atomic_write_text(STATUS_FILE, phase_line + "\n")
+                except OSError:
+                    pass
+            try:
+                if META_FILE.is_file():
+                    lines = META_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    kv = {}
+                    order = []
+                    for ln in lines:
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            if k not in kv:
+                                order.append(k)
+                            kv[k] = v
+                    kv["ROUND"] = str(max_round)
+                    if earliest_acq > 0:
+                        kv["ACQUIRE_STARTED_AT"] = str(earliest_acq)
+                    kv["TARGET_MACHINES"] = str(self.target_machines)
+                    kv["ONLINE_SINCE"] = str(earliest_online)
+                    kv["ACCUMULATED_USAGE_SECONDS"] = str(acc_usage)
+                    if stopped_at > 0:
+                        kv["RUN_STOPPED_AT"] = str(stopped_at)
+                    for k in ("ROUND", "ACQUIRE_STARTED_AT", "TARGET_MACHINES", "ONLINE_SINCE", "ACCUMULATED_USAGE_SECONDS", "RUN_STOPPED_AT"):
+                        if k in kv and k not in order:
+                            order.append(k)
+                    atomic_write_text(META_FILE, "\n".join(f"{k}={kv[k]}" for k in order) + "\n")
+            except OSError:
+                pass
+
+    def _run_cancellable(self, cmd, env=None, timeout=120, log_file=None):
+        stdout_target = subprocess.PIPE
+        stderr_target = subprocess.STDOUT
+        fh = None
+        proc = None
+        if log_file is not None:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            fh = open(log_file, "a", encoding="utf-8")
+            stdout_target = fh
+            stderr_target = subprocess.STDOUT
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                text=True,
+                start_new_session=True,
+            )
+            with self.lock:
+                self.active_procs.add(proc)
+            deadline = time.monotonic() + timeout
+            out = ""
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    if fh is None and proc.stdout:
+                        out = proc.stdout.read() or ""
+                    return rc, out
+                if self.stop_event.is_set() or time.monotonic() >= deadline:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except OSError:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if fh is None and proc.stdout:
+                        try:
+                            out = proc.stdout.read() or ""
+                        except Exception:
+                            out = ""
+                    return (130 if self.stop_event.is_set() else 124), out
+                time.sleep(0.4)
+        finally:
+            if proc is not None:
+                with self.lock:
+                    self.active_procs.discard(proc)
+                if fh is None and proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+            if fh is not None:
+                fh.close()
+
+    def probe_session(self, sess_name, mode="session"):
+        rc, out = self._run_cancellable(
+            ["python3", str(ROOT / "scripts" / "ninfer" / "colab_state.py"), mode, sess_name],
+            timeout=30,
+        )
+        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip() in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        return lines[-1] if (rc == 0 and lines) else "UNKNOWN"
+
+    def start_keepalive(self, sess_name):
+        with self.lock:
+            old = self.keepalive_procs.get(sess_name)
+            if old is not None and old.poll() is None:
+                return
+            self.keepalive_procs.pop(sess_name, None)
+        pid_file = PRIVATE_DIR / f"keepalive-{sess_name}.pid"
+        if pid_file.is_file():
+            try:
+                kp = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(kp, 0)
+                return
+            except Exception:
+                pass
+        env = os.environ.copy()
+        env["KEEPALIVE_MODE"] = self.keepalive_mode
+        env["KEEPALIVE_TORCH_ENABLED"] = "true" if self.keepalive_torch_enabled else "false"
+        env["KEEPALIVE_TORCH_INTERVAL"] = str(self.keepalive_torch_interval)
+        with open(WINDOW_LOG, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                ["bash", str(ROOT / "scripts" / "ninfer" / "keepalive.sh"), sess_name, str(self.keepalive_interval)],
+                cwd=str(ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        with self.lock:
+            self.keepalive_procs[sess_name] = proc
+
+    def stop_keepalive(self, sess_name):
+        if not sess_name:
+            return
+        with self.lock:
+            proc = self.keepalive_procs.pop(sess_name, None)
+        if proc is not None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        pid_file = PRIVATE_DIR / f"keepalive-{sess_name}.pid"
+        if pid_file.is_file():
+            try:
+                kp = int(pid_file.read_text(encoding="utf-8").strip())
+                try:
+                    os.killpg(os.getpgid(kp), signal.SIGTERM)
+                except OSError:
+                    os.kill(kp, signal.SIGTERM)
+            except Exception:
+                pass
+            pid_file.unlink(missing_ok=True)
+
+    def calc_backoff(self, streak):
+        wait_sec = self.retry_wait
+        if streak >= 4:
+            step = min(4, (streak - 1) // 3)
+            wait_sec = self.retry_wait * (2 ** step)
+        jitter_cap = min(15, wait_sec // 10)
+        if jitter_cap > 0:
+            wait_sec += random.randint(0, jitter_cap)
+        return min(self.max_retry_wait, wait_sec)
+
+    def wait_rate_slot(self, slot_id):
+        if self.assign_backend == "cli":
+            return 0
+        rl = ROOT / "scripts" / "ninfer" / "rate_limiter.py"
+        if not rl.is_file():
+            return 0
+        try:
+            p = subprocess.run(
+                ["python3", str(rl), str(RATE_STATE), "--max", str(self.rate_limit_max), "--window", str(self.rate_limit_window)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            w = int((p.stdout or "0").strip() or "0")
+            return max(0, w + (slot_id - 1)) if w > 0 else 0
+        except Exception:
+            return 0
+
+    def reset_slot_for_reacquire(self, slot_id, inc_round=False):
+        now = int(time.time())
+        with self.lock:
+            s = self.slots[slot_id]
+            if inc_round:
+                s["round"] = int(s["round"]) + 1
+            s["state"] = "acquiring"
+            s["session"] = ""
+            s["gpu"] = ""
+            s["acquire_started_at"] = now
+            s["acquired_at"] = 0
+            s["online_since"] = 0
+            s["attempts_round"] = 0
+            s["fail_streak"] = 0
+            s["next_retry_at"] = 0
+            s["last_error"] = ""
+            s["quota_cap"] = False
+            s["updated_at"] = stamp()
+        self.write_snapshot()
+
+    def slot_worker(self, slot_id):
+        if slot_id > 1:
+            self.stop_event.wait(min(6, (slot_id - 1) * 3))
+
+        while self.window_open():
+            # 阶段 1：独立抢卡（每次重入时 acquire_started_at 已归零、fail_streak=0 立刻首试）
+            rotated = self.gpu_pool[(slot_id - 1) % len(self.gpu_pool):] + self.gpu_pool[:(slot_id - 1) % len(self.gpu_pool)]
+            acquired_slug = ""
+            acquired_sess = ""
+            cand_idx = 0
+
+            while self.window_open() and not acquired_sess:
+                slug = rotated[cand_idx % len(rotated)]
+                cand_idx += 1
+                api_gpu, high_mem = GPU_SPECS[slug]
+                sess_name = session_name_for_slot(slug, slot_id)
+
+                st = self.probe_session(sess_name, mode="multi_allocate")
+                if st == "ONLINE":
+                    acquired_slug, acquired_sess = slug, sess_name
+                    with self.lock:
+                        self.known_sessions.add(sess_name)
+                    self.log_acquire(slug, slot_id, f"READY session={sess_name}（已存在直接认领）")
+                    break
+                if st != "OFFLINE":
+                    with self.lock:
+                        self.slots[slot_id]["last_error"] = "云端会话状态未确认（可能存在未登记孤儿机或网络波动），15s 后复探"
+                        self.slots[slot_id]["updated_at"] = stamp()
+                    self.write_snapshot()
+                    self.stop_event.wait(15)
+                    continue
+
+                slot_wait = self.wait_rate_slot(slot_id)
+                if slot_wait > 0:
+                    with self.lock:
+                        self.slots[slot_id]["next_retry_at"] = int(time.time()) + slot_wait
+                        self.slots[slot_id]["updated_at"] = stamp()
+                    self.write_snapshot()
+                    self.stop_event.wait(slot_wait)
+                    continue
+
+                if not self.window_open():
+                    break
+
+                with self.lock:
+                    self.slots[slot_id]["attempts_round"] += 1
+                    self.slots[slot_id]["preferred_gpu"] = slug
+                    self.slots[slot_id]["next_retry_at"] = 0
+                    self.slots[slot_id]["updated_at"] = stamp()
+                self.write_snapshot()
+
+                if self.assign_backend == "cli":
+                    cmd = ["colab", "new", "-s", sess_name, "--gpu", api_gpu]
+                    if high_mem:
+                        cmd.append("--high-mem")
+                else:
+                    cmd = ["python3", str(ROOT / "scripts" / "ninfer" / "colab_api_assign.py"), "-s", sess_name, "--gpu", api_gpu]
+                    if high_mem:
+                        cmd.append("--high-mem")
+
+                rc, out = self._run_cancellable(cmd, timeout=110)
+                if "Session READY" in out:
+                    with self.lock:
+                        self.known_sessions.add(sess_name)
+                    if self.stop_event.is_set():
+                        return
+                    acquired_slug, acquired_sess = slug, sess_name
+                    self.log_acquire(slug, slot_id, f"READY session={sess_name}")
+                    break
+                if self.stop_event.is_set():
+                    return
+
+                one_line = re.sub(r"\s+", " ", (out or "").strip())[:500] or f"分配失败 rc={rc}"
+                low_err = one_line.lower()
+                is_quota_cap = any(k in low_err for k in ("toomanyassignments", "too many assignments", "too many sessions", "max concurrent"))
+
+                with self.lock:
+                    other_active = any(
+                        oid != slot_id and os_s["state"] in ("online", "deploying")
+                        for oid, os_s in self.slots.items()
+                    )
+                    s = self.slots[slot_id]
+                    if is_quota_cap and other_active:
+                        s["state"] = "quota_cap"
+                        s["quota_cap"] = True
+                        s["last_error"] = "Google 单账号并发上限，低频每 5 分钟复探（不影响已在线节点）"
+                        s["next_retry_at"] = int(time.time()) + 300
+                        s["updated_at"] = stamp()
+                        wait_s = 300
+                    else:
+                        s["state"] = "acquiring"
+                        s["quota_cap"] = False
+                        s["fail_streak"] += 1
+                        wait_s = self.calc_backoff(s["fail_streak"])
+                        s["last_error"] = one_line
+                        s["next_retry_at"] = int(time.time()) + wait_s
+                        s["updated_at"] = stamp()
+                        streak_now = s["fail_streak"]
+                self.write_snapshot()
+
+                if is_quota_cap and other_active:
+                    self.log_window(f"槽位 {slot_id} 触发 Google 单账号并发上限，降频每 5 分钟复探，不影响在线槽位")
+                    self.stop_event.wait(300)
+                    with self.lock:
+                        if self.slots[slot_id]["state"] == "quota_cap":
+                            self.slots[slot_id]["state"] = "acquiring"
+                            self.slots[slot_id]["quota_cap"] = False
+                            self.slots[slot_id]["updated_at"] = stamp()
+                    self.write_snapshot()
+                    continue
+
+                self.log_acquire(slug, slot_id, f"FAIL (连败 {streak_now} 次，退避 {wait_s}s) {one_line}")
+                if self.circuit_breaker > 0 and streak_now >= self.circuit_breaker:
+                    with self.lock:
+                        self.slots[slot_id]["state"] = "circuit_open"
+                        self.slots[slot_id]["updated_at"] = stamp()
+                        all_cb = all(v["state"] == "circuit_open" for v in self.slots.values())
+                        if all_cb:
+                            self.all_circuit_open = True
+                    self.write_snapshot()
+                    self.log_acquire(slug, slot_id, f"CIRCUIT_OPEN 连续失败 {streak_now} 次（达到熔断阈值 {self.circuit_breaker}）")
+                    self.log_window(f"槽位 {slot_id} 连续失败 {streak_now} 次触发熔断")
+                    if all_cb:
+                        self.stop_event.set()
+                    return
+                self.stop_event.wait(wait_s)
+
+            if not acquired_sess or not self.window_open():
+                break
+
+            # 阶段 2：抢到即拉起双保险真保活，并在同一台机器上最多重试 3 次部署（绝不抛弃在线机重抢！）
+            self.log_window(f"槽位 {slot_id} 抢到 {acquired_sess}（{acquired_slug.upper()}），立即拉起双保险保活并部署")
+            self.start_keepalive(acquired_sess)
+            with self.lock:
+                s = self.slots[slot_id]
+                s["state"] = "deploying"
+                s["session"] = acquired_sess
+                s["gpu"] = acquired_slug
+                s["acquired_at"] = int(time.time())
+                s["fail_streak"] = 0
+                s["next_retry_at"] = 0
+                s["last_error"] = ""
+                s["updated_at"] = stamp()
+            self.write_snapshot()
+
+            deployed_ok = False
+            recycled_during_deploy = False
+            for deploy_attempt in range(1, 4):
+                if not self.window_open():
+                    break
+                deploy_env = os.environ.copy()
+                deploy_env["NINFER_SESSION"] = acquired_sess
+                deploy_env["NINFER_GPU_ID"] = acquired_slug
+                deploy_env["NINFER_SLOT_ID"] = str(slot_id)
+                deploy_env["NINFER_DEPLOY_LOG"] = str(LOG_DIR / f"deploy-slot-{slot_id}.log")
+                deploy_rc, _ = self._run_cancellable(
+                    ["bash", str(ROOT / "scripts" / "ninfer" / "deploy-unified.sh")],
+                    env=deploy_env,
+                    timeout=3600,
+                    log_file=WINDOW_LOG,
+                )
+                if self.stop_event.is_set():
+                    return
+                if deploy_rc == 0:
+                    deployed_ok = True
+                    break
+
+                post_state = "OFFLINE" if deploy_rc == 42 else self.probe_session(acquired_sess, mode="session")
+                if post_state == "OFFLINE":
+                    recycled_during_deploy = True
+                    self.stop_keepalive(acquired_sess)
+                    with self.lock:
+                        self.known_sessions.discard(acquired_sess)
+                    self.log_window(f"槽位 {slot_id} 部署途中 {acquired_sess} 被回收（rc={deploy_rc}）")
+                    break
+
+                self.log_window(f"槽位 {slot_id}（{acquired_sess}）第 {deploy_attempt}/3 次部署未确认（rc={deploy_rc}），仍在同机复查重试")
+                if deploy_attempt < 3:
+                    self.stop_event.wait(30)
+
+            if not self.window_open():
+                break
+
+            if recycled_during_deploy:
+                if self.reapply_on_deploy_recycle and self.window_open():
+                    self.log_window(f"槽位 {slot_id} 自动回退重抢并重置排队计时")
+                    self.reset_slot_for_reacquire(slot_id, inc_round=True)
+                    continue
+                with self.lock:
+                    self.slots[slot_id]["state"] = "stopped"
+                    self.slots[slot_id]["session"] = ""
+                    self.slots[slot_id]["updated_at"] = stamp()
+                self.write_snapshot()
+                return
+
+            if not deployed_ok:
+                # 同机连续 3 次部署均失败：主动释放该故障机器防白扣费，再按策略归零重抢或停止槽位
+                self.stop_keepalive(acquired_sess)
+                self.log_window(f"槽位 {slot_id}（{acquired_sess}）连续 3 次部署失败，主动释放故障实例避免白扣费")
+                subprocess.run(["colab", "stop", "-s", acquired_sess], stdin=subprocess.DEVNULL, capture_output=True, timeout=35)
+                with self.lock:
+                    self.known_sessions.discard(acquired_sess)
+                if self.reapply_on_deploy_recycle and self.window_open():
+                    self.reset_slot_for_reacquire(slot_id, inc_round=True)
+                    continue
+                with self.lock:
+                    self.slots[slot_id]["state"] = "stopped"
+                    self.slots[slot_id]["session"] = ""
+                    self.slots[slot_id]["updated_at"] = stamp()
+                self.write_snapshot()
+                return
+
+            # 阶段 3：在线巡检（保持双保险真保活运行，仅确认 OFFLINE 才回收重抢）
+            self.log_window(f"槽位 {slot_id}（{acquired_sess}）部署完成并加入 FRP 负载均衡池")
+            with self.lock:
+                s = self.slots[slot_id]
+                s["state"] = "online"
+                s["online_since"] = int(time.time())
+                s["updated_at"] = stamp()
+            self.write_snapshot()
+
+            while self.window_open():
+                self.stop_event.wait(45)
+                if not self.window_open():
+                    break
+                st = self.probe_session(acquired_sess, mode="session")
+                if st == "OFFLINE":
+                    now = int(time.time())
+                    with self.lock:
+                        since = self.slots[slot_id]["online_since"]
+                        if since > 0:
+                            self.accumulated_usage_seconds += max(0, now - since)
+                            self.slots[slot_id]["online_since"] = 0
+                        self.known_sessions.discard(acquired_sess)
+                    self.stop_keepalive(acquired_sess)
+                    self.log_window(f"槽位 {slot_id} 会话 {acquired_sess} 已下线")
+                    if self.reapply_on_recycle and self.window_open():
+                        self.log_window(f"槽位 {slot_id} 按策略立刻重置计时重抢下一轮")
+                        self.reset_slot_for_reacquire(slot_id, inc_round=True)
+                        break
+                    with self.lock:
+                        self.slots[slot_id]["state"] = "stopped"
+                        self.slots[slot_id]["session"] = ""
+                        self.slots[slot_id]["updated_at"] = stamp()
+                    self.write_snapshot()
+                    return
+                self.start_keepalive(acquired_sess)
+
+    def shutdown_all(self, threads, reason="收到停止信号"):
+        self.stop_event.set()
+        self.log_window(f"多机集群开始收盘：{reason}")
+        with self.lock:
+            procs = list(self.active_procs)
+        for p in procs:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        # 先等待工作线程安全收敛，消除线程写 session 与收盘释放的竞态窗口
+        for t in threads:
+            t.join(timeout=12)
+
+        now = int(time.time())
+        with self.lock:
+            sessions = set(self.known_sessions)
+            for s in self.slots.values():
+                if s["session"]:
+                    sessions.add(s["session"])
+                if s["online_since"] > 0:
+                    self.accumulated_usage_seconds += max(0, now - s["online_since"])
+                    s["online_since"] = 0
+            ka_names = set(self.keepalive_procs.keys()) | sessions
+        for sess in ka_names:
+            self.stop_keepalive(sess)
+        if sessions:
+            def _stop_one(sn):
+                try:
+                    subprocess.run(["colab", "stop", "-s", sn], stdin=subprocess.DEVNULL, capture_output=True, timeout=35)
+                except Exception:
+                    pass
+            with ThreadPoolExecutor(max_workers=len(sessions)) as ex:
+                list(ex.map(_stop_one, sorted(sessions)))
+        with self.lock:
+            self.known_sessions.clear()
+            for s in self.slots.values():
+                s["state"] = "stopped"
+                s["session"] = ""
+                s["online_since"] = 0
+                s["updated_at"] = stamp()
+        self.write_snapshot(stopped_at=now)
+        try:
+            with self.io_lock:
+                atomic_write_text(STATUS_FILE, f"STOPPED {stamp()} {reason}\n")
+        except OSError:
+            pass
+        self.log_window("多机集群已全部停止")
+
+    def run(self):
+        def _sig(_signum, _frame):
+            self.stop_event.set()
+
+        signal.signal(signal.SIGTERM, _sig)
+        signal.signal(signal.SIGINT, _sig)
+        self.log_window(f"多机槽位编排器启动：目标 {self.target_machines} 台，机型池 {','.join(self.gpu_pool)}，保活 {self.keepalive_mode}")
+        self.write_snapshot()
+
+        threads = []
+        for sid in range(1, self.target_machines + 1):
+            t = threading.Thread(target=self.slot_worker, args=(sid,), daemon=False, name=f"slot-{sid}")
+            t.start()
+            threads.append(t)
+
+        while not self.stop_event.is_set() and any(t.is_alive() for t in threads):
+            if not self.window_open():
+                break
+            time.sleep(1)
+
+        if self.all_circuit_open:
+            reason = "连续抢卡失败触发熔断"
+        elif self.end_epoch > 0 and int(time.time()) >= self.end_epoch:
+            reason = "到结束时刻"
+        elif self.max_usage_seconds > 0 and self.current_usage_seconds() >= self.max_usage_seconds:
+            reason = "达到累计使用时长上限"
+        else:
+            reason = "收到停止信号"
+        self.shutdown_all(threads, reason=reason)
+
+
+if __name__ == "__main__":
+    ClusterOrchestrator().run()

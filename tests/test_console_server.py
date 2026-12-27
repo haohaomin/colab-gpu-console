@@ -1,0 +1,2527 @@
+#!/usr/bin/env python3
+"""Colab 控制台服务端（v4.0）安全与核心契约回归测试。"""
+
+import http.client
+import importlib.util
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+SERVER_PATH = Path(__file__).resolve().parent.parent / "app" / "server.py"
+spec = importlib.util.spec_from_file_location("colab_console_server", SERVER_PATH)
+server = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(server)
+
+
+class ConsoleServerTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.private_dir = self.root / "private"
+        self.log_dir = self.private_dir / "logs"
+        self.cred_dir = self.private_dir / "credentials"
+        self.host_dir = self.root / "host-runtime"
+        self.web_dir = self.root / "web"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.cred_dir.mkdir(parents=True, exist_ok=True)
+        self.host_dir.mkdir(parents=True, exist_ok=True)
+        self.web_dir.mkdir(parents=True, exist_ok=True)
+
+        # 放置测试用凭据（非真实凭据）和前端页
+        (self.cred_dir / "ninfer.env").write_text(
+            'VPS_HOST="127.0.0.1"\n'
+            'LLM_SUBDOMAIN="llm.test.local"\n'
+            'MODEL_ID="qwen4-35b-a3b-uncensored"\n'
+            'API_TOKEN="dummy-token-do-not-leak"\n'
+            'FRP_TOKEN="dummy-frp-do-not-leak"\n',
+            encoding="utf-8",
+        )
+        (self.cred_dir / "rclone.conf").write_text(
+            "[gdrive]\ntype = drive\ntoken = secret-not-exposed\n",
+            encoding="utf-8",
+        )
+        (self.web_dir / "index.html").write_text(
+            "<!doctype html><html><body>Colab Console Test</body></html>",
+            encoding="utf-8",
+        )
+
+        self.patchers = [
+            mock.patch.object(server, "ROOT", self.root),
+            mock.patch.object(server, "PRIVATE_DIR", self.private_dir),
+            mock.patch.object(server, "LOG_DIR", self.log_dir),
+            mock.patch.object(server, "CONFIG_FILE", self.private_dir / "console_config.json"),
+            mock.patch.object(server, "ACTIVE_PLAN_FILE", self.private_dir / "active-deploy-plan.json"),
+            mock.patch.object(server, "PAUSE_FILE", self.private_dir / "daily-window.paused"),
+            mock.patch.object(server, "PID_FILE", self.private_dir / "daily-window.pid"),
+            mock.patch.object(server, "META_FILE", self.private_dir / "daily-window.meta"),
+            mock.patch.object(server, "STATUS_FILE", self.private_dir / "daily-window.status"),
+            mock.patch.object(server, "WINNER_FILE", self.private_dir / "acquire-gpu.winner"),
+            mock.patch.object(server, "STOPPING_FILE", self.private_dir / "console.stop-requested"),
+            mock.patch.object(server, "HOST_RUNTIME_DIR", self.host_dir),
+        ]
+        for p in self.patchers:
+            p.start()
+
+        self.httpd = server.ReusableThreadingTCPServer(("127.0.0.1", 0), server.ConsoleHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+        for p in reversed(self.patchers):
+            p.stop()
+        self.tmp.cleanup()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), raw
+        finally:
+            conn.close()
+
+
+class TestSecurityBoundaries(ConsoleServerTestBase):
+    """P0 安全接缝测试：禁止任意静态文件泄露 & 强制写请求 CSRF/Content-Type 校验。"""
+
+    def test_private_credentials_and_source_return_404(self):
+        sensitive_paths = [
+            "/private/credentials/ninfer.env",
+            "/private/credentials/rclone.conf",
+            "/private/console_config.json",
+            "/app/server.py",
+            "/../private/credentials/ninfer.env",
+            "/web/%E8%BF%9E%E7%BB%AD%E8%B0%83%E5%BA%A6.html",
+        ]
+        for path in sensitive_paths:
+            status, headers, raw = self.request("GET", path)
+            self.assertEqual(status, 404, f"敏感路径 {path} 必须返回 404，实际为 {status}")
+            self.assertNotIn(b"dummy-token-do-not-leak", raw)
+            self.assertNotIn(b"secret-not-exposed", raw)
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+
+    def test_index_and_healthz_allowed(self):
+        status, headers, raw = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Colab Console Test", raw)
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+
+        status, _, raw = self.request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["version"], server.APP_VERSION)
+
+    def test_post_rejects_non_json_content_type(self):
+        status, _, raw = self.request(
+            "POST",
+            "/api/config",
+            body='{"mode":"g4"}',
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(status, 415)
+        self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
+    def test_post_rejects_cross_origin_and_cross_referer(self):
+        status, _, raw = self.request(
+            "POST",
+            "/api/config",
+            body='{"mode":"g4"}',
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://evil.example",
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
+        status, _, _ = self.request(
+            "POST",
+            "/api/config",
+            body='{"mode":"g4"}',
+            headers={
+                "Content-Type": "application/json",
+                "Referer": "https://evil.example/csrf.html",
+            },
+        )
+        self.assertEqual(status, 403)
+
+    def test_post_accepts_same_origin_json(self):
+        status, _, raw = self.request(
+            "POST",
+            "/api/config",
+            body=json.dumps({"mode": "g4", "stopMode": "manual", "retryWait": 45}),
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{self.port}",
+            },
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["config"]["mode"], "g4")
+        # P1：兼容旧 manual，统一归一化为 forever
+        self.assertEqual(data["config"]["stopMode"], "forever")
+        self.assertEqual(data["config"]["retryWait"], 45)
+
+
+class TestCoreLogicAndContracts(ConsoleServerTestBase):
+    """P1/P2/P3 核心契约与解析函数回归测试。"""
+
+    def test_normalize_config_sanitizes_values(self):
+        cfg = server.normalize_config({
+            "mode": "INVALID",
+            "stopMode": "manual",
+            "retryWait": 1,
+            "interval": 99999,
+            "stopDuration": 5,
+            "webhookUrl": "javascript:alert(1)",
+            "driveScenario": "rclone_ok",  # 废弃字段应被清除
+        })
+        self.assertEqual(cfg["mode"], "both")
+        self.assertEqual(cfg["stopMode"], "forever")
+        self.assertEqual(cfg["retryWait"], 5)
+        self.assertEqual(cfg["interval"], 1800)
+        self.assertEqual(cfg["stopDuration"], 10)
+        self.assertEqual(cfg["webhookUrl"], "")
+        self.assertNotIn("driveScenario", cfg)
+
+    def test_duration_mode_passes_forever_and_max_usage_seconds(self):
+        captured = {}
+
+        class DummyPopen:
+            def __init__(self, cmd, cwd=None, env=None, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = env
+                self._polled = False
+
+            def poll(self):
+                return 0
+
+        with mock.patch.object(server.subprocess, "Popen", side_effect=DummyPopen), \
+             mock.patch.object(server, "get_running_process", return_value=(43210, False)):
+            ok, msg = server.start_window_with_config(server.normalize_config({
+                "mode": "g4",
+                "stopMode": "duration",
+                "stopDuration": 90,
+                "retryWait": 60,
+                "interval": 120,
+                "reapply": True,
+            }))
+        self.assertTrue(ok, msg)
+        self.assertIn("累计在线 90 分钟", msg)
+        self.assertEqual(captured["cmd"][-3:], ["forever", "g4", "today"])
+        self.assertEqual(captured["env"]["MAX_USAGE_SECONDS"], "5400")
+        self.assertEqual(captured["env"]["ACQUIRE_INTERVAL"], "60")
+        self.assertEqual(captured["env"]["KEEPALIVE_INTERVAL"], "120")
+
+    def test_parse_keepalive_supports_new_and_legacy_formats(self):
+        # 新格式：直接带 “第 N 次”
+        (self.private_dir / "keepalive-g4-ninfer.status").write_text(
+            "ALIVE 2026-12-24 16:30:00 第 7 次只读巡检在线（会话仍在分配列表）\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(server, "is_keepalive_running", return_value=True):
+            info = server.parse_keepalive_info("g4-ninfer", 1234, {"interval": 120})
+        self.assertEqual(info["status"], "ONLINE")
+        self.assertEqual(info["count"], 7)
+        self.assertEqual(info["last_beat"], "16:30:00")
+        self.assertEqual(info["next_beat"], "16:32:00")
+
+        # 旧格式：无次数文案，从 log 中最后一次 START 后统计 ALIVE 行数
+        (self.private_dir / "keepalive-a100-ninfer.status").write_text(
+            "ALIVE 2026-12-24 16:40:00 只读巡检在线\n",
+            encoding="utf-8",
+        )
+        (self.log_dir / "keepalive-a100-ninfer.log").write_text(
+            "2026-12-24 16:00:00 START old\n"
+            "2026-12-24 16:05:00 ALIVE old\n"
+            "2026-12-24 16:30:00 START new\n"
+            "2026-12-24 16:32:00 ALIVE ok\n"
+            "2026-12-24 16:34:00 ALIVE ok\n"
+            "2026-12-24 16:36:00 ALIVE ok\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(server, "is_keepalive_running", return_value=True):
+            info_old = server.parse_keepalive_info("a100-ninfer", 1234, {"interval": 120})
+        self.assertEqual(info_old["status"], "ONLINE")
+        self.assertEqual(info_old["count"], 3)
+
+    def test_acquire_metrics_counts_g4_and_a100(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        (self.log_dir / "acquire-gpu.log").write_text(
+            f"{today} 16:00:00 [g4] FAIL HTTP 503\n"
+            f"{today} 16:01:30 [g4] FAIL HTTP 503\n"
+            f"{today} 16:03:00 [g4] FAIL HTTP 503\n"
+            f"{today} 16:00:10 [a100] FAIL quota\n"
+            f"{today} 16:01:40 [a100] READY session=a100-ninfer\n",
+            encoding="utf-8",
+        )
+        metrics = server.parse_acquire_log_metrics(self.log_dir / "acquire-gpu.log")
+        self.assertEqual(metrics["g4"]["attempts_today"], 3)
+        self.assertEqual(metrics["g4"]["fail_streak"], 3)
+        self.assertIn("503", metrics["g4"]["last_error"])
+        self.assertEqual(metrics["g4"]["retry_interval"], 90)
+        self.assertEqual(metrics["a100"]["attempts_today"], 2)
+        self.assertEqual(metrics["a100"]["fail_streak"], 0)
+
+    def test_drive_cache_status_reads_rclone_and_cache_log(self):
+        (self.log_dir / "deploy-g4.log").write_text(
+            "2026-12-24 16:10:00 CACHE stage=restore asset=weights result=hit_rclone seconds=48.5\n",
+            encoding="utf-8",
+        )
+        dc = server.get_drive_cache_status()
+        self.assertTrue(dc["env_ready"])
+        self.assertTrue(dc["rclone_ready"])
+        self.assertEqual(dc["channel_state"], "ready")
+        self.assertIsNotNone(dc["last_cache"])
+        self.assertEqual(dc["last_cache"]["result"], "hit_rclone")
+        self.assertAlmostEqual(dc["last_cache"]["seconds"], 48.5)
+
+    def test_auth_health_and_policy_dirty(self):
+        bad = server.get_auth_health(
+            {"known": False, "error": "OAuth token expired (401)", "consecutive_failures": 1},
+            {"known": True, "error": "", "consecutive_failures": 0},
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["state"], "auth_error")
+
+        now_ts = int(time.time())
+        (self.private_dir / "daily-window.meta").write_text(
+            f"RUN_STARTED_AT={now_ts - 600}\n"
+            "MODE=g4\n"
+            "END_SPEC=forever\n"
+            "END_DAY=today\n"
+            "MAX_USAGE_SECONDS=0\n"
+            "RETRY_WAIT=90\n"
+            "KEEPALIVE_INTERVAL=120\n"
+            "REAPPLY_ON_RECYCLE=true\n"
+            "ROUND=1\n"
+            "ONLINE_SINCE=0\n"
+            "ACCUMULATED_USAGE_SECONDS=0\n",
+            encoding="utf-8",
+        )
+        meta = server.read_runtime_meta()
+        same_cfg = server.normalize_config({
+            "mode": "g4",
+            "stopMode": "forever",
+            "retryWait": 90,
+            "interval": 120,
+            "reapply": True,
+        })
+        self.assertFalse(server.is_policy_dirty(same_cfg, meta))
+        changed_cfg = dict(same_cfg, retryWait=45)
+        self.assertTrue(server.is_policy_dirty(changed_cfg, meta))
+
+    def test_api_logs_filter_and_download(self):
+        (self.log_dir / "acquire-gpu.log").write_text(
+            "2026-12-24 16:00:00 [g4] FAIL [colab] Backend returned HTTP 503 while allocating G4.\n",
+            encoding="utf-8",
+        )
+        (self.log_dir / "daily-window.log").write_text(
+            "2026-12-24 16:00:05 窗口启动 pid=55 结束=today forever 机型=g4 时长上限=0s\n",
+            encoding="utf-8",
+        )
+        status, _, raw = self.request("GET", "/api/logs?source=acquire&level=error")
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["logs"][0]["source"], "acquire")
+        self.assertEqual(data["logs"][0]["source_zh"], "抢卡")
+        self.assertEqual(data["logs"][0]["tag"], "RETRY")
+        self.assertEqual(data["logs"][0]["tag_zh"], "重试")
+        self.assertIn("暂不可用", data["logs"][0]["text"])
+        self.assertIn("HTTP 503", data["logs"][0]["text"])
+
+        status, headers, raw = self.request("GET", "/api/logs?download=1")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment; filename=", headers.get("Content-Disposition", ""))
+        decoded = raw.decode("utf-8")
+        self.assertIn("HTTP 503", decoded)
+        self.assertIn("[抢卡/重试]", decoded)
+        self.assertIn("调度窗口已启动", decoded)
+
+    def test_humanize_log_text_covers_common_english_patterns(self):
+        self.assertIn(
+            "抢卡成功",
+            server.humanize_log_text("[g4] READY session=g4-ninfer"),
+        )
+        self.assertIn(
+            "停止并释放会话",
+            server.humanize_log_text("[colab] Stopping session 'g4-ninfer'..."),
+        )
+        self.assertIn(
+            "缓存解压",
+            server.humanize_log_text("CACHE stage=unpack asset=runtime.tar.zst result=ok seconds=2.45"),
+        )
+        self.assertIn(
+            "推理引擎在线，frp 隧道在线",
+            server.humanize_log_text("12:00:03 serve True frpc True"),
+        )
+        self.assertIn(
+            "网络波动",
+            server.humanize_log_text("[g4] FAIL (_ssl.c:1032) connection without response"),
+        )
+
+    def test_remote_logs_rejects_invalid_session_name(self):
+        ok, _, err = server.fetch_remote_logs("g4; rm -rf /", "deploy")
+        self.assertFalse(ok)
+        self.assertIn("无效", err)
+
+    def test_stopped_runtime_meta_freezes_elapsed_seconds(self):
+        (self.private_dir / "daily-window.meta").write_text(
+            "RUN_STARTED_AT=1700000000\n"
+            "MODE=g4\n"
+            "END_SPEC=forever\n"
+            "END_DAY=today\n"
+            "MAX_USAGE_SECONDS=0\n"
+            "RETRY_WAIT=90\n"
+            "KEEPALIVE_INTERVAL=120\n"
+            "REAPPLY_ON_RECYCLE=true\n"
+            "ROUND=1\n"
+            "ONLINE_SINCE=1700000100\n"
+            "ACCUMULATED_USAGE_SECONDS=60\n",
+            encoding="utf-8",
+        )
+        meta = server.read_runtime_meta(running=False, stopped_at_ts=1700000300)
+        self.assertEqual(meta["elapsed_seconds"], 300)
+        self.assertEqual(meta["used_seconds"], 260)
+
+        (self.private_dir / "daily-window.meta").write_text(
+            "RUN_STARTED_AT=1700000000\n"
+            "RUN_STOPPED_AT=1700000250\n"
+            "MODE=g4\n"
+            "END_SPEC=forever\n"
+            "END_DAY=today\n"
+            "MAX_USAGE_SECONDS=0\n"
+            "RETRY_WAIT=90\n"
+            "KEEPALIVE_INTERVAL=120\n"
+            "REAPPLY_ON_RECYCLE=true\n"
+            "ROUND=1\n"
+            "ONLINE_SINCE=1700000100\n"
+            "ACCUMULATED_USAGE_SECONDS=60\n",
+            encoding="utf-8",
+        )
+        meta_stopped = server.read_runtime_meta(running=False, stopped_at_ts=1700000300)
+        self.assertEqual(meta_stopped["elapsed_seconds"], 250)
+        self.assertEqual(meta_stopped["used_seconds"], 210)
+        self.assertGreater(server.parse_status_timestamp("STOPPED 2026-12-24 17:09:37 手动收盘"), 0)
+
+    def test_stale_cache_returns_immediately_and_refreshes_async(self):
+        called = threading.Event()
+        original = dict(server.SESSION_CACHE)
+
+        def fake_refresh():
+            called.set()
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE["refreshing"] = False
+            return server._snapshot_session_cache()
+
+        try:
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE.update({
+                    "checked_monotonic": time.monotonic() - (server.SESSION_CACHE_TTL + 10),
+                    "checked_at": "12:00:00",
+                    "known": True,
+                    "items": [{"name": "g4-ninfer", "hardware": "G4"}],
+                    "error": "",
+                    "consecutive_failures": 0,
+                    "refreshing": False,
+                })
+            with mock.patch.object(server, "_refresh_cloud_sessions", side_effect=fake_refresh):
+                snap = server.get_cloud_sessions(force=False)
+            self.assertTrue(snap["known"])
+            self.assertEqual(snap["items"][0]["name"], "g4-ninfer")
+            self.assertTrue(called.wait(timeout=2.0))
+        finally:
+            with server.SESSION_CACHE_LOCK:
+                server.SESSION_CACHE.clear()
+                server.SESSION_CACHE.update(original)
+
+    def test_api_status_hides_stale_attempt_when_stopped(self):
+        (self.private_dir / "daily-window.status").write_text(
+            "STOPPED 2026-12-24 17:09:37 手动收盘\n",
+            encoding="utf-8",
+        )
+        (self.private_dir / "acquire-g4.status").write_text(
+            "ATTEMPT 2026-12-24 17:09:00 第 2 次（G4）\n",
+            encoding="utf-8",
+        )
+        fake_probes = {
+            "cloud": {"known": True, "items": [], "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "usage": {"known": True, "balance": 100.0, "rate": 0.0, "assignments": 0, "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            "public_health": {"known": True, "ok": False, "code": 502, "url": "https://llm.test.local/health", "checked_at": "12:00:00", "error": ""},
+            "vps_tunnel": {"known": True, "ok": True, "host": "127.0.0.1", "port": 7000, "latency_ms": 1.0, "checked_at": "12:00:00", "error": ""},
+        }
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes):
+            status, _, raw = self.request("GET", "/api/status")
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["acquire"]["g4"], "")
+        self.assertEqual(data["acquire_metrics"]["g4"]["status_line"], "")
+
+    def test_backoff_and_circuit_breaker_config_and_alert(self):
+        cfg = server.normalize_config({
+            "mode": "g4",
+            "retryWait": 120,
+            "maxRetryWait": 60,  # 小于 retryWait 应被拉齐
+            "circuitBreaker": 15,
+        })
+        self.assertEqual(cfg["retryWait"], 120)
+        self.assertEqual(cfg["maxRetryWait"], 120)
+        self.assertEqual(cfg["circuitBreaker"], 15)
+
+        captured = {}
+
+        class DummyPopen:
+            def __init__(self, cmd, cwd=None, env=None, **kwargs):
+                captured["env"] = env
+
+            def poll(self):
+                return 0
+
+        with mock.patch.object(server.subprocess, "Popen", side_effect=DummyPopen), \
+             mock.patch.object(server, "get_running_process", return_value=(12345, False)):
+            ok, _ = server.start_window_with_config(cfg)
+        self.assertTrue(ok)
+        self.assertEqual(captured["env"]["ACQUIRE_MAX_INTERVAL"], "120")
+        self.assertEqual(captured["env"]["ACQUIRE_CIRCUIT_BREAKER"], "15")
+
+        # 完整日志不截断 + 熔断识别
+        today = datetime.now().strftime("%Y-%m-%d")
+        long_err = "[colab] Backend returned HTTP 503 while allocating G4. " + ("X" * 240) + " END_MARKER"
+        (self.log_dir / "acquire-gpu.log").write_text(
+            f"{today} 16:00:00 [g4] FAIL (连败 19 次，退避 90s) {long_err}\n"
+            f"{today} 16:02:00 [g4] FAIL (连败 20 次，退避 180s) {long_err}\n"
+            f"{today} 16:05:00 [g4] CIRCUIT_OPEN 连续失败 20 次（达到熔断阈值 20），已停止盲目重试；建议在控制台执行「连通性自检」\n",
+            encoding="utf-8",
+        )
+        metrics = server.parse_acquire_log_metrics(self.log_dir / "acquire-gpu.log")
+        self.assertIn("END_MARKER", metrics["g4"]["last_error"])
+        self.assertTrue(metrics["g4"]["circuit_open"])
+        self.assertEqual(metrics["g4"]["fail_streak"], 20)
+
+        alert = server.build_acquire_alert(
+            None,
+            f"STOPPED {today} 16:05:01 连续抢卡失败触发熔断",
+            f"CIRCUIT_OPEN {today} 16:05:00 连续失败 20 次（G4），已自动熔断",
+            "",
+            metrics,
+            cfg,
+        )
+        self.assertEqual(alert["level"], "danger")
+        self.assertTrue(alert["circuit_open"])
+        self.assertIn("连败 20 次", alert["title"])
+        self.assertEqual(alert["msg"].count("连通性自检"), 1)
+
+    def test_diag_connectivity_passes_and_stops_immediately(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["colab", "new"]:
+                return mock.Mock(returncode=0, stdout="[colab] Creating session...\n[colab] Session READY.\n", stderr="")
+            if cmd[:2] == ["colab", "stop"]:
+                return mock.Mock(returncode=0, stdout="[colab] Session terminated.\n", stderr="")
+            return mock.Mock(returncode=0, stdout="[colab] No active sessions found on server.\n", stderr="")
+
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "get_cloud_sessions", return_value={"known": True, "items": [], "checked_at": "12:00:00", "error": "", "consecutive_failures": 0}), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            status, _, raw = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "diag_connectivity", "target": "cpu"}),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+            )
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["passed"])
+        self.assertTrue(data["released"])
+        self.assertEqual(data["remaining_count"], 0)
+        self.assertIn("完全正常", data["diagnosis"])
+        self.assertEqual(calls[0], ["colab", "new", "-s", "diag-probe-cpu"])
+        self.assertEqual(calls[1], ["colab", "stop", "-s", "diag-probe-cpu"])
+
+    def test_diag_connectivity_refuses_while_scheduler_running(self):
+        with mock.patch.object(server, "get_running_process", return_value=(9999, False)):
+            status, _, raw = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "diag_connectivity", "target": "t4"}),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+            )
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertIn("请先停止调度", data["msg"])
+
+    def test_acquire_gpu_script_circuit_breaker_and_full_error(self):
+        """真实执行 acquire-gpu.sh（使用隔离临时目录与桩 colab 命令），验证不截断日志与熔断退出码 3。"""
+        import shutil
+        import stat
+        import subprocess as sp
+
+        src_scripts = Path(__file__).resolve().parent.parent / "scripts" / "ninfer"
+        dst_scripts = self.root / "scripts" / "ninfer"
+        dst_scripts.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_scripts / "acquire-gpu.sh", dst_scripts / "acquire-gpu.sh")
+        shutil.copy2(src_scripts / "colab_state.py", dst_scripts / "colab_state.py")
+
+        fake_bin = self.root / "fakebin"
+        fake_bin.mkdir()
+        fake_colab = fake_bin / "colab"
+        long_tail = "FULL_ERROR_TAIL_VERIFY_NO_160_CUTOFF"
+        fake_colab.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  sessions) echo '[colab] No active sessions found on server.'; exit 0 ;;\n"
+            "  usage) echo 'Current balance: 100.00 compute units'; echo 'Usage rate: 0.00/hr'; echo 'Active assignments: 0'; exit 0 ;;\n"
+            f"  new) echo '[colab] Backend returned HTTP 503 while allocating G4. {'A'*200} {long_tail}' >&2; exit 1 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        fake_colab.chmod(fake_colab.stat().st_mode | stat.S_IEXEC)
+
+        # 用短 sleep 桩替代系统 sleep（或直接用 ACQUIRE_INTERVAL=5，为提速我们在 fakebin 里放一个记录秒数但不真睡的 sleep）
+        sleep_log = self.root / "sleep.calls"
+        fake_sleep = fake_bin / "sleep"
+        fake_sleep.write_text(
+            f"#!/bin/sh\necho \"$1\" >> '{sleep_log}'\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_sleep.chmod(fake_sleep.stat().st_mode | stat.S_IEXEC)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["HOME"] = str(self.root)  # 让 acquire-gpu.sh 里 prepend 的 $HOME/.local/bin 也安全
+        # 让 fakebin 优先于 acquire-gpu.sh 里的 PATH 重写：创建 $HOME/.local/bin 软链
+        local_bin = self.root / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        (local_bin / "colab").symlink_to(fake_colab)
+        (local_bin / "sleep").symlink_to(fake_sleep)
+        env["ACQUIRE_INTERVAL"] = "10"
+        env["ACQUIRE_MAX_INTERVAL"] = "40"
+        env["ACQUIRE_CIRCUIT_BREAKER"] = "5"
+
+        proc = sp.run(
+            ["bash", str(dst_scripts / "acquire-gpu.sh"), "g4", "g4-ninfer", "G4"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 3, f"应触发熔断返回码 3，实际 {proc.returncode}, stderr={proc.stderr}")
+
+        status_txt = (self.private_dir / "acquire-g4.status").read_text(encoding="utf-8")
+        log_txt = (self.log_dir / "acquire-gpu.log").read_text(encoding="utf-8")
+        self.assertTrue(status_txt.startswith("CIRCUIT_OPEN "), status_txt)
+        self.assertIn(long_tail, status_txt)
+        self.assertIn(long_tail, log_txt)
+        self.assertIn("CIRCUIT_OPEN 连续失败 5 次", log_txt)
+
+        sleeps = [int(x.strip()) for x in sleep_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+        # 5 次失败中，前 4 次会 sleep，第 5 次直接熔断退出；第 4 次起退避翻倍（>=20s）且不超过上限 40s
+        self.assertEqual(len(sleeps), 4, f"应睡 4 次后在第 5 次熔断，实际 {sleeps}")
+        self.assertGreaterEqual(sleeps[3], 20, f"第 4 次连败应触发指数退避翻倍，实际 {sleeps}")
+        self.assertTrue(all(s <= 40 for s in sleeps), f"退避含抖动不应超过上限 40s，实际 {sleeps}")
+
+    def test_cross_mode_manual_stop_does_not_false_trigger_circuit_open(self):
+        """回归 High #1：历史另一路熔断 + 切机型手动收盘或已有云端机器时，绝不误报熔断。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        metrics = {
+            "g4": {"fail_streak": 2, "circuit_open": False, "circuit_reason": ""},
+            "a100": {"fail_streak": 20, "circuit_open": True, "circuit_reason": "连续失败 20 次"},
+        }
+        cfg_g4 = server.normalize_config({"mode": "g4", "circuitBreaker": 20})
+        meta_g4 = {"active_policy": dict(cfg_g4)}
+
+        # 场景 A：仅跑 g4 并手动收盘，a100 有旧熔断文件/日志，不应误报
+        alert_manual = server.build_acquire_alert(
+            None,
+            f"STOPPED {today} 22:30:00 手动收盘",
+            "",
+            f"CIRCUIT_OPEN {today} 20:00:00 连续失败 20 次（A100）",
+            metrics,
+            cfg_g4,
+            runtime_meta=meta_g4,
+            has_existing_machine=False,
+        )
+        self.assertEqual(alert_manual["level"], "none")
+        self.assertFalse(alert_manual["circuit_open"])
+
+        # 场景 B：云端已有活跃机器时（即使 pid=None），绝不误报熔断
+        alert_online = server.build_acquire_alert(
+            None,
+            f"STOPPED {today} 22:30:00 连续抢卡失败触发熔断",
+            f"CIRCUIT_OPEN {today} 22:29:00 连续失败 20 次（G4）",
+            "",
+            metrics,
+            cfg_g4,
+            runtime_meta=meta_g4,
+            has_existing_machine=True,
+        )
+        self.assertEqual(alert_online["level"], "none")
+        self.assertFalse(alert_online["circuit_open"])
+
+    def test_parse_acquire_log_metrics_resets_streak_on_new_round(self):
+        """回归 Medium #5：新一轮日志写明(连败 1 次)时应重置连败数与退避等待。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        (self.log_dir / "acquire-gpu.log").write_text(
+            f"{today} 18:00:00 [g4] FAIL (连败 15 次，退避 360s) HTTP 503\n"
+            f"{today} 19:00:00 [g4] FAIL (连败 1 次，退避 90s) HTTP 503\n",
+            encoding="utf-8",
+        )
+        metrics = server.parse_acquire_log_metrics(self.log_dir / "acquire-gpu.log")
+        self.assertEqual(metrics["g4"]["fail_streak"], 1)
+        self.assertEqual(metrics["g4"]["retry_interval"], 90)
+
+    def test_diag_connectivity_timeout_with_residual_reports_unreleased(self):
+        """回归 High #3：超时且释放失败并复查仍有残留时，released 必须为 False 且带告警。"""
+        import subprocess as sp
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["colab", "new"]:
+                raise sp.TimeoutExpired(cmd, 55)
+            if cmd[:2] == ["colab", "stop"]:
+                return mock.Mock(returncode=1, stdout="", stderr="stop failed")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        session_seq = [
+            {"known": True, "items": [], "checked_at": "12:00:00", "error": "", "consecutive_failures": 0},
+            {"known": True, "items": [{"name": "diag-probe-t4", "hardware": "T4"}], "checked_at": "12:01:00", "error": "", "consecutive_failures": 0},
+        ]
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "get_cloud_sessions", side_effect=session_seq), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            res = server.run_connectivity_diag(target="t4")
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["passed"])
+        self.assertFalse(res["released"])
+        self.assertEqual(res["remaining_count"], 1)
+        self.assertIn("仍有 1 台活跃会话", res["diagnosis"])
+
+    def test_start_action_rejected_while_diag_in_progress(self):
+        """回归 High #2：连通性自检持锁期间，并发 start 必须被拒绝。"""
+        server.DIAG_LOCK.acquire()
+        server.ACTIVE_OP_STATE["kind"] = "diag"
+        try:
+            status, _, raw = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "start"}),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+            )
+        finally:
+            server.ACTIVE_OP_STATE["kind"] = ""
+            server.DIAG_LOCK.release()
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertIn("连通性自检正在执行中", data["msg"])
+
+    def test_detect_tag_for_diag_results_and_circuit_breaker_zero(self):
+        """回归 Medium #7 & circuitBreaker=0：自检失败标 ERROR，0 表示关闭熔断。"""
+        handler = object.__new__(server.ConsoleHandler)
+        self.assertEqual(handler.detect_tag("连通性自检未通过（CPU，耗时 55.0s）：单次申请超时"), "ERROR")
+        self.assertEqual(handler.detect_tag("连通性自检未通过（T4，耗时 30.1s）：HTTP 503"), "ERROR")
+        self.assertEqual(handler.detect_tag("连通性自检通过（CPU，耗时 4.3s，云端残留 0 台）"), "HEALTHY")
+
+        cfg_zero = server.normalize_config({"circuitBreaker": 0, "retryWait": 60, "maxRetryWait": 300})
+        self.assertEqual(cfg_zero["circuitBreaker"], 0)
+
+    def test_colab_api_assign_helpers_and_humanize(self):
+        """校验官方 Colab API 分配模块的 endpoint 解析、错误格式化与日志中文化。"""
+        api_path = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "colab_api_assign.py"
+        api_spec = importlib.util.spec_from_file_location("colab_api_assign_mod", api_path)
+        api_mod = importlib.util.module_from_spec(api_spec)
+        assert api_spec.loader is not None
+        api_spec.loader.exec_module(api_mod)
+
+        # 优先取 connectionInfo.endpoint；缺省时能从 URL 精准解析
+        self.assertEqual(
+            api_mod.extract_endpoint({
+                "name": "runtimes/r-abc",
+                "connectionInfo": {
+                    "endpoint": "gpu-g4-s-usw4a1-xyz",
+                    "url": "https://8080-gpu-g4-s-usw4a1-xyz-a.us-west4.prod.r.colab.dev",
+                },
+            }),
+            "gpu-g4-s-usw4a1-xyz",
+        )
+        self.assertEqual(
+            api_mod.extract_endpoint({
+                "name": "runtimes/r-abc",
+                "connectionInfo": {
+                    "url": "https://8080-gpu-g4-s-usw4a1-9vg7msmd1yh3-a.us-west4.prod.r.colab.dev",
+                },
+            }),
+            "gpu-g4-s-usw4a1-9vg7msmd1yh3",
+        )
+
+        err_txt = api_mod.format_api_error(
+            "allocating A100",
+            {
+                "code": 9,
+                "message": "CreateAssignment: context deadline exceeded",
+                "details": [{"reason": "NO_RUNTIMES"}],
+            },
+        )
+        self.assertIn("NO_RUNTIMES", err_txt)
+        self.assertIn("allocating A100", err_txt)
+
+        zh = server.humanize_log_text(f"[a100] FAIL (连败 2 次，退避 90s) {err_txt}")
+        self.assertIn("NO_RUNTIMES", zh)
+        self.assertIn("当前无可用算力", zh)
+
+        zh_429 = server.humanize_log_text("[g4] FAIL (连败 1 次，退避 90s) [colab-api] RESOURCE_EXHAUSTED (code=429): quota")
+        self.assertIn("频控", zh_429)
+
+
+class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
+    """v5.0 多模型（HF 查找 + Drive 复用）× 多机型严格匹配与配额节流测试。"""
+
+    def setUp(self):
+        super().setUp()
+        with server.model_catalog.DRIVE_INDEX_LOCK:
+            server.model_catalog.DRIVE_INDEX_CACHE.update({
+                "checked_monotonic": 0.0,
+                "checked_at": "",
+                "available": False,
+                "files": [],
+                "error": "",
+                "rclone_bin": "",
+                "conf_path": "",
+            })
+
+    def test_strict_match_rejects_under_vram_and_wrong_engine(self):
+        """A3 严格不降级：显存不足或引擎不兼容机型必须被 POST /api/config 拦截（400）。"""
+        fake_scan = {"available": True, "files": [], "checked_at": "12:00:00", "error": ""}
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            # 1. 选 54GB NInfer-all 模型却勾选 L4 (24GB) -> 400 拒绝
+            status, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
+                    "gpuPool": ["g4", "l4"],
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertFalse(data["ok"])
+            self.assertIn("L4", data["msg"])
+
+            # 2. 选 G4 专用 allowA4 却勾选 A100 -> 400 拒绝
+            status, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-allowa4"],
+                    "gpuPool": ["a100"],
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertIn("引擎不兼容", data["msg"])
+
+            # 3. 选 8GB 公开 GGUF 模型 -> 自动兼容全 6 种 GPU 且可保存 4 机型池并带 2/min 提示
+            server.model_catalog._put_cached_hf_asset_meta(
+                "Qwen/Qwen3-14B-GGUF",
+                "Qwen3-14B-Q4_K_M.gguf",
+                9 * (1024 ** 3),
+                "",
+            )
+            gguf_model = {
+                "id": "hf-qwen3-14b-q4",
+                "name": "Qwen3-14B-Q4_K_M.gguf",
+                "repo": "Qwen/Qwen3-14B-GGUF",
+                "file": "Qwen3-14B-Q4_K_M.gguf",
+                "format": "gguf",
+                "size_bytes": 9 * (1024 ** 3),
+                "assets": [{
+                    "role": "model",
+                    "name": "Qwen3-14B-Q4_K_M.gguf",
+                    "remote_path": "Qwen3-14B-Q4_K_M.gguf",
+                    "size": 9 * (1024 ** 3),
+                    "sha256": "",
+                    "repo": "Qwen/Qwen3-14B-GGUF",
+                }],
+            }
+            status, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": gguf_model,
+                    "gpuPool": ["g4", "h100", "a100_std", "l4", "t4"],
+                    "autoCacheDrive": True,
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["config"]["gpuPool"], ["g4", "h100", "a100_std", "l4", "t4"])
+            self.assertEqual(data["match"]["model"]["engine"], "llama.cpp")
+            self.assertIn("每批最多 2 路", data["match"]["rate_limit_note"])
+
+    def test_drive_index_and_size_mismatch_guard(self):
+        """S1 & S8：同名同字节大小标 hit，大小不一致标 size_mismatch 防半截文件误复用。"""
+        drive_files = [
+            {
+                "name": "qwen4_35b_a3b_uncensored_allowA4.ninfer",
+                "size": 34205650948,
+                "size_gb": 31.86,
+                "mod_time": "2026-12-20T00:00:00Z",
+                "kind": "weight",
+                "format": "ninfer",
+            },
+            {
+                "name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-ninfer-v3.ninfer",
+                "size": 12345,  # 刻意残损大小
+                "size_gb": 0.01,
+                "mod_time": "2026-12-20T00:00:00Z",
+                "kind": "weight",
+                "format": "ninfer",
+            },
+            {
+                "name": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                "size": 5 * (1024 ** 3),
+                "size_gb": 5.0,
+                "mod_time": "2026-12-21T00:00:00Z",
+                "kind": "weight",
+                "format": "gguf",
+            },
+        ]
+        fake_scan = {
+            "available": True,
+            "checked_at": "12:00:00",
+            "error": "",
+            "files": drive_files,
+            "rclone_bin": "/usr/bin/rclone",
+            "conf_path": str(self.cred_dir / "rclone.conf"),
+        }
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            status, _, raw = self.request("GET", "/api/drive-models")
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        by_id = {m["id"]: m for m in data["models"]}
+        self.assertEqual(by_id["qwen4-35b-a3b-allowa4"]["drive_status"], "hit")
+        self.assertEqual(by_id["qwen4-35b-a3b-iq3-xxs-v3"]["drive_status"], "size_mismatch")
+        # Drive 独立 .gguf 文件应自动成为可选模型且全 6 机型兼容
+        gguf_entry = next(m for m in data["models"] if m["file"] == "Qwen2.5-7B-Instruct-Q4_K_M.gguf")
+        self.assertEqual(gguf_entry["drive_status"], "hit")
+        self.assertEqual(gguf_entry["engine"], "llama.cpp")
+        self.assertEqual(len(gguf_entry["compatible_gpus"]), 6)
+
+    def test_hf_search_and_files_blocks_gated_and_marks_drive_hits(self):
+        """A4 & S2 & S11：拦截门控仓库，校验 repo 注入防护，精确比对 Drive 文件大小。"""
+        drive_map = {
+            "model-q4.gguf": {"name": "model-q4.gguf", "size": 5000000000},
+            "model-broken.gguf": {"name": "model-broken.gguf", "size": 100},
+        }
+        fake_search_resp = [
+            {
+                "id": "Qwen/Qwen3-8B-GGUF",
+                "downloads": 50000,
+                "likes": 200,
+                "gated": False,
+                "private": False,
+                "siblings": [{"rfilename": "model-q4.gguf"}, {"rfilename": "model-broken.gguf"}],
+            },
+            {
+                "id": "meta-llama/Llama-4-GGUF",
+                "downloads": 99999,
+                "likes": 500,
+                "gated": "manual",
+                "private": False,
+                "siblings": [{"rfilename": "llama4.gguf"}],
+            },
+        ]
+        with mock.patch.object(server.model_catalog, "_hf_get_json", return_value=fake_search_resp):
+            res = server.model_catalog.search_hf_models("Qwen", drive_files_by_name=drive_map)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["items"]), 2)
+        self.assertFalse(res["items"][0]["blocked"])
+        self.assertEqual(res["items"][0]["drive_hits"], 2)
+        self.assertTrue(res["items"][1]["blocked"])
+        self.assertIn("门控", res["items"][1]["blocked_reason"])
+
+        # 非法 repo 名防路径遍历/SSRF
+        bad = server.model_catalog.list_hf_model_files("../etc/passwd")
+        self.assertFalse(bad["ok"])
+        self.assertIn("无效", bad["msg"])
+
+        # 展开门控仓库应直接拒绝
+        with mock.patch.object(server.model_catalog, "_hf_get_json", return_value={"id": "meta-llama/Llama-4-GGUF", "gated": True}):
+            gated_files = server.model_catalog.list_hf_model_files("meta-llama/Llama-4-GGUF")
+        self.assertFalse(gated_files["ok"])
+        self.assertTrue(gated_files["gated"])
+
+        # 展开公开仓库：精确比对大小区分 hit 与 size_mismatch
+        def fake_hf(url, timeout=12):
+            if "/tree/main" in url:
+                return [
+                    {"type": "file", "path": "model-q4.gguf", "lfs": {"size": 5000000000, "oid": "a" * 64}},
+                    {"type": "file", "path": "model-broken.gguf", "lfs": {"size": 6000000000, "oid": "b" * 64}},
+                    {"type": "file", "path": "model-new.gguf", "lfs": {"size": 4000000000, "oid": "c" * 64}},
+                ]
+            return {"id": "Qwen/Qwen3-8B-GGUF", "gated": False, "private": False}
+
+        with mock.patch.object(server.model_catalog, "_hf_get_json", side_effect=fake_hf):
+            listed = server.model_catalog.list_hf_model_files("Qwen/Qwen3-8B-GGUF", drive_files_by_name=drive_map)
+        self.assertTrue(listed["ok"])
+        by_file = {f["file"]: f for f in listed["files"]}
+        self.assertEqual(by_file["model-q4.gguf"]["drive_status"], "hit")
+        self.assertEqual(by_file["model-broken.gguf"]["drive_status"], "size_mismatch")
+        self.assertEqual(by_file["model-new.gguf"]["drive_status"], "miss")
+
+    def test_rate_limiter_enforces_two_per_window(self):
+        """S6：验证全局 2/min 配额滑动窗口节流器。"""
+        rl_path = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "rate_limiter.py"
+        rl_spec = importlib.util.spec_from_file_location("colab_rate_limiter", rl_path)
+        rl_mod = importlib.util.module_from_spec(rl_spec)
+        assert rl_spec.loader is not None
+        rl_spec.loader.exec_module(rl_mod)
+
+        state_file = self.private_dir / ".rate-test.json"
+        self.assertEqual(rl_mod.try_acquire(state_file, max_per_window=2, window_seconds=60.0), 0)
+        self.assertEqual(rl_mod.try_acquire(state_file, max_per_window=2, window_seconds=60.0), 0)
+        wait_sec = rl_mod.try_acquire(state_file, max_per_window=2, window_seconds=60.0)
+        self.assertGreater(wait_sec, 0)
+        self.assertLessEqual(wait_sec, 60)
+
+    def test_unified_config_renderer_and_supervise_llama_env(self):
+        """A1 & S10：验证统一配置渲染器支持 llama.cpp 并把 API_TOKEN 放入环境变量而非命令行明文。"""
+        import subprocess as sp
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "render_unified_config.py"
+        spec_data = {
+            "gpu_id": "l4",
+            "engine": "llama.cpp",
+            "format": "gguf",
+            "model_id": "qwen3-14b-q4",
+            "max_context": 32768,
+            "auto_cache_drive": True,
+            "assets": [{"role": "model", "name": "Qwen3-14B-Q4_K_M.gguf", "size": 9000000000, "sha256": "", "repo": "Qwen/Qwen3-14B-GGUF"}],
+        }
+        spec_file = self.root / "deploy-spec.json"
+        out_dir = self.root / "rendered"
+        spec_file.write_text(json.dumps(spec_data), encoding="utf-8")
+        env = os.environ.copy()
+        env.update({"API_TOKEN": "tok-secret-123", "FRP_TOKEN": "frp-secret-456", "VPS_HOST": "1.2.3.4"})
+        proc = sp.run(["python3", str(script), str(spec_file), str(out_dir)], env=env, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        llama_json = out_dir / "llama-server.json"
+        self.assertTrue(llama_json.is_file())
+        self.assertEqual(os.stat(llama_json).st_mode & 0o777, 0o600)
+        cfg_obj = json.loads(llama_json.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_obj["port"], 18080)
+        self.assertEqual(cfg_obj["model_id"], "qwen3-14b-q4")
+        self.assertEqual(cfg_obj["api_key"], "tok-secret-123")
+
+    def test_active_deploy_plan_frozen_and_dirty_detection(self):
+        """S12：运行中修改配置不会污染冻结的 active-deploy-plan.json，且准确标出待重启生效。"""
+        fake_scan = {"available": True, "files": [], "checked_at": "12:00:00", "error": ""}
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            cfg1 = server.normalize_config({
+                "gpuPool": ["g4", "a100"],
+                "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"],
+                "autoCacheDrive": True,
+                "interval": 300,
+                "stopMode": "forever",
+            })
+            plan = server.save_active_deploy_plan(cfg1)
+            self.assertEqual(plan["selectedModel"]["id"], "qwen4-35b-a3b-iq3-xxs-v3")
+
+            (self.private_dir / "daily-window.meta").write_text(
+                f"RUN_STARTED_AT={int(time.time()) - 60}\nMODE=auto\nGPU_POOL=g4,a100\n"
+                "END_SPEC=forever\nEND_DAY=today\nMAX_USAGE_SECONDS=0\n"
+                "RETRY_WAIT=90\nMAX_RETRY_WAIT=600\nCIRCUIT_BREAKER=20\n"
+                "KEEPALIVE_INTERVAL=300\nREAPPLY_ON_RECYCLE=true\nROUND=1\n",
+                encoding="utf-8",
+            )
+            meta = server.read_runtime_meta()
+            self.assertFalse(server.is_policy_dirty(cfg1, meta))
+
+            # 运行中改为仅 G4 + allowA4，不碰冻结文件，dirty 应为 True
+            cfg2 = server.normalize_config({
+                "gpuPool": ["g4"],
+                "selectedModel": server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-allowa4"],
+                "autoCacheDrive": True,
+                "stopMode": "forever",
+            })
+            self.assertTrue(server.is_policy_dirty(cfg2, meta))
+            frozen_after = server.load_active_deploy_plan()
+            self.assertEqual(frozen_after["selectedModel"]["id"], "qwen4-35b-a3b-iq3-xxs-v3")
+
+    def test_colab_state_supports_a100_std_hardware_match(self):
+        """验证 colab_state.py：inventory() 维持字符串契约，inventory_detailed() 与 session() 精确区分 A100 HIGH_RAM/STANDARD。"""
+        cs_path = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "colab_state.py"
+        cs_spec = importlib.util.spec_from_file_location("colab_state_mod", cs_path)
+        cs_mod = importlib.util.module_from_spec(cs_spec)
+        assert cs_spec.loader is not None
+        cs_spec.loader.exec_module(cs_mod)
+
+        std_out = "[a100_std-ninfer] m-s-1 | Hardware: A100 | Shape: STANDARD | Variant: GPU"
+        high_out = "[a100-ninfer] m-s-2 | Hardware: A100 | Shape: HIGH_RAM | Variant: GPU"
+        mismatch_out = "[a100_std-ninfer] m-s-3 | Hardware: A100 | Shape: HIGH_RAM | Variant: GPU"
+
+        with mock.patch.object(cs_mod, "query", return_value=std_out):
+            self.assertEqual(cs_mod.inventory(), {"a100_std-ninfer": "A100"})
+            self.assertEqual(cs_mod.inventory_detailed(), {"a100_std-ninfer": ("A100", "STANDARD")})
+            self.assertEqual(cs_mod.session("a100_std-ninfer", exclusive=True, allocating=True), "ONLINE")
+        with mock.patch.object(cs_mod, "query", return_value=mismatch_out):
+            self.assertEqual(cs_mod.session("a100_std-ninfer", exclusive=True, allocating=True), "UNKNOWN")
+        with mock.patch.object(cs_mod, "query", return_value=high_out):
+            self.assertEqual(cs_mod.inventory(), {"a100-ninfer": "A100"})
+            self.assertEqual(cs_mod.session("a100-ninfer", exclusive=True, allocating=True), "ONLINE")
+
+    def test_review_regressions_forged_size_sharded_and_injection(self):
+        """审查回归 High #1/#2/#3：伪造 size=0、分片 GGUF、前导连字符路径、save_and_restart 双入口联防。"""
+        fake_scan = {"available": True, "files": [], "checked_at": "12:00:00", "error": ""}
+        with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            # 1. 伪造 size: 0 企图绕过显存门槛 -> 必须 400
+            status, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": {
+                        "name": "FakeBig.gguf",
+                        "file": "FakeBig.gguf",
+                        "size_bytes": 0,
+                        "assets": [{"role": "model", "name": "FakeBig.gguf", "size": 0}],
+                    },
+                    "gpuPool": ["t4"],
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("字节大小", json.loads(raw.decode("utf-8"))["msg"])
+
+            # 2. 分片 GGUF 后端强拦截 -> 必须 400
+            status, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": {
+                        "name": "Big-00001-of-00003.gguf",
+                        "file": "Big-00001-of-00003.gguf",
+                        "assets": [{"role": "model", "name": "Big-00001-of-00003.gguf", "size": 5000000000}],
+                    },
+                    "gpuPool": ["g4"],
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("分片", json.loads(raw.decode("utf-8"))["msg"])
+
+            # 3. 参数注入前导连字符与路径遍历 -> 必须 400
+            status, _, _ = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": {
+                        "name": "evil",
+                        "file": "--revision=evil/bad.gguf",
+                        "assets": [{"role": "model", "name": "bad.gguf", "remote_path": "--revision=evil/bad.gguf", "size": 5000000000}],
+                    },
+                    "gpuPool": ["g4"],
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+
+            # 4. 伪造客户端小体积但后端 HF 权威缓存是大模型 -> 自动以权威体积覆盖并拦截 T4
+            server.model_catalog._put_cached_hf_asset_meta("BigOrg/BigModel", "huge.gguf", 60 * (1024 ** 3), "a" * 64)
+            status, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps({
+                    "selectedModel": {
+                        "name": "huge.gguf",
+                        "repo": "BigOrg/BigModel",
+                        "file": "huge.gguf",
+                        "assets": [{"role": "model", "name": "huge.gguf", "remote_path": "huge.gguf", "size": 1024, "repo": "BigOrg/BigModel"}],
+                    },
+                    "gpuPool": ["t4"],
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("显存不足", json.loads(raw.decode("utf-8"))["msg"])
+
+            # 5. save_and_restart 必须受宿主机双入口联防保护
+            with mock.patch.object(server, "get_external_runtime", return_value={"available": True, "active": True, "status_line": "PHASE 抢卡中"}):
+                status, _, raw = self.request(
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({"action": "save_and_restart"}),
+                    headers={"Content-Type": "application/json"},
+                )
+            self.assertEqual(status, 200)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertFalse(data["ok"])
+            self.assertIn("宿主机调度窗口正在运行", data["msg"])
+
+    def test_render_unified_config_blocks_newline_injection(self):
+        """审查回归 High #2：render_unified_config 拒绝带换行符的配置注入。"""
+        import subprocess as sp
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "render_unified_config.py"
+        spec_file = self.root / "bad-spec.json"
+        spec_file.write_text(json.dumps({
+            "engine": "ninfer",
+            "model_id": "bad\n[evil]",
+            "assets": [{"role": "model", "name": "ok.ninfer"}],
+        }), encoding="utf-8")
+        env = os.environ.copy()
+        env.update({"API_TOKEN": "tok", "FRP_TOKEN": "frp", "VPS_HOST": "1.2.3.4"})
+        proc = sp.run(["python3", str(script), str(spec_file), str(self.root / "out")], env=env, text=True, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_drive_scan_stale_snapshot_flag_and_short_ttl(self):
+        """OCR 回归 #4：Drive 扫描失败回退磁盘快照时透出 stale=True 与原始错误，并使用短 TTL。"""
+        cred_dir = self.private_dir / "credentials"
+        cred_dir.mkdir(parents=True, exist_ok=True)
+        (cred_dir / "rclone.conf").write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+        snap = self.private_dir / "drive-index-cache.json"
+        snap.write_text(json.dumps({
+            "checked_at": "10:00:00",
+            "files": [{"name": "demo.gguf", "size": 5 * (1024 ** 3), "size_gb": 5.0, "kind": "weight", "format": "gguf"}],
+        }), encoding="utf-8")
+
+        failed_proc = mock.Mock(returncode=1, stdout="", stderr="403 RATE_LIMIT_EXCEEDED")
+        server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] = 0.0
+        with mock.patch.object(server.model_catalog.shutil, "which", return_value="/usr/local/bin/rclone"), \
+             mock.patch.object(server.model_catalog.subprocess, "run", return_value=failed_proc) as run_mock:
+            cat = server.model_catalog.build_drive_models_catalog(self.private_dir, force=True)
+            self.assertTrue(cat["available"])
+            self.assertTrue(cat["stale"])
+            self.assertIn("403", cat["error"])
+            self.assertEqual(run_mock.call_count, 1)
+
+            # 模拟经过 50 秒（> STALE_TTL 45s 但 < 正常 TTL 300s），应触发重新扫描
+            server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] -= 50.0
+            cat2 = server.model_catalog.build_drive_models_catalog(self.private_dir, force=False)
+            self.assertTrue(cat2["stale"])
+            self.assertEqual(run_mock.call_count, 2)
+
+            # 真实 HTTP 接缝校验：/api/catalog 与 /api/drive-models 必须完整透出 stale=True 与 error
+            st_cat, _, raw_cat = self.request("GET", "/api/catalog?force=0")
+            self.assertEqual(st_cat, 200)
+            body_cat = json.loads(raw_cat.decode("utf-8"))
+            self.assertTrue(body_cat["drive"]["available"])
+            self.assertTrue(body_cat["drive"]["stale"])
+            self.assertIn("403", body_cat["drive"]["error"])
+
+            st_drv, _, raw_drv = self.request("GET", "/api/drive-models?force=0")
+            self.assertEqual(st_drv, 200)
+            body_drv = json.loads(raw_drv.decode("utf-8"))
+            self.assertTrue(body_drv["stale"])
+            self.assertIn("403", body_drv["error"])
+
+            # 无磁盘快照失败时同样使用 45s 短 TTL，不锁死 300s
+            snap.unlink()
+            server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] = 0.0
+            cat_fail = server.model_catalog.build_drive_models_catalog(self.private_dir, force=True)
+            self.assertFalse(cat_fail["available"])
+            calls_before = run_mock.call_count
+            server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] -= 50.0
+            server.model_catalog.build_drive_models_catalog(self.private_dir, force=False)
+            self.assertEqual(run_mock.call_count, calls_before + 1)
+
+    def test_restore_cache_remote_size_flags_and_probe_error_skips_upload(self):
+        """OCR 回归 #6 + v6.1：drive_api_remote_size 携带精简 fields 参数，探测超时/异常(-1)时跳过上传避免重复覆盖。"""
+        rc_path = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "restore_cache.py"
+        rc_spec = importlib.util.spec_from_file_location("restore_cache_mod", rc_path)
+        rc_mod = importlib.util.module_from_spec(rc_spec)
+        assert rc_spec.loader is not None
+        rc_spec.loader.exec_module(rc_mod)
+
+        fake_api_cfg = {"access_token": "tok-abc", "folder_id": "1FolderIdAbCdEf", "files": {}}
+        # 1. API 异常应返回 -1，且查询 URL 携带精简 fields=files(id,size)
+        with mock.patch.object(rc_mod, "_drive_api_request_json", side_effect=OSError("rateLimitExceeded")) as req_mock:
+            sz = rc_mod.drive_api_remote_size("big.gguf", api_cfg=fake_api_cfg)
+            self.assertEqual(sz, -1)
+            called_url = req_mock.call_args[0][1]
+            self.assertIn("fields=files%28id%2Csize%29", called_url)
+
+        # 2. 探测返回 -1 时重试后仍失败 -> 跳过上传，不调用 _drive_api_resumable_upload
+        models_dir = self.root / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        local_model = models_dir / "big.gguf"
+        local_model.write_bytes(b"123456")
+        spec_json = self.root / "spec.json"
+        spec_json.write_text(json.dumps({
+            "auto_cache_drive": True,
+            "assets": [{
+                "role": "model",
+                "name": "big.gguf",
+                "size": 6,
+            }],
+        }), encoding="utf-8")
+        report_json = self.root / "report.json"
+        report_json.write_text(json.dumps({"big.gguf": "hf"}), encoding="utf-8")
+
+        fake_conf = self.root / "drive_api.json"
+        fake_conf.write_text(json.dumps(fake_api_cfg), encoding="utf-8")
+        fake_lock = self.root / "upload.lock"
+        with mock.patch.object(rc_mod, "DRIVE_API_CONF", fake_conf), \
+             mock.patch.object(rc_mod, "UPLOAD_LOCK", fake_lock), \
+             mock.patch.object(rc_mod.shutil, "which", return_value="/usr/bin/curl"), \
+             mock.patch.object(rc_mod, "drive_api_remote_size", return_value=-1) as probe_mock, \
+             mock.patch.object(rc_mod.time, "sleep"), \
+             mock.patch.object(rc_mod, "_drive_api_resumable_upload") as upload_mock, \
+             mock.patch.object(rc_mod, "log") as log_mock:
+            rc_mod.upload_missing_to_drive(self.root, spec_json, None, report_path=report_json)
+            self.assertEqual(probe_mock.call_count, 2)
+            upload_mock.assert_not_called()
+            self.assertTrue(any(c.args[3] == "skipped-probe-error" for c in log_mock.call_args_list))
+
+    def test_deploy_unified_cleans_temp_spec_on_early_exit(self):
+        """OCR 回归 #5：deploy-unified.sh 提前退出时 trap 必须自动清理 deploy-spec-*.json。"""
+        import subprocess as sp
+
+        fake_root = self.root / "fake-deploy-root"
+        fake_scripts = fake_root / "scripts" / "ninfer"
+        fake_scripts.mkdir(parents=True, exist_ok=True)
+        real_script = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "deploy-unified.sh"
+        copied_script = fake_scripts / "deploy-unified.sh"
+        copied_script.write_text(real_script.read_text(encoding="utf-8"), encoding="utf-8")
+        copied_script.chmod(0o755)
+
+        temp_spec = fake_root / "private" / "deploy-spec-test123.json"
+        temp_spec.parent.mkdir(parents=True, exist_ok=True)
+        temp_spec.write_text("{}", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["NINFER_DEPLOY_SPEC"] = str(temp_spec)
+        proc = sp.run(["bash", str(copied_script)], env=env, text=True, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(temp_spec.exists(), "早退路径下临时 deploy-spec-*.json 应已被 trap 清理")
+
+    def test_redeploy_popen_failure_cleans_temp_spec(self):
+        """OCR 回归 #5：server.py redeploy 若 Popen 抛异常，须同步清理 deploy-spec-*.json 并返回 500。"""
+        stub_unified = self.root / "scripts" / "ninfer" / "deploy-unified.sh"
+        stub_unified.parent.mkdir(parents=True, exist_ok=True)
+        stub_unified.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+
+        fake_sessions = {
+            "known": True,
+            "items": [{"name": "g4-ninfer", "hardware": "G4"}],
+            "names": ["g4-ninfer"],
+            "error": "",
+        }
+        fake_scan = {"available": True, "stale": False, "files": [], "checked_at": "12:00:00", "error": ""}
+        with mock.patch.object(server, "get_cloud_sessions", return_value=fake_sessions), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=OSError("mock spawn failure")):
+            status, _, raw = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "redeploy"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 500)
+        self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+        leaked = list(self.private_dir.glob("deploy-spec-*.json"))
+        self.assertEqual(leaked, [], f"Popen 失败不应泄漏临时文件：{leaked}")
+
+        # 并发重部署互斥：若已有活跃 redeploy.pid，必须返回 HTTP 409 拒绝
+        (self.private_dir / "redeploy.pid").write_text(str(os.getpid()), encoding="utf-8")
+        with mock.patch.object(server, "get_cloud_sessions", return_value=fake_sessions):
+            st_conflict, _, raw_conflict = self.request(
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "redeploy"}),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st_conflict, 409)
+        self.assertIn("正在执行中", json.loads(raw_conflict.decode("utf-8"))["msg"])
+
+    def test_ocr_v51_security_and_deploy_state_guards(self):
+        """OCR + v5.2 独立审查回归：校验固定版本 rclone+SHA256、部署状态机、防自杀与前端防护。"""
+        repo_root = Path(__file__).resolve().parent.parent
+        dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("RCLONE_VERSION=1.76.1", dockerfile)
+        self.assertIn("sha256sum -c -", dockerfile)
+        self.assertNotIn("rclone-current", dockerfile)
+
+        remote_sh = (repo_root / "scripts" / "ninfer" / "deploy-unified-remote.sh").read_text(encoding="utf-8")
+        # v6.1 防 Colab 反滥用秒杀守卫：本地 Docker 保留固定版 rclone+SHA256，但 Colab 远端严禁安装或执行 rclone
+        self.assertNotIn("ensure_rclone", remote_sh)
+        self.assertNotIn("rclone copyto", remote_sh)
+        self.assertNotIn("downloads.rclone.org", remote_sh)
+        self.assertIn("DRIVE_API_FILE=\"/root/.config/colab-drive/api.json\"", remote_sh)
+        self.assertIn("liburing2", remote_sh, "命中预编译 NInfer 缓存时必须确保安装运行时库 liburing2")
+        self.assertIn("trap on_exit EXIT", remote_sh)
+        self.assertNotIn("zstd rclone", remote_sh)
+
+        supervise_py = (repo_root / "scripts" / "ninfer" / "supervise.py").read_text(encoding="utf-8")
+        self.assertIn("SUPERVISING:{deploy_id}", supervise_py)
+
+        deploy_sh = (repo_root / "scripts" / "ninfer" / "deploy-unified.sh").read_text(encoding="utf-8")
+        self.assertIn("DEPLOY_ID=", deploy_sh)
+        self.assertIn("colab restart-kernel", deploy_sh)
+        self.assertIn("[p]ython3 /content/supervise", deploy_sh)
+        self.assertIn("SUPERVISING:${DEPLOY_ID}", deploy_sh)
+        self.assertIn("已被新批次接管", deploy_sh)
+
+        html = (repo_root / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("saveSeq: 0", html)
+        self.assertIn("busyButtons: new Set()", html)
+        self.assertIn("App.pos === 5 ? 5", html)
+        self.assertIn("sticky-dock", html)
+        self.assertIn("computeClientPreflight", html)
+        self.assertIn("dd.available && dd.stale", html)
+        self.assertIn("const saved = await persistDraftConfig(true);", html)
+
+    def test_v53_preflight_gate_smart_rules_and_drive_quota(self):
+        """v5.3：智能严格前置门禁（Colab 余额 + 按需云盘连通/剩余容量 + 纯 HF 关回传放行）。"""
+        ok_usage = {"known": True, "balance": 100.0, "rate": 1.0, "assignments": 0, "error": ""}
+        zero_usage = {"known": True, "balance": 0.0, "rate": 0.0, "assignments": 0, "error": ""}
+        empty_sessions = {"known": True, "items": [], "names": [], "error": ""}
+        ok_vps = {"mode": "vps_frp", "known": True, "ok": True, "latency_ms": 10.0, "error": ""}
+        small_quota = {
+            "known": True,
+            "total": 15 * (1024 ** 3),
+            "used": 10 * (1024 ** 3),
+            "free": 5 * (1024 ** 3),
+            "total_text": "15.00 GiB",
+            "used_text": "10.00 GiB",
+            "free_text": "5.00 GiB",
+            "free_gb": 5.0,
+        }
+        drive_small_ok = {"available": True, "stale": False, "files": [], "quota": small_quota, "error": ""}
+        drive_down = {"available": False, "stale": False, "files": [], "quota": {"known": False}, "error": "rclone offline"}
+
+        hf_big_model = {
+            "id": "hf-demo-big",
+            "name": "DemoOrg / big-14b.gguf",
+            "repo": "DemoOrg/DemoRepo",
+            "file": "big-14b.gguf",
+            "assets": [{"role": "model", "name": "big-14b.gguf", "remote_path": "big-14b.gguf", "size": 10 * (1024 ** 3), "repo": "DemoOrg/DemoRepo"}],
+        }
+        server.model_catalog._put_cached_hf_asset_meta("DemoOrg/DemoRepo", "big-14b.gguf", 10 * (1024 ** 3), "b" * 64)
+
+        with mock.patch.object(server, "get_cloud_sessions", return_value=empty_sessions), \
+             mock.patch.object(server, "get_vps_tunnel_status", return_value=ok_vps), \
+             mock.patch.object(server, "start_window_with_config", return_value=(True, "started")) as start_mock:
+            # 1. Colab 余额为 0 -> HTTP 400 拦截
+            with mock.patch.object(server, "get_colab_usage", return_value=zero_usage), \
+                 mock.patch.object(server.model_catalog, "scan_drive_files", return_value=drive_small_ok):
+                st, _, raw = self.request("POST", "/api/action", body=json.dumps({"action": "start"}), headers={"Content-Type": "application/json"})
+                self.assertEqual(st, 400)
+                self.assertIn("余额", json.loads(raw.decode("utf-8"))["msg"])
+
+            # 2. 选 HF 10GiB 模型 + 开启自动回传，但云盘仅剩 5GiB -> HTTP 400 拦截
+            with mock.patch.object(server, "get_colab_usage", return_value=ok_usage), \
+                 mock.patch.object(server.model_catalog, "scan_drive_files", return_value=drive_small_ok):
+                st, _, raw = self.request(
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({"action": "start", "config": {"selectedModel": hf_big_model, "gpuPool": ["g4"], "autoCacheDrive": True}}),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 400)
+                self.assertIn("不足以存下", json.loads(raw.decode("utf-8"))["msg"])
+
+            # 3. 同一 HF 模型关闭自动回传 -> 即使云盘彻底断连也放行
+            with mock.patch.object(server, "get_colab_usage", return_value=ok_usage), \
+                 mock.patch.object(server.model_catalog, "scan_drive_files", return_value=drive_down):
+                st, _, raw = self.request(
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({"action": "start", "config": {"selectedModel": hf_big_model, "gpuPool": ["g4"], "autoCacheDrive": False}}),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+                start_mock.assert_called_once()
+
+    def test_v53_local_forward_fallback_without_vps(self):
+        """v5.3：未配置 VPS_HOST/FRP_TOKEN 时自动降级本机转发模式且跳过渲染 frpc.toml。"""
+        import subprocess as sp
+
+        (self.cred_dir / "ninfer.env").write_text('API_TOKEN="only-api-token"\n', encoding="utf-8")
+        ep = server.resolve_endpoint_info()
+        self.assertEqual(ep["access_mode"], "local_forward")
+        self.assertEqual(ep["base_url"], "http://127.0.0.1:18080")
+        vps = server._refresh_vps_tunnel_status()
+        self.assertTrue(vps["known"] and vps["ok"])
+        self.assertEqual(vps["mode"], "local_forward")
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "render_unified_config.py"
+        spec_file = self.root / "local-spec.json"
+        out_dir = self.root / "local-out"
+        spec_file.write_text(json.dumps({
+            "engine": "llama.cpp",
+            "model_id": "qwen-7b",
+            "assets": [{"role": "model", "name": "qwen-7b.gguf"}],
+        }), encoding="utf-8")
+        env = {"PATH": os.environ.get("PATH", ""), "API_TOKEN": "local-tok"}
+        proc = sp.run(["python3", str(script), str(spec_file), str(out_dir)], env=env, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((out_dir / "llama-server.json").is_file())
+        self.assertFalse((out_dir / "frpc.toml").exists())
+
+    def test_v53_hf_search_and_files_usable_classification(self):
+        """v5.3：HF 搜索与量化文件列表明确标注 usable / unusable_reason 并将可用项置顶。"""
+        fake_repos = [
+            {"id": "Org/OnlySafetensors", "downloads": 99999, "gated": False, "private": False, "siblings": [{"rfilename": "model.safetensors"}]},
+            {"id": "Org/GatedGGUF", "downloads": 88888, "gated": True, "private": False, "siblings": [{"rfilename": "a.gguf"}]},
+            {"id": "Org/UsableGGUF", "downloads": 5000, "gated": False, "private": False, "siblings": [{"rfilename": "ok-q4.gguf"}]},
+        ]
+        with mock.patch.object(server.model_catalog, "_hf_get_json", return_value=fake_repos):
+            res = server.model_catalog.search_hf_models("Org", fmt="all", limit=10)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items"][0]["repo"], "Org/UsableGGUF")
+        self.assertTrue(res["items"][0]["usable"])
+        unusable_map = {it["repo"]: it for it in res["items"] if not it["usable"]}
+        self.assertIn("Org/OnlySafetensors", unusable_map)
+        self.assertIn("Org/GatedGGUF", unusable_map)
+        self.assertTrue(unusable_map["Org/OnlySafetensors"]["unusable_reason"])
+
+        fake_meta = {"id": "Org/UsableGGUF", "gated": False, "private": False}
+        fake_tree = [
+            {"type": "file", "path": "huge-120g.gguf", "size": 120 * (1024 ** 3)},
+            {"type": "file", "path": "part-00001-of-00002.gguf", "size": 5 * (1024 ** 3)},
+            {"type": "file", "path": "ok-q4.gguf", "size": 4 * (1024 ** 3)},
+        ]
+        with mock.patch.object(server.model_catalog, "_hf_get_json", side_effect=[fake_meta, fake_tree]):
+            fres = server.model_catalog.list_hf_model_files("Org/UsableGGUF")
+        self.assertTrue(fres["ok"])
+        self.assertEqual(fres["files"][0]["file"], "ok-q4.gguf")
+        self.assertTrue(fres["files"][0]["usable"])
+        by_name = {f["file"]: f for f in fres["files"]}
+        self.assertFalse(by_name["huge-120g.gguf"]["usable"])
+        self.assertFalse(by_name["part-00001-of-00002.gguf"]["usable"])
+        self.assertIn("显存", by_name["huge-120g.gguf"]["unusable_reason"])
+        self.assertIn("分片", by_name["part-00001-of-00002.gguf"]["unusable_reason"])
+
+    def test_v53_restore_cache_skips_upload_when_quota_full(self):
+        """v5.3：远端回传云盘前若剩余空间不足，记录 skipped-quota-full 跳过上传。"""
+        rc_path = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "restore_cache.py"
+        rc_spec = importlib.util.spec_from_file_location("restore_cache_quota_mod", rc_path)
+        rc_mod = importlib.util.module_from_spec(rc_spec)
+        assert rc_spec.loader is not None
+        rc_spec.loader.exec_module(rc_mod)
+
+        models_dir = self.root / "models_q"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        (models_dir / "big.gguf").write_bytes(b"123456")
+        spec_json = self.root / "spec_q.json"
+        spec_json.write_text(json.dumps({"auto_cache_drive": True, "assets": [{"role": "model", "name": "big.gguf", "size": 6}]}), encoding="utf-8")
+        rep_json = self.root / "rep_q.json"
+        rep_json.write_text(json.dumps({"big.gguf": "hf"}), encoding="utf-8")
+        fake_api_conf = self.root / "drive_api_q.json"
+        fake_api_conf.write_text(
+            json.dumps({"access_token": "tok-test", "folder_id": "1FolderId123456", "free_bytes": 1024, "files": {}}),
+            encoding="utf-8",
+        )
+        fake_lock = self.root / "upload_q.lock"
+
+        # 构造 root 使 root / 'models' 指向 models_q
+        sub_root = self.root / "quota_root"
+        (sub_root / "models").mkdir(parents=True, exist_ok=True)
+        (sub_root / "models" / "big.gguf").write_bytes(b"123456")
+
+        with mock.patch.object(rc_mod, "DRIVE_API_CONF", fake_api_conf), \
+             mock.patch.object(rc_mod, "UPLOAD_LOCK", fake_lock), \
+             mock.patch.object(rc_mod.shutil, "which", return_value="/usr/bin/curl"), \
+             mock.patch.object(rc_mod, "drive_api_remote_size", return_value=None), \
+             mock.patch.object(rc_mod, "drive_api_remote_free_bytes", return_value=1024), \
+             mock.patch.object(rc_mod, "_drive_api_resumable_upload") as upload_mock, \
+             mock.patch.object(rc_mod, "log") as log_mock:
+            rc_mod.upload_missing_to_drive(sub_root, spec_json, None, report_path=rep_json)
+            upload_mock.assert_not_called()
+            self.assertTrue(any(c.args[3] == "skipped-quota-full" for c in log_mock.call_args_list))
+
+    def test_v54_winner_triggers_force_refresh_and_immediate_acquired_session(self):
+        """v5.4 回归：刚抢到卡写 winner 时若云端列表命中旧空缓存，必须穿透刷新并即时暴露已抢到会话，且停机残留不误报。"""
+        (self.private_dir / "acquire-gpu.winner").write_text("g4\n", encoding="utf-8")
+        (self.private_dir / "daily-window.status").write_text(
+            "PHASE 2026-12-26 17:37:12 已抢到 g4-ninfer\n", encoding="utf-8"
+        )
+        stale_cloud = {"known": True, "items": [], "checked_at": "17:37:00", "error": ""}
+        fake_probes = {
+            "cloud": stale_cloud,
+            "usage": {"known": True, "balance": 2491.38, "rate": 0.0, "assignments": 0, "error": ""},
+            "public_health": {"known": True, "ok": False, "code": 502, "error": ""},
+            "vps_tunnel": {"known": True, "ok": True, "latency_ms": 10.0, "error": ""},
+        }
+        fake_drive = {"available": True, "stale": False, "files": [], "models": [], "quota": {"known": False}, "error": ""}
+
+        # 场景 1：调度在跑 + 刚写入 winner，即使 force 刷新瞬时仍延迟，也应立刻暴露 g4-ninfer 且触发通知
+        with mock.patch.object(server, "get_running_process", return_value=(10961, False)), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server, "get_cloud_sessions", return_value=stale_cloud) as force_cloud, \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_drive), \
+             mock.patch.object(server, "maybe_dispatch_notifications") as notify_mock:
+            st, _, raw = self.request("GET", "/api/status")
+        self.assertEqual(st, 200)
+        data = json.loads(raw.decode("utf-8"))
+        force_cloud.assert_called_once_with(force=True)
+        self.assertTrue(data["has_existing_machine"])
+        self.assertEqual(data["session"], "g4-ninfer")
+        self.assertFalse(data["acquiring"])
+        self.assertGreaterEqual(data["pos"], 2)
+        self.assertTrue(notify_mock.call_args.args[1], "应立即以 has_existing_machine=True 触发通知分发")
+
+        # 场景 2（反例）：调度已停止且云端确认无实例，残留 winner 不得误报在线机器
+        (self.private_dir / "daily-window.status").write_text(
+            "STOPPED 2026-12-26 17:37:24 手动收盘\n", encoding="utf-8"
+        )
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server, "get_cloud_sessions", return_value=stale_cloud) as force_cloud2, \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_drive):
+            st2, _, raw2 = self.request("GET", "/api/status")
+        self.assertEqual(st2, 200)
+        data2 = json.loads(raw2.decode("utf-8"))
+        force_cloud2.assert_not_called()
+        self.assertFalse(data2["has_existing_machine"])
+
+    def test_v54_frontend_html_contains_loading_expand_log_and_alert_hooks(self):
+        """v5.4 前端守卫：当前节点加载动效、日志放大隐藏模型区并可缩小、抢到强提醒与中断提示齐全。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "is-loading",
+            "rail-spinner",
+            "btnExpandLog",
+            "log-expanded",
+            "milestoneBanner",
+            "btnSoundToggle",
+            "playAlertTone",
+            "staleNoticeBanner",
+            "prefers-reduced-motion",
+        ):
+            self.assertIn(token, html, f"前端缺少 v5.4 关键交互钩子：{token}")
+
+    def test_v55_rclone_fast_upload_and_ssh_without_force_polling(self):
+        """v5.5 + v6.1 回归：本地预解析短效 Drive API v3 凭据（零 rclone 入 Colab）、无头跳过 90s drivemount、轮询去 --force 并检测部署中回收退出码 42。"""
+        import subprocess as sp
+
+        repo_root = Path(__file__).resolve().parent.parent
+        deploy_sh = (repo_root / "scripts" / "ninfer" / "deploy-unified.sh").read_text(encoding="utf-8")
+        remote_sh = (repo_root / "scripts" / "ninfer" / "deploy-unified-remote.sh").read_text(encoding="utf-8")
+        mount_sh = (repo_root / "scripts" / "ninfer" / "mount-drive.sh").read_text(encoding="utf-8")
+        restore_py = (repo_root / "scripts" / "ninfer" / "restore_cache.py").read_text(encoding="utf-8")
+
+        self.assertIn("prepare_drive_token.py", deploy_sh)
+        self.assertIn("/content/.drive-api.json", deploy_sh)
+        self.assertNotIn('colab upload -s "$SESSION" "$RCLONE_LOCAL"', deploy_sh)
+        self.assertNotIn('colab upload -s "$session" "$RCLONE_CONF"', mount_sh)
+        self.assertIn("ssh_exec()", deploy_sh)
+        self.assertIn("exit 42", deploy_sh)
+        self.assertNotIn('state_line="$(colab ssh --force', deploy_sh)
+        self.assertIn("mv -f /content/.drive-api.json \"$DRIVE_API_FILE\"", remote_sh)
+        self.assertIn("chmod 600 \"$DRIVE_API_FILE\"", remote_sh)
+        self.assertNotIn("['rclone'", restore_py, "restore_cache.py 严禁在 Colab 容器内调用 rclone 子进程")
+        self.assertNotIn("shutil.which('rclone')", restore_py, "restore_cache.py 严禁在 Colab 容器内探测/调用 rclone")
+
+        # 实测 mount-drive.sh：在无头非 TTY 且存在有效 [gdrive] rclone.conf 时跳过 drivemount 秒退 0 且绝不上传 rclone.conf
+        fake_root = self.root / "mount_fast_root"
+        fake_scripts = fake_root / "scripts" / "ninfer"
+        fake_creds = fake_root / "private" / "credentials"
+        fake_scripts.mkdir(parents=True, exist_ok=True)
+        fake_creds.mkdir(parents=True, exist_ok=True)
+        (fake_creds / "rclone.conf").write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+        for fn in ("mount-drive.sh", "colab_state.py"):
+            src = repo_root / "scripts" / "ninfer" / fn
+            dst = fake_scripts / fn
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            dst.chmod(0o755)
+        fake_bin = self.root / "fake_mount_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        events = self.root / "mount_events.log"
+        cli = fake_bin / "colab"
+        cli.write_text(
+            f"#!/bin/sh\necho \"$1\" >> \"{events}\"\n"
+            "case \"$1\" in\n"
+            "  sessions) echo '[g4-ninfer] vm-1 | Hardware: G4 | Shape: Standard | Variant: GPU' ;;\n"
+            "  ssh) exit 1 ;;\n"
+            "  upload) exit 98 ;;\n"
+            "  drivemount) exit 99 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        proc = sp.run(
+            ["bash", str(fake_scripts / "mount-drive.sh"), "g4-ninfer"],
+            stdin=sp.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        called = events.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("drivemount", called, "无头且具备有效 rclone.conf 时不得再调用 90s 超时的 drivemount")
+        self.assertNotIn("upload", called, "mount-drive.sh 严禁再把本地 rclone.conf 上传到 Colab")
+
+    def test_v61_prepare_drive_token_and_zero_rclone_drive_api_download(self):
+        """v6.1 回归：本地 prepare_drive_token 生成 600 权限短效清单（不含 refresh_token），远端 restore_cache 纯 curl 直连 Drive API v3 且零 rclone。"""
+        import hashlib
+        import stat
+
+        repo_root = Path(__file__).resolve().parent.parent
+        prep_path = repo_root / "scripts" / "ninfer" / "prepare_drive_token.py"
+        prep_spec = importlib.util.spec_from_file_location("prepare_drive_token_mod", prep_path)
+        prep_mod = importlib.util.module_from_spec(prep_spec)
+        assert prep_spec.loader is not None
+        prep_spec.loader.exec_module(prep_mod)
+
+        # 构造即将过期的本地 rclone.conf 与假 rclone（模拟刷新并输出 about / dirs / files）
+        fake_conf = self.root / "local_rclone.conf"
+        fake_conf.write_text(
+            '[gdrive]\ntype = drive\nscope = drive\n'
+            'token = {"access_token":"old-tok","refresh_token":"super-secret-refresh","expiry":"2020-01-01T00:00:00Z"}\n',
+            encoding="utf-8",
+        )
+        fake_rclone = self.root / "fake_rclone.py"
+        fake_rclone.write_text(
+            "#!/usr/bin/env python3\n"
+            "import configparser, json, sys\n"
+            "args = sys.argv[1:]\n"
+            "cfg_idx = args.index('--config') + 1\n"
+            "cfg_path = args[cfg_idx]\n"
+            "if args[0] == 'about':\n"
+            "    cp = configparser.ConfigParser()\n"
+            "    cp.read(cfg_path)\n"
+            "    tok = json.loads(cp['gdrive']['token'])\n"
+            "    tok['access_token'] = 'fresh-short-lived-token'\n"
+            "    tok['expiry'] = '2099-01-01T00:00:00Z'\n"
+            "    cp['gdrive']['token'] = json.dumps(tok)\n"
+            "    with open(cfg_path, 'w') as f: cp.write(f)\n"
+            "    print(json.dumps({'total': 100000000000, 'used': 1000000000, 'free': 99000000000}))\n"
+            "elif '--dirs-only' in args:\n"
+            "    print(json.dumps([{'Name': 'LLM_Models', 'ID': '1FolderIdAbCdEf'}]))\n"
+            "else:\n"
+            "    print(json.dumps([{'Name': 'demo.ninfer', 'ID': '1FileIdAbCdEf1234', 'Size': 5}]))\n",
+            encoding="utf-8",
+        )
+        fake_rclone.chmod(0o755)
+
+        out_manifest = self.root / "drive-api.json"
+        manifest = prep_mod.prepare_drive_api_manifest(out_manifest, rclone_conf=fake_conf, rclone_bin=str(fake_rclone))
+        self.assertEqual(stat.S_IMODE(out_manifest.stat().st_mode), 0o600)
+        raw_text = out_manifest.read_text(encoding="utf-8")
+        self.assertNotIn("super-secret-refresh", raw_text, "严禁把永久 refresh_token 导出到远端清单")
+        self.assertEqual(manifest["access_token"], "fresh-short-lived-token")
+        self.assertEqual(manifest["folder_id"], "1FolderIdAbCdEf")
+        self.assertEqual(manifest["files"]["demo.ninfer"]["id"], "1FileIdAbCdEf1234")
+        # 确认未篡改原始 rclone.conf
+        self.assertIn("old-tok", fake_conf.read_text(encoding="utf-8"))
+
+        # 实测 restore_cache.py 通过 drive_api 使用 curl -H @<hdr> 下载并校验 sha256
+        rc_path = repo_root / "scripts" / "ninfer" / "restore_cache.py"
+        rc_spec = importlib.util.spec_from_file_location("restore_cache_v61_mod", rc_path)
+        rc_mod = importlib.util.module_from_spec(rc_spec)
+        assert rc_spec.loader is not None
+        rc_spec.loader.exec_module(rc_mod)
+
+        captured = {"calls": 0}
+        def fake_run(cmd, **kwargs):
+            captured["calls"] += 1
+            captured["cmd"] = list(cmd)
+            out_idx = cmd.index("-o") + 1
+            hdr_idx = cmd.index("-H") + 1
+            hdr_arg = cmd[hdr_idx]
+            self.assertTrue(hdr_arg.startswith("@"), "必须通过 -H @<file> 传令牌防止 ps aux 泄露")
+            hdr_text = Path(hdr_arg[1:]).read_text(encoding="utf-8")
+            self.assertIn("Authorization: Bearer fresh-short-lived-token", hdr_text)
+            if captured["calls"] == 1:
+                Path(cmd[out_idx]).write_text(
+                    json.dumps({"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="403", stderr="")
+            Path(cmd[out_idx]).write_bytes(b"hello")
+            return mock.Mock(returncode=0, stdout="200", stderr="")
+
+        asset = rc_mod.Asset("demo.ninfer", 5, hashlib.sha256(b"hello").hexdigest())
+        dl_dir = self.root / "dl_v61"
+        with mock.patch.object(rc_mod, "DRIVE_API_CONF", out_manifest), \
+             mock.patch.object(rc_mod.shutil, "which", return_value="/usr/bin/curl"), \
+             mock.patch.object(rc_mod.time, "sleep"), \
+             mock.patch.object(rc_mod.subprocess, "run", side_effect=fake_run):
+            target, src = rc_mod.fetch_with_source(asset, dl_dir, None)
+        self.assertEqual(captured["calls"], 2, "遇到瞬时 403 userRateLimitExceeded 必须自动重试")
+        self.assertEqual(src, "drive_api")
+        self.assertEqual(target.read_bytes(), b"hello")
+        self.assertEqual(captured["cmd"][0], "curl")
+        self.assertTrue(any("1FileIdAbCdEf1234?alt=media&acknowledgeAbuse=true" in a for a in captured["cmd"]))
+
+        # 验证 server.py 进度识别兼容 drive_api
+        log_file = self.log_dir / "deploy-unified.log"
+        log_file.write_text(
+            "2026-12-26 21:20:01 [RUNNING:deploy-2] CACHE stage=drive_api asset=demo.ninfer result=downloaded seconds=6.00\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(server.detect_deploy_substage("g4-ninfer"), "从 Google 云盘极速拉取缓存")
+
+        # 验证 render_unified_config 默认视觉预算安全保持 1GiB（G4 稳态）并支持安全环境变量覆写
+        import subprocess as sp
+        render_script = repo_root / "scripts" / "ninfer" / "render_unified_config.py"
+        spec_v = self.root / "ninfer-vision-spec.json"
+        spec_v.write_text(json.dumps({
+            "engine": "ninfer",
+            "model_id": "qwen4-35b-a3b-uncensored",
+            "max_context": 524288,
+            "assets": [{"role": "model", "name": "demo.ninfer"}],
+        }), encoding="utf-8")
+        out_default = self.root / "out_vision_default"
+        r1 = sp.run(
+            ["python3", str(render_script), str(spec_v), str(out_default)],
+            env={"PATH": os.environ.get("PATH", ""), "API_TOKEN": "tok-v"},
+            text=True, capture_output=True,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn('memory_budget = "1GiB"', (out_default / "ninfer.local.toml").read_text(encoding="utf-8"))
+
+        out_custom = self.root / "out_vision_custom"
+        r2 = sp.run(
+            ["python3", str(render_script), str(spec_v), str(out_custom)],
+            env={"PATH": os.environ.get("PATH", ""), "API_TOKEN": "tok-v", "VISION_MEMORY_BUDGET": "6GiB"},
+            text=True, capture_output=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn('memory_budget = "6GiB"', (out_custom / "ninfer.local.toml").read_text(encoding="utf-8"))
+
+    def test_v55_deploy_substage_parses_compile_progress_and_ignores_upload_line(self):
+        """v5.5 回归：上传 supervise.py 不得误判为拉起守护，应倒序精准解析最新编译进度 [1008/1020] 与真正 SUPERVISING。"""
+        log_file = self.log_dir / "deploy-unified.log"
+        log_file.write_text(
+            "[colab] Uploaded '/app/scripts/ninfer/supervise.py' to '/content/supervise.py'\n"
+            "2026-12-26 18:09:45 [RUNNING:deploy-1] CACHE stage=hf asset=a.ninfer result=downloaded seconds=104.21\n"
+            "2026-12-26 18:15:07 [RUNNING:deploy-1] [1008/1020] Building CUDA object src/ops/launch.cu.o\n",
+            encoding="utf-8",
+        )
+        sub = server.detect_deploy_substage("g4-ninfer")
+        self.assertIn("1008/1020", sub)
+        self.assertNotIn("拉起", sub)
+
+        log_file.write_text(
+            log_file.read_text(encoding="utf-8")
+            + "2026-12-26 18:18:00 [SUPERVISING:deploy-1] 启动 supervise.py 守护服务\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(server.detect_deploy_substage("g4-ninfer"), "拉起推理引擎与隧道守护")
+
+    def test_v55_auto_start_config_and_scheduler_tick(self):
+        """v5.5：定时启动配置规范化（可开关）、到点自检自动开抢、当日防重及关闭不触发。"""
+        cfg_off = server.normalize_config({"autoStartEnabled": False, "autoStartHour": 8, "autoStartMinute": 30})
+        self.assertFalse(cfg_off["autoStartEnabled"])
+        self.assertEqual(cfg_off["autoStartHour"], "08")
+        self.assertEqual(cfg_off["autoStartMinute"], "30")
+
+        cfg_on = server.normalize_config({"autoStartEnabled": True, "autoStartHour": 9, "autoStartMinute": 15, "reapplyOnDeployRecycle": False})
+        self.assertTrue(cfg_on["autoStartEnabled"])
+        self.assertFalse(cfg_on["reapplyOnDeployRecycle"])
+        server.save_config(cfg_on)
+
+        now_hit = server.datetime(2026, 12, 27, 9, 16, 0)
+        fake_probes = {
+            "cloud": {"known": True, "items": [], "checked_at": "09:16:00", "error": ""},
+            "usage": {"known": True, "balance": 100.0, "rate": 0.0, "assignments": 0, "error": ""},
+            "public_health": {"known": True, "ok": False, "code": 502, "error": ""},
+            "vps_tunnel": {"known": True, "ok": True, "latency_ms": 10.0, "error": ""},
+        }
+        fake_drive = {"available": True, "stale": False, "files": [], "models": [], "quota": {"known": True, "free": 10**12}, "error": ""}
+
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "is_stopping", return_value=False), \
+             mock.patch.object(server, "get_external_runtime", return_value={"available": False, "active": False}), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_drive), \
+             mock.patch.object(server, "evaluate_preflight_gate", return_value={"ready": True, "blockers": [], "checks": []}), \
+             mock.patch.object(server, "start_window_with_config", return_value=(True, "ok")) as start_mock:
+            res1 = server.maybe_trigger_auto_start(now_dt=now_hit)
+            res2 = server.maybe_trigger_auto_start(now_dt=now_hit)  # 同一天同时间不得重复触发
+        self.assertEqual(res1["status"], "triggered")
+        self.assertEqual(res2["status"], "already_triggered")
+        start_mock.assert_called_once()
+
+        # 关闭开关时即使到点也绝不触发
+        server.save_config(cfg_off)
+        with mock.patch.object(server, "start_window_with_config") as start_mock2:
+            res_off = server.maybe_trigger_auto_start(now_dt=server.datetime(2026, 12, 27, 8, 31, 0))
+        self.assertEqual(res_off["status"], "disabled")
+        start_mock2.assert_not_called()
+
+    def test_v55_deploy_recycle_reapply_policy_and_daily_window_script(self):
+        """v5.5：部署途中机器被回收的自动回退重抢开关（env 传递、meta 读取、dirty 判定与 daily-window.sh 退出码 42 处理）。"""
+        repo_root = Path(__file__).resolve().parent.parent
+        dw_sh = (repo_root / "scripts" / "ninfer" / "daily-window.sh").read_text(encoding="utf-8")
+        self.assertIn("REAPPLY_ON_DEPLOY_RECYCLE", dw_sh)
+        self.assertIn("deploy_rc", dw_sh)
+        self.assertIn("42", dw_sh)
+
+        # 验证 read_runtime_meta 与 is_policy_dirty 支持 reapplyOnDeployRecycle
+        (self.private_dir / "daily-window.meta").write_text(
+            "RUN_STARTED_AT=100\nMODE=g4\nGPU_POOL=g4\nEND_SPEC=forever\nREAPPLY_ON_RECYCLE=true\nREAPPLY_ON_DEPLOY_RECYCLE=false\n",
+            encoding="utf-8",
+        )
+        meta = server.read_runtime_meta(running=True)
+        self.assertFalse(meta["active_policy"]["reapplyOnDeployRecycle"])
+        cfg_true = server.normalize_config({"mode": "g4", "stopMode": "forever", "reapplyOnDeployRecycle": True})
+        self.assertTrue(server.is_policy_dirty(cfg_true, meta))
+
+    def test_v55_frontend_contains_auto_start_and_deploy_recycle_controls(self):
+        """v5.5 前端守卫：定时启动开关/时间选择器、部署途中回收自动回退开关与顶部定时开抢胶囊齐全。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "cfgAutoStartEnabled",
+            "cfgAutoStartHour",
+            "cfgAutoStartMinute",
+            "cfgReapplyOnDeployRecycle",
+            "autoStartPill",
+            "autoStartHint",
+            "heroKeepalivePill",
+            "statusOrbModal",
+            "orbModelBadge",
+            "orbKeepaliveBadge",
+            "cfgOrbReopenSec",
+            'if (raw === null || raw === "") return 60;',
+        ):
+            self.assertIn(token, html, f"前端缺少 v5.5 关键配置控件：{token}")
+
+    def test_v60_orphan_session_parsing_no_stale_deploy_and_actions(self):
+        """v6.0 回归：识别 [?] 孤儿会话及其 endpoint，不串显陈旧部署日志，并支持安全释放接口。"""
+        raw_out = (
+            "[?] gpu-g4-s-use5a0-rvcmd9tcc6zg | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+            "[?] gpu-a100-s-use1b2-abcdef123456 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"
+        )
+        known, items, err = server.parse_sessions_output(raw_out)
+        self.assertTrue(known, err)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0]["orphaned"])
+        self.assertEqual(items[0]["endpoint"], "gpu-g4-s-use5a0-rvcmd9tcc6zg")
+        self.assertIn("未登记 G4", items[0]["display_name"])
+
+        # 写入陈旧部署完成日志，验证孤儿状态下 /api/status 绝不误显“部署完成，入口健康检查通过”
+        (self.log_dir / "deploy-unified.log").write_text(
+            "2026-12-26 18:17:37 统一部署完成，公网健康检查通过（会话 g4-ninfer · deploy-old）\n",
+            encoding="utf-8",
+        )
+        fake_probes = {
+            "cloud": {"known": True, "items": [items[0]], "checked_at": "18:52:00", "error": ""},
+            "usage": {"known": True, "balance": 2485.3, "rate": 12.35, "assignments": 1, "error": ""},
+            "public_health": {"known": True, "ok": False, "code": 502, "error": ""},
+            "vps_tunnel": {"known": True, "ok": True, "latency_ms": 1.6, "error": ""},
+        }
+        fake_drive = {"available": True, "stale": False, "files": [], "models": [], "quota": {"known": True, "free": 10**12}, "error": ""}
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_drive):
+            st, _, raw = self.request("GET", "/api/status")
+        self.assertEqual(st, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["has_orphan_machine"])
+        self.assertEqual(data["deploy_substage"], "", "孤儿会话绝不能串显陈旧部署完成日志")
+        self.assertNotEqual(data["session"], "?")
+        self.assertEqual(data["orphan_items"][0]["endpoint"], "gpu-g4-s-use5a0-rvcmd9tcc6zg")
+
+        # stop_orphan 拦截非法注入 endpoint，合法 endpoint 调用 colab stop -s <endpoint>
+        hdrs = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"}
+        st_bad, _, _ = self.request("POST", "/api/action", json.dumps({"action": "stop_orphan", "endpoint": "../bad;rm"}).encode("utf-8"), hdrs)
+        self.assertEqual(st_bad, 400)
+        fake_proc = mock.Mock(returncode=0, stdout="[colab] Session terminated.\n", stderr="")
+        with mock.patch.object(server.subprocess, "run", return_value=fake_proc) as run_mock, \
+             mock.patch.object(server, "get_cloud_sessions", side_effect=[
+                 {"known": True, "items": [items[0]], "checked_at": "18:52:50", "error": ""},
+                 {"known": True, "items": [], "checked_at": "18:53:00", "error": ""},
+             ]):
+            st_ok, _, raw_ok = self.request("POST", "/api/action", json.dumps({"action": "stop_orphan", "endpoint": "gpu-g4-s-use5a0-rvcmd9tcc6zg"}).encode("utf-8"), hdrs)
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(json.loads(raw_ok.decode("utf-8"))["ok"])
+        self.assertEqual(run_mock.call_args.args[0], ["colab", "stop", "-s", "gpu-g4-s-use5a0-rvcmd9tcc6zg"])
+
+        # 追加日志按最新批次起点截断：旧批次 DEPLOY_FAILED 绝不污染新批次“渲染并上传配置”
+        (self.log_dir / "deploy-unified.log").write_text(
+            "2026-12-26 18:10:00 DEPLOY_FAILED(deploy-old): boom\n"
+            "2026-12-26 19:00:01 渲染并上传配置（会话 g4-ninfer · 机型 g4）\n"
+            "2026-12-26 19:00:02 已生成 deploy-spec.json：gpu=g4 engine=ninfer model=test\n",
+            encoding="utf-8",
+        )
+        sub_new = server.detect_deploy_substage("g4-ninfer")
+        self.assertNotIn("报错", sub_new)
+
+    def test_v60_dual_keepalive_script_and_parser_with_torch_telemetry(self):
+        """v6.0：实跑 keepalive.sh 双保险真保活（colab exec + Torch 遥测）与断网不误杀守卫。"""
+        import subprocess as sp
+
+        repo_root = Path(__file__).resolve().parent.parent
+        fake_root = self.root / "ka_dual_root"
+        fake_scripts = fake_root / "scripts" / "ninfer"
+        (fake_root / "private" / "logs").mkdir(parents=True, exist_ok=True)
+        fake_scripts.mkdir(parents=True, exist_ok=True)
+        for fn in ("keepalive.sh", "colab_state.py"):
+            src = repo_root / "scripts" / "ninfer" / fn
+            dst = fake_scripts / fn
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            dst.chmod(0o755)
+        fake_bin = self.root / "fake_ka_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        cli = fake_bin / "colab"
+        # 严格校验 colab exec 不得携带非法 -c 选项，必须通过 stdin 传入 Python 心跳脚本
+        cli.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  sessions) echo '[g4-ninfer] vm-1 | Hardware: G4 | Shape: Standard | Variant: GPU' ;;\n"
+            "  exec)\n"
+            "    for arg in \"$@\"; do\n"
+            "      if [ \"$arg\" = \"-c\" ]; then echo 'unexpected -c' >&2; exit 2; fi\n"
+            "    done\n"
+            "    stdin_code=\"$(cat)\"\n"
+            "    case \"$stdin_code\" in\n"
+            "      *nvidia-smi*HB_OK*) echo 'HB_OK kernel=OK torch=1.8ms free=18.4G health=200 rtt=42ms' ;;\n"
+            "      *) echo 'missing stdin heartbeat code' >&2; exit 2 ;;\n"
+            "    esac\n"
+            "    ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        env["KEEPALIVE_MODE"] = "dual"
+        env["KEEPALIVE_TORCH_ENABLED"] = "true"
+        env["KEEPALIVE_TORCH_INTERVAL"] = "60"
+        proc = sp.Popen(["bash", str(fake_scripts / "keepalive.sh"), "g4-ninfer", "1"], env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE)
+        st_file = fake_root / "private" / "keepalive-g4-ninfer.status"
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if st_file.is_file() and "ALIVE" in st_file.read_text(encoding="utf-8", errors="ignore"):
+                    break
+                time.sleep(0.15)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        status_txt = st_file.read_text(encoding="utf-8")
+        self.assertIn("mode=dual", status_txt)
+        self.assertIn("torch=1.8ms", status_txt)
+        self.assertIn("free=18.4G", status_txt)
+
+        # 验证 server.parse_keepalive_info 精准解析双保险与 Torch 遥测
+        (self.private_dir / "keepalive-g4-ninfer.status").write_text(status_txt, encoding="utf-8")
+        with mock.patch.object(server, "is_keepalive_running", return_value=True):
+            info = server.parse_keepalive_info("g4-ninfer", 123, {"interval": 120, "keepaliveMode": "dual", "keepaliveTorchEnabled": True})
+        self.assertEqual(info["mode_code"], "dual")
+        self.assertEqual(info["torch_info"], "1.8ms")
+        self.assertEqual(info["free_vram"], "18.4G")
+        self.assertEqual(info["remote_health"], "200")
+        self.assertIn("内核+Torch", info["mode"])
+
+    def test_v60_frp_load_balancer_and_http_healthcheck_render(self):
+        """v6.0：render_unified_config 为多机节点生成唯一代理名、共享 FRP 负载均衡组与 HTTP /health 检查。"""
+        import re as _re
+        import subprocess as sp
+
+        repo_root = Path(__file__).resolve().parent.parent
+        spec = {
+            "engine": "ninfer",
+            "model_id": "qwen4-35b-a3b-uncensored",
+            "max_context": 32768,
+            "assets": [{"role": "model", "name": "qwen4_35b_a3b_uncensored_allowA4.ninfer"}],
+        }
+        spec_file = self.root / "lb_spec.json"
+        spec_file.write_text(json.dumps(spec), encoding="utf-8")
+        frp_contents = []
+        for sess in ("g4-ninfer", "g4-ninfer-2"):
+            out_dir = self.root / f"frp_out_{sess}"
+            env = os.environ.copy()
+            env.update({
+                "API_TOKEN": "tok-test-123",
+                "VPS_HOST": "vps.example.com",
+                "FRP_TOKEN": "super-secret-frp-token",
+                "NINFER_SESSION": sess,
+            })
+            r = sp.run(
+                ["python3", str(repo_root / "scripts" / "ninfer" / "render_unified_config.py"), str(spec_file), str(out_dir)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(r.returncode, 0)
+            txt = (out_dir / "frpc.toml").read_text(encoding="utf-8")
+            frp_contents.append(txt)
+            self.assertIn(f'name = "ninfer-{sess}"', txt)
+            self.assertIn("remotePort = 28080", txt)
+            self.assertIn('loadBalancer.group = "ninfer-pool"', txt)
+            self.assertIn('healthCheck.type = "http"', txt)
+            self.assertIn('healthCheck.path = "/health"', txt)
+            self.assertNotIn('groupKey = "super-secret-frp-token"', txt)
+        # 两个节点必须有完全一致的 groupKey 才能加入同一个 frps 负载均衡组
+        k1 = _re.search(r'loadBalancer\.groupKey = "([^"]+)"', frp_contents[0]).group(1)
+        k2 = _re.search(r'loadBalancer\.groupKey = "([^"]+)"', frp_contents[1]).group(1)
+        self.assertEqual(k1, k2)
+
+    def test_v60_colab_state_multi_allocate_and_numbered_slots(self):
+        """v6.0：colab_state.py multi_allocate 允许在已有槽位 1 在线时并行申请槽位 2，并正确识别编号会话规格。"""
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parent.parent
+        spec = importlib.util.spec_from_file_location("colab_state_v60", repo_root / "scripts" / "ninfer" / "colab_state.py")
+        cs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cs)
+
+        self.assertEqual(cs._session_slug("g4-ninfer-2"), "g4")
+        self.assertEqual(cs._session_slug("a100_std-ninfer-3"), "a100_std")
+
+        fake_sessions = "[g4-ninfer] vm-1 | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+        fake_usage = "Current balance: 2000.0 compute units\nUsage rate: 11.9/hr\nActive assignments: 1\n"
+        with mock.patch.object(cs, "query", side_effect=lambda *a: fake_sessions if a[0] == "sessions" else fake_usage):
+            # 独占模式仍拒抢
+            self.assertEqual(cs.session("g4-ninfer-2", exclusive=True, allocating=True), "UNKNOWN")
+            # 多机模式放行槽位 2 申请（返回 OFFLINE 表示槽位 2 尚未分配，可以开抢）
+            self.assertEqual(cs.session("g4-ninfer-2", exclusive=False, allocating=True), "OFFLINE")
+
+    def test_v60_reacquire_timer_reset_cluster_slots_and_config_dirty(self):
+        """v6.0：重抢时 ACQUIRE_STARTED_AT 独立归零、多槽位视图解析、以及多机/Torch 配置校验与 dirty 判定。"""
+        cfg = server.normalize_config({
+            "targetMachines": 5,
+            "keepaliveMode": "invalid",
+            "keepaliveTorchEnabled": True,
+            "keepaliveTorchInterval": 10,
+        })
+        self.assertEqual(cfg["targetMachines"], 3)
+        self.assertEqual(cfg["keepaliveMode"], "dual")
+        self.assertEqual(cfg["keepaliveTorchInterval"], 60)
+
+        now = int(time.time())
+        (self.private_dir / "daily-window.meta").write_text(
+            f"RUN_STARTED_AT={now - 2400}\nACQUIRE_STARTED_AT={now - 15}\nMODE=g4\nGPU_POOL=g4\n"
+            "TARGET_MACHINES=2\nEND_SPEC=forever\nKEEPALIVE_INTERVAL=120\n"
+            "KEEPALIVE_MODE=dual\nKEEPALIVE_TORCH_ENABLED=true\nKEEPALIVE_TORCH_INTERVAL=300\n"
+            "REAPPLY_ON_RECYCLE=true\nREAPPLY_ON_DEPLOY_RECYCLE=true\nROUND=2\n",
+            encoding="utf-8",
+        )
+        meta = server.read_runtime_meta(running=True)
+        self.assertEqual(meta["acquire_started_at"], now - 15)
+        self.assertEqual(meta["target_machines"], 2)
+        self.assertNotEqual(meta["acquire_started_at"], meta["run_started_at"])
+
+        # 验证多槽位 cluster-slots.json 读取（槽位 1 在线 + 槽位 2 归零排队）
+        (self.private_dir / "cluster-slots.json").write_text(json.dumps({
+            "schema_version": 1,
+            "target_machines": 2,
+            "slots": [
+                {"slot_id": 1, "state": "online", "session": "g4-ninfer", "gpu": "g4", "round": 1, "acquire_started_at": now - 900},
+                {"slot_id": 2, "state": "acquiring", "session": "", "gpu": "", "preferred_gpu": "g4", "round": 2, "acquire_started_at": now - 8},
+            ],
+        }), encoding="utf-8")
+        cl = server.read_cluster_slots(123, cfg, meta, [], {"ok": True}, None)
+        self.assertEqual(cl["target_machines"], 2)
+        self.assertEqual(cl["online_count"], 1)
+        self.assertEqual(cl["acquiring_count"], 1)
+        self.assertEqual(cl["slots"][1]["acquire_started_at"], now - 8)
+
+    def test_v60_frontend_html_contains_cluster_orphan_and_torch_hooks(self):
+        """v6.0 前端守卫：孤儿会话认领/强停按钮、多机台数选择器、集群槽位条、归零计时与双保险 Torch 配置齐全。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "btnAdoptOrphanMain",
+            "btnStopOrphanMain",
+            "clusterSlotsBar",
+            "clusterSlotsGrid",
+            "targetMachinesSeg",
+            "cfgKeepaliveMode",
+            "cfgKeepaliveTorchEnabled",
+            "cfgKeepaliveTorchInterval",
+            "orbNodesRow",
+            "acquire_started_at",
+            "adopt_orphan",
+            "stop_orphan",
+        ):
+            self.assertIn(token, html, f"前端缺少 v6.0 关键钩子：{token}")
+
+    def test_v61_logs_dynamic_keepalive_no_120_truncation_and_raw_mode(self):
+        """v6.1 回归：动态扫描任意会话与宿主机保活日志、解除 120 行硬截断、支持原文模式与无错排时间戳。"""
+        # 1. 超过 120 行（240 行）的孤儿认领编号会话保活日志（旧版硬编码完全漏扫且单文件截断 120 行）
+        lines_7 = []
+        for idx in range(1, 241):
+            hh = 10 + (idx // 60)
+            mm = idx % 60
+            lines_7.append(
+                f"2026-12-26 {hh:02d}:{mm:02d}:00 ALIVE 第 {idx} 次双保险真保活在线（mode=dual kernel=OK torch=1.6ms free=24.8G health=200 rtt=610ms）"
+            )
+        (self.log_dir / "keepalive-g4-ninfer-7.log").write_text("\n".join(lines_7) + "\n", encoding="utf-8")
+
+        # 2. 带顶部无时间戳 stderr 续行的自定义保活日志，验证不会被 mtime 倒排到最新之后
+        custom_lines = [
+            "Traceback (most recent call last):",
+            "│ urllib.error.URLError: temporary timeout",
+            "2026-12-26 09:00:00 ALIVE 第 1 次保活在线（mode=dual exec_warn=rc124，云端会话仍在列表）",
+        ]
+        (self.log_dir / "keepalive-custom.log").write_text("\n".join(custom_lines) + "\n", encoding="utf-8")
+
+        # 3. 模拟宿主机挂载目录下的保活日志
+        host_dir = Path(self.tmp.name) / "host-runtime"
+        host_logs = host_dir / "logs"
+        host_logs.mkdir(parents=True, exist_ok=True)
+        (host_logs / "keepalive-h100-ninfer.log").write_text(
+            "2026-12-26 15:00:00 ALIVE 第 9 次双保险真保活在线（mode=dual kernel=OK free=40.0G）\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(server, "HOST_RUNTIME_DIR", host_dir):
+            # 全量拉取（500 条以内应全部覆盖，不被 120 行截断）
+            st, _, raw = self.request("GET", "/api/logs?source=keepalive&limit=500")
+            self.assertEqual(st, 200)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertGreaterEqual(data["total"], 244)
+            self.assertGreaterEqual(data["total_matched"], 244)
+            self.assertIn("keepalive-g4-ninfer-7.log", data["files"])
+            self.assertIn("keepalive-custom.log", data["files"])
+            self.assertIn("host/keepalive-h100-ninfer.log", data["files"])
+            texts = [it["text"] for it in data["logs"]]
+            self.assertTrue(any("第 1 次双保险真保活在线" in t for t in texts), "第 1 条保活日志被截断丢失")
+            self.assertTrue(any("第 240 次双保险真保活在线" in t for t in texts), "第 240 条保活日志丢失")
+            self.assertTrue(any("temporary timeout" in t for t in texts), "错误关键原因不应被替换为空洞占位语")
+            # 最新一条必须是 15:00:00 的宿主机日志，顶部无时间戳 Traceback 不能倒排到最后
+            self.assertEqual(data["logs"][-1]["full_time"], "2026-12-26 15:00:00")
+            self.assertEqual(data["logs"][-1]["origin"], "host")
+
+            # 按小 limit 拉取应准确返回 truncated=True 与 total_matched
+            st_small, _, raw_small = self.request("GET", "/api/logs?source=keepalive&limit=50")
+            self.assertEqual(st_small, 200)
+            d_small = json.loads(raw_small.decode("utf-8"))
+            self.assertEqual(d_small["total"], 50)
+            self.assertTrue(d_small["truncated"])
+            self.assertGreater(d_small["total_matched"], 50)
+
+            # 按 session 精准过滤 + raw=1 原文模式
+            st_raw, _, raw_body = self.request("GET", "/api/logs?source=keepalive&session=g4-ninfer-7&limit=300&raw=1")
+            self.assertEqual(st_raw, 200)
+            d_raw = json.loads(raw_body.decode("utf-8"))
+            self.assertEqual(d_raw["total"], 240)
+            self.assertTrue(d_raw["logs"][0]["text"].startswith("ALIVE 第 1 次"))
+            self.assertEqual(d_raw["logs"][0]["session"], "g4-ninfer-7")
+
+            # 完整导出（full=1&download=1）应完整包含首尾全部 240 条
+            st_dl, _, dl_body = self.request("GET", "/api/logs?source=keepalive&session=g4-ninfer-7&full=1&download=1")
+            self.assertEqual(st_dl, 200)
+            dl_text = dl_body.decode("utf-8")
+            self.assertIn("第 1 次双保险真保活在线", dl_text)
+            self.assertIn("第 240 次双保险真保活在线", dl_text)
+
+            # 4. 符号链接越界安全防护：LOG_DIR 中指向目录外敏感文件的软链必须被忽略
+            outside_secret = Path(self.tmp.name) / "outside-secret.txt"
+            outside_secret.write_text("2026-12-26 16:00:00 ALIVE TOP_SECRET_TOKEN_LEAK\n", encoding="utf-8")
+            bad_link = self.log_dir / "keepalive-evil.log"
+            try:
+                bad_link.symlink_to(outside_secret)
+            except OSError:
+                bad_link = None
+            if bad_link is not None:
+                st_sec, _, sec_body = self.request("GET", "/api/logs?source=keepalive&raw=1&limit=500")
+                self.assertEqual(st_sec, 200)
+                self.assertNotIn("TOP_SECRET_TOKEN_LEAK", sec_body.decode("utf-8"))
+
+            # 5. 跨文件同秒多行不撕裂：两文件在 16:30:00 各写 2 行，合并后同一文件两行必须相邻
+            (self.log_dir / "keepalive-order-a.log").write_text(
+                "2026-12-26 16:30:00 ALIVE ORDER_A_LINE_1\n"
+                "ORDER_A_LINE_2\n",
+                encoding="utf-8",
+            )
+            (self.log_dir / "keepalive-order-b.log").write_text(
+                "2026-12-26 16:30:00 ALIVE ORDER_B_LINE_1\n"
+                "ORDER_B_LINE_2\n",
+                encoding="utf-8",
+            )
+            st_ord, _, ord_body = self.request("GET", "/api/logs?source=keepalive&raw=1&limit=500")
+            self.assertEqual(st_ord, 200)
+            ord_texts = [it["text"] for it in json.loads(ord_body.decode("utf-8"))["logs"]]
+            i_a1 = next(i for i, t in enumerate(ord_texts) if "ORDER_A_LINE_1" in t)
+            i_a2 = next(i for i, t in enumerate(ord_texts) if "ORDER_A_LINE_2" in t)
+            i_b1 = next(i for i, t in enumerate(ord_texts) if "ORDER_B_LINE_1" in t)
+            i_b2 = next(i for i, t in enumerate(ord_texts) if "ORDER_B_LINE_2" in t)
+            self.assertEqual(i_a2, i_a1 + 1, "同秒文件 A 的两行被其他文件撕裂交错")
+            self.assertEqual(i_b2, i_b1 + 1, "同秒文件 B 的两行被其他文件撕裂交错")
+
+    def test_v61_frontend_html_telemetry_status_modal_and_full_log_controls(self):
+        """v6.1 前端守卫：底部悬浮灵动状态岛、快捷复制、内置保活流水与完整日志防竞态控件齐全且无悬空变量。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "islandBar",
+            "islandExpandBody",
+            "btnOrbToggle",
+            "island-mounted",
+            "orbBaseUrlText",
+            "orbModelIdText",
+            "btnOrbCopyUrl",
+            "btnOrbCopyModel",
+            "orbKaDrawer",
+            "btnOrbKaOpenFull",
+            "btnOrbRemoteGpu",
+            "btnOrbRestartSup",
+            "orbQuickReopenSec",
+            "canShowStatusOrb",
+            "logLimitSelect",
+            "btnLogRawToggle",
+            "btnLogLoadAll",
+            "btnLogUndoClear",
+            "App.logSeq",
+        ):
+            self.assertIn(token, html, f"前端缺少 v6.1 关键控件或钩子：{token}")
+        self.assertNotIn("var(--surface-2)", html, "前端不应引用未定义的 --surface-2 变量")
+
+    def test_v61_supervise_tail_summary_and_deploy_crash_diag_fast_stop(self):
+        """v6.1 回归：supervise 退出摘要脱敏、deploy-unified.sh 连续 serve False 快速止损并自动拉回远端 serve.log。"""
+        import importlib.util
+        import shutil
+        import subprocess as sp
+
+        repo_root = Path(__file__).resolve().parent.parent
+        sup_path = repo_root / "scripts" / "ninfer" / "supervise.py"
+        spec = importlib.util.spec_from_file_location("test_supervise_mod", sup_path)
+        sup_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sup_mod)
+
+        fake_logdir = self.root / "sup_logs"
+        fake_logdir.mkdir(parents=True, exist_ok=True)
+        (fake_logdir / "serve.log").write_text(
+            'Authorization: Bearer sk-bearer-leak-111 {"api_key": "sk-json-leak-222"}\n'
+            "--token sk-cli-leak-333 api_key=sk-super-secret-999 Bearer sk-solo-444\n"
+            "ERROR: CUDA out of memory when allocating vision buffer\n",
+            encoding="utf-8",
+        )
+        summary = sup_mod.read_log_tail_summary("serve", logdir=str(fake_logdir))
+        self.assertIn("CUDA out of memory", summary)
+        for leak in ("sk-bearer-leak-111", "sk-json-leak-222", "sk-cli-leak-333", "sk-super-secret-999", "sk-solo-444"):
+            self.assertNotIn(leak, summary, f"脱敏遗漏：{leak}")
+        self.assertIn("Authorization: ***", summary)
+        self.assertIn("Bearer ***", summary)
+
+        # 实跑隔离 deploy-unified.sh：
+        # (A) 慢 OOM + frpc 同时刷屏场景：即使 tail_out 已被 serve True / frpc 行覆盖，依靠 __SERVE_RESTARTS__ 也能精准早停并全量脱敏拉回三份远端日志
+        fake_root = self.root / "deploy_diag_root"
+        (fake_root / "app").mkdir(parents=True, exist_ok=True)
+        (fake_root / "scripts" / "ninfer").mkdir(parents=True, exist_ok=True)
+        (fake_root / "private" / "logs").mkdir(parents=True, exist_ok=True)
+        (fake_root / "private" / "credentials").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo_root / "app" / "model_catalog.py", fake_root / "app" / "model_catalog.py")
+        for fn in (
+            "deploy-unified.sh",
+            "render_unified_config.py",
+            "supervise.py",
+            "restore_cache.py",
+            "deploy-unified-remote.sh",
+            "mount-drive.sh",
+            "colab_state.py",
+        ):
+            src = repo_root / "scripts" / "ninfer" / fn
+            dst = fake_root / "scripts" / "ninfer" / fn
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            dst.chmod(0o755)
+        (fake_root / "private" / "credentials" / "ninfer.env").write_text(
+            "API_TOKEN=tok-diag\nFRP_TOKEN=frp-diag\nVPS_HOST=127.0.0.1\nLLM_SUBDOMAIN=llm.test.local\n",
+            encoding="utf-8",
+        )
+        (fake_root / "private" / "credentials" / "ninfer.env").chmod(0o600)
+        (fake_root / "private" / "deploy-spec.json").write_text(
+            json.dumps({
+                "gpu_id": "g4",
+                "engine": "ninfer",
+                "model_id": "qwen4-35b-a3b-uncensored",
+                "model_name": "Qwen4 Test",
+                "max_context": 524288,
+                "assets": [{"role": "model", "name": "demo.ninfer"}],
+            }),
+            encoding="utf-8",
+        )
+
+        fake_home = self.root / "fake_deploy_home"
+        fake_bin = fake_home / ".local" / "bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        state_file = self.root / "fake_deploy_id.txt"
+        poll_count_file = self.root / "fake_poll_count.txt"
+        cli = fake_bin / "colab"
+        cli.write_text(
+            "#!/bin/sh\n"
+            f'ID_FILE="{state_file}"\n'
+            f'POLL_FILE="{poll_count_file}"\n'
+            'cmd="$1"; shift\n'
+            'case "$cmd" in\n'
+            '  sessions) echo "[g4-ninfer] vm-1 | Hardware: G4 | Shape: Standard | Variant: GPU"; exit 0 ;;\n'
+            '  upload) exit 0 ;;\n'
+            '  restart-kernel) exit 0 ;;\n'
+            '  ssh)\n'
+            '    all="$*"\n'
+            '    case "$all" in\n'
+            '      *"pgrep -f"*"supervise"*) exit 1 ;;\n'
+            '      *"NINFER_DEPLOY_ID="*) \n'
+            '        did=$(python3 -c \'import re,sys; m=re.search(r"NINFER_DEPLOY_ID=.([^\\x27\\x22\\s]+)", sys.argv[1]); print(m.group(1) if m else "")\' "$all")\n'
+            '        printf "%s" "$did" > "$ID_FILE"\n'
+            '        echo "0" > "$POLL_FILE"\n'
+            '        echo "started $did"\n'
+            '        exit 0 ;;\n'
+            '      *"__STATE__="*) \n'
+            '        did=$(cat "$ID_FILE" 2>/dev/null || echo deploy-unknown)\n'
+            '        cnt=$(( $(cat "$POLL_FILE" 2>/dev/null || echo 0) + 1 ))\n'
+            '        echo "$cnt" > "$POLL_FILE"\n'
+            '        if [ "${FAKE_DEPLOY_MODE:-crash}" = "slow_load" ]; then\n'
+            '          if [ "$cnt" -ge 3 ]; then\n'
+            '            printf "__STATE__=SUPERVISING:%s\\n__ALIVE__=1\\n__HEALTH__=1\\n__SERVE_RESTARTS__=0\\n__TAIL_START__\\n01:28:00 serve True frpc True restarts=0\\n" "$did"\n'
+            '          else\n'
+            '            printf "__STATE__=SUPERVISING:%s\\n__ALIVE__=1\\n__HEALTH__=0\\n__SERVE_RESTARTS__=0\\n__TAIL_START__\\n01:28:00 serve True frpc True restarts=0\\n" "$did"\n'
+            '          fi\n'
+            '        else\n'
+            '          printf "__STATE__=SUPERVISING:%s\\n__ALIVE__=1\\n__HEALTH__=0\\n__SERVE_RESTARTS__=%s\\n__TAIL_START__\\n01:28:00 serve True frpc False restarts=%s\\nfrpc exited rc=1\\nfrpc pid 999\\n" "$did" "$cnt" "$cnt"\n'
+            '        fi\n'
+            '        exit 0 ;;\n'
+            '      *"REMOTE /content/logs/serve.log"*) \n'
+            '        printf "%s\\n" "----- REMOTE /content/logs/serve.log (tail 30) -----" "FATAL: CUDA out of memory (needed 4GiB vision)" "Authorization: Bearer sk-remote-bearer-888" \'{"api_key": "sk-remote-json-777"}\'\n'
+            '        exit 0 ;;\n'
+            '      *) exit 0 ;;\n'
+            '    esac\n'
+            '    ;;\n'
+            'esac\n',
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
+
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env["PATH"] = f"{fake_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+        env["NINFER_SESSION"] = "g4-ninfer"
+        env["NINFER_GPU_ID"] = "g4"
+        env["DEPLOY_POLL_INTERVAL"] = "0"
+        env["DEPLOY_CRASH_STREAK_LIMIT"] = "2"
+        env["DEPLOY_TIMEOUT_SECONDS"] = "30"
+        proc = sp.run(
+            ["bash", str(fake_root / "scripts" / "ninfer" / "deploy-unified.sh")],
+            stdin=sp.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 1, f"预期快速止损退出码 1，实际 {proc.returncode}: {proc.stdout}\n{proc.stderr}")
+        deploy_log = (fake_root / "private" / "logs" / "deploy-unified.log").read_text(encoding="utf-8")
+        self.assertIn("检测到推理服务累计崩溃重启 2 次（阈值 2）", deploy_log)
+        self.assertIn("[REMOTE-DIAG] FATAL: CUDA out of memory (needed 4GiB vision)", deploy_log)
+        self.assertNotIn("sk-remote-bearer-888", deploy_log)
+        self.assertNotIn("sk-remote-json-777", deploy_log)
+        self.assertIn("Authorization: ***", deploy_log)
+
+        # (B) 反例验证：正常慢加载（serve_restarts=0，连续 2 次 health=0，第 3 次 health=1）绝不误杀
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_curl.chmod(0o755)
+        (fake_root / "private" / "deploy-spec.json").write_text(
+            json.dumps({
+                "gpu_id": "g4",
+                "engine": "ninfer",
+                "model_id": "qwen4-35b-a3b-uncensored",
+                "model_name": "Qwen4 Test",
+                "max_context": 524288,
+                "assets": [{"role": "model", "name": "demo.ninfer"}],
+            }),
+            encoding="utf-8",
+        )
+        env_slow = env.copy()
+        env_slow["FAKE_DEPLOY_MODE"] = "slow_load"
+        proc_slow = sp.run(
+            ["bash", str(fake_root / "scripts" / "ninfer" / "deploy-unified.sh")],
+            stdin=sp.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env_slow,
+            timeout=20,
+        )
+        self.assertEqual(proc_slow.returncode, 0, f"慢加载不得误杀：{proc_slow.stdout}\n{proc_slow.stderr}")
+
+    def test_v61_oss_security_hardening_and_privacy_guard(self):
+        """开源安全与隐私守卫：验证可选鉴权、Webhook 防内网 SSRF、日志与导出脱敏及零本机绝对路径硬编码。"""
+        # 1. Webhook 防 SSRF 校验（含 IPv4-mapped IPv6）
+        for bad_url in (
+            "http://127.0.0.1:8080/hook",
+            "http://[::ffff:127.0.0.1]:8080/hook",
+            "http://localhost/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.5/hook",
+            "http://service.local/notify",
+            "file:///etc/passwd",
+        ):
+            ok, msg = server.validate_webhook_url(bad_url, resolve_dns=False)
+            self.assertFalse(ok, f"应拦截内网/非法 Webhook：{bad_url}")
+            self.assertTrue(bool(msg))
+        ok_pub, _ = server.validate_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/demo", resolve_dns=False)
+        self.assertTrue(ok_pub)
+
+        # 2. 日志脱敏（JSON 返回 + download=1 导出分支）
+        (self.log_dir / "keepalive-sec.log").write_text(
+            '2026-12-27 12:00:00 ALIVE Authorization: Bearer sk-log-secret-1 {"api_key": "sk-log-secret-2"}\n',
+            encoding="utf-8",
+        )
+        for q in ("/api/logs?source=keepalive&raw=1&limit=20", "/api/logs?source=keepalive&raw=1&limit=20&download=1"):
+            st, _, raw = self.request("GET", q)
+            self.assertEqual(st, 200)
+            body_txt = raw.decode("utf-8")
+            self.assertNotIn("sk-log-secret-1", body_txt, f"脱敏遗漏：{q}")
+            self.assertNotIn("sk-log-secret-2", body_txt, f"脱敏遗漏：{q}")
+
+        # 3. 可选控制台令牌鉴权（含非 ASCII 令牌不抛 500）
+        with mock.patch.dict(os.environ, {"COLAB_CONSOLE_AUTH_TOKEN": "oss-secret-token-42"}):
+            st_hz, _, _ = self.request("GET", "/healthz")
+            self.assertEqual(st_hz, 200)
+            st_no, _, _ = self.request("GET", "/api/config")
+            self.assertEqual(st_no, 401)
+            st_bad, _, _ = self.request("GET", "/api/config", headers={"X-Console-Token": "wrong"})
+            self.assertEqual(st_bad, 401)
+            st_uni, _, _ = self.request("GET", "/api/config", headers={"Cookie": "colab_console_token=%E4%B8%AD%E6%96%87"})
+            self.assertEqual(st_uni, 401)
+            st_ok1, _, _ = self.request("GET", "/api/config", headers={"X-Console-Token": "oss-secret-token-42"})
+            self.assertEqual(st_ok1, 200)
+            st_ok2, _, _ = self.request("GET", "/api/config", headers={"Authorization": "Bearer oss-secret-token-42"})
+            self.assertEqual(st_ok2, 200)
+
+        # 4. 开源仓库泛化隐私守卫（禁止硬编码 macOS 个人目录 /Users/<name>/ 等）
+        import re as _re
+        repo_root = Path(__file__).resolve().parent.parent
+        local_user_re = _re.compile(r"/Users/[A-Za-z0-9._-]+/")
+        for p in repo_root.rglob("*"):
+            if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts:
+                continue
+            if p.suffix in (".png", ".jpg", ".pyc"):
+                continue
+            content = p.read_text(encoding="utf-8", errors="ignore")
+            self.assertIsNone(
+                local_user_re.search(content),
+                f"文件 {p.relative_to(repo_root)} 含硬编码本机用户绝对路径",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

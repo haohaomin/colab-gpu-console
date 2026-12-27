@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""通过 Google 官方 Colab API (colaboratory.googleapis.com/v1beta) 异步分配运行时，
+并注册到 google-colab-cli 本地 StateStore，使既有 colab ssh/upload/exec/stop 全部无缝兼容。
+
+核心优势：
+- 老 Tunnel 接口 POST /tun/m/assign 同步等待 30 秒会被 Google 网关强行截断返回 HTTP 503；
+- 新官方 Colab API 采用 Long-Running Operation (LRO) 异步轮询，不受 30 秒网关超时限制，
+  且缺货/限流返回明确结构化原因（NO_RUNTIMES / RESOURCE_EXHAUSTED）。
+"""
+
+import argparse
+import json
+import os
+import re
+import signal
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+API_BASE = "https://colaboratory.googleapis.com/v1beta"
+SERVICE_NAME = "colaboratory.googleapis.com"
+ROOT = Path(__file__).resolve().parent.parent.parent
+PRIVATE_DIR = ROOT / "private"
+PROJECT_CACHE_FILE = PRIVATE_DIR / "colab-api-project.txt"
+ENV_FILE = PRIVATE_DIR / "credentials" / "ninfer.env"
+
+VALID_GPUS = {"T4", "L4", "G4", "A100", "H100"}
+VALID_TPUS = {"V5E1", "V6E1"}
+HIGH_MEM_SUPPORTED = {"NONE", "T4", "A100"}
+
+_INTERRUPTED = False
+
+
+def _handle_signal(signum, _frame):
+    global _INTERRUPTED
+    _INTERRUPTED = True
+
+
+def _read_env_project() -> str:
+    env_proj = (os.environ.get("COLAB_API_PROJECT") or "").strip()
+    if env_proj:
+        return env_proj
+    if ENV_FILE.is_file():
+        try:
+            for raw in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if line.startswith("COLAB_API_PROJECT="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except OSError:
+            pass
+    if PROJECT_CACHE_FILE.is_file():
+        try:
+            val = PROJECT_CACHE_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return ""
+
+
+def _save_project_cache(project_id: str) -> None:
+    try:
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        PROJECT_CACHE_FILE.write_text(project_id.strip() + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _ensure_api_enabled(sess, project_id: str) -> bool:
+    """确认并按需自动启用项目上的 colaboratory.googleapis.com 服务。"""
+    svc_url = f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services/{SERVICE_NAME}"
+    r = sess.get(svc_url, timeout=15)
+    if r.status_code == 200:
+        state = (r.json() or {}).get("state")
+        if state == "ENABLED":
+            return True
+        if state == "DISABLED":
+            er = sess.post(f"{svc_url}:enable", timeout=30)
+            if not er.ok:
+                return False
+            op = (er.json() or {}).get("name")
+            for _ in range(15):
+                if not op:
+                    return True
+                op_r = sess.get(f"https://serviceusage.googleapis.com/v1/{op}", timeout=15)
+                if op_r.ok and (op_r.json() or {}).get("done"):
+                    return not bool((op_r.json() or {}).get("error"))
+                time.sleep(2)
+            return True
+    return False
+
+
+def discover_quota_project(sess) -> str:
+    """自动发现可用的 GCP Quota Project（优先已启用 Colab API 或名称含 colab 的项目）。"""
+    cached = _read_env_project()
+    if cached:
+        return cached
+
+    r = sess.get("https://cloudresourcemanager.googleapis.com/v1/projects", timeout=15)
+    if not r.ok:
+        raise RuntimeError(f"无法列举 GCP 项目（HTTP {r.status_code}），请配置 COLAB_API_PROJECT")
+    projects = [
+        p.get("projectId", "")
+        for p in (r.json() or {}).get("projects", [])
+        if p.get("lifecycleState") == "ACTIVE" and p.get("projectId")
+    ]
+    if not projects:
+        raise RuntimeError("当前 Google 账号下没有可用的 ACTIVE GCP 项目，无法调用官方 Colab API")
+
+    # 优先选择名称含 colab 的项目
+    projects.sort(key=lambda pid: (0 if "colab" in pid.lower() else 1, pid))
+
+    for pid in projects:
+        probe = sess.get(
+            f"{API_BASE}/subscription",
+            headers={"X-Goog-User-Project": pid, "Accept": "application/json"},
+            timeout=10,
+        )
+        if probe.status_code == 200:
+            _save_project_cache(pid)
+            return pid
+
+    for pid in projects:
+        if _ensure_api_enabled(sess, pid):
+            _save_project_cache(pid)
+            return pid
+
+    raise RuntimeError(
+        f"未能在账号 GCP 项目（{', '.join(projects[:3])}）上启用 {SERVICE_NAME}，请在 Google Cloud 控制台手动启用"
+    )
+
+
+def extract_endpoint(runtime_obj: dict) -> str:
+    conn = runtime_obj.get("connectionInfo") or {}
+    ep = (conn.get("endpoint") or "").strip()
+    if ep:
+        return ep
+    url = (conn.get("url") or "").strip()
+    # 形如 https://8080-gpu-g4-s-usw4a1-9vg7msmd1yh3-a.us-west4.prod.r.colab.dev
+    m = re.search(r"https?://\d+-([a-z0-9-]+?)-[a-z]\.[a-z0-9-]+\.prod\.r\.colab\.dev", url)
+    if m:
+        return m.group(1)
+    name = (runtime_obj.get("name") or "").strip()
+    return name.removeprefix("runtimes/")
+
+
+def format_api_error(prefix: str, err_obj: dict, http_status: Optional[int] = None) -> str:
+    if not isinstance(err_obj, dict):
+        return f"[colab-api] {prefix}: HTTP {http_status or '-'} {str(err_obj)[:300]}"
+    code = err_obj.get("code") or http_status or "-"
+    status = err_obj.get("status") or ""
+    msg = (err_obj.get("message") or "").strip()
+    reasons = []
+    for d in err_obj.get("details") or []:
+        if isinstance(d, dict) and d.get("reason"):
+            reasons.append(str(d["reason"]))
+    reason_tag = "/".join(reasons) if reasons else (status or f"CODE_{code}")
+    return f"[colab-api] {reason_tag} ({prefix}, code={code}): {msg}"
+
+
+def delete_runtime_safe(sess, hdrs: dict, runtime_name: str) -> bool:
+    if not runtime_name:
+        return True
+    try:
+        r = sess.delete(f"{API_BASE}/{runtime_name}", headers=hdrs, timeout=30)
+        return r.status_code in (200, 204, 404)
+    except Exception:
+        return False
+
+
+def register_session_state(session_name: str, runtime_obj: dict, gpu: Optional[str], tpu: Optional[str], high_mem: bool) -> str:
+    from colab_cli.client import Accelerator, Shape, Variant
+    from colab_cli.state import SessionState, StateStore
+
+    conn = runtime_obj.get("connectionInfo") or {}
+    token = conn.get("token") or ""
+    url = conn.get("url") or ""
+    endpoint = extract_endpoint(runtime_obj)
+    if not endpoint or not url or not token:
+        raise RuntimeError("Colab API 返回的 connectionInfo 缺少 endpoint/url/token")
+
+    expires_at = None
+    expire_str = conn.get("expireTime") or ""
+    if expire_str:
+        try:
+            expires_at = datetime.fromisoformat(expire_str.replace("Z", "+00:00"))
+        except ValueError:
+            expires_at = None
+
+    if tpu:
+        variant = Variant.TPU.value
+        accel = Accelerator(tpu.upper()).value
+    elif gpu:
+        variant = Variant.GPU.value
+        accel = Accelerator(gpu.upper()).value
+    else:
+        variant = Variant.DEFAULT.value
+        accel = Accelerator.NONE.value
+
+    shape = Shape.HIGH_RAM.name if (high_mem and accel in HIGH_MEM_SUPPORTED) else Shape.STANDARD.name
+
+    st = SessionState(
+        name=session_name,
+        token=token,
+        url=url,
+        endpoint=endpoint,
+        token_expires_at=expires_at,
+        variant=variant,
+        accelerator=accel,
+        machine_shape=shape,
+    )
+    StateStore().add(st)
+    return endpoint
+
+
+def allocate_via_colab_api(
+    session_name: str,
+    gpu: Optional[str] = None,
+    tpu: Optional[str] = None,
+    high_mem: bool = False,
+    timeout: int = 95,
+) -> int:
+    from colab_cli import auth
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    if gpu and tpu:
+        print("[colab-api] ERROR: 不能同时指定 --gpu 与 --tpu", file=sys.stderr)
+        return 2
+
+    if tpu:
+        accel = tpu.strip().upper()
+        if accel not in VALID_TPUS:
+            print(f"[colab-api] ERROR: 不支持的 TPU 型号 {accel}", file=sys.stderr)
+            return 2
+        variant = "VARIANT_TPU"
+    elif gpu:
+        accel = gpu.strip().upper()
+        if accel not in VALID_GPUS:
+            print(f"[colab-api] ERROR: 不支持的 GPU 型号 {accel}", file=sys.stderr)
+            return 2
+        variant = "VARIANT_GPU"
+    else:
+        accel = "NONE"
+        variant = "VARIANT_CPU"
+
+    shape = "SHAPE_HIGHMEM" if (high_mem and accel in HIGH_MEM_SUPPORTED) else "SHAPE_STANDARD"
+
+    sess = auth.get_credentials()
+    try:
+        project_id = discover_quota_project(sess)
+    except Exception as exc:
+        print(f"[colab-api] PROJECT_ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    hdrs = {
+        "X-Goog-User-Project": project_id,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+    print(f"[colab-api] Creating session '{session_name}' ({accel}/{shape}, project={project_id})...", flush=True)
+    req_id = str(uuid.uuid4())
+    body = {
+        "runtimeSpec": {
+            "variant": variant,
+            "accelerator": accel,
+            "shape": shape,
+        }
+    }
+
+    t0 = time.monotonic()
+    try:
+        resp = sess.post(
+            f"{API_BASE}/runtimes?requestId={req_id}",
+            headers=hdrs,
+            json=body,
+            timeout=30,
+        )
+    except Exception as exc:
+        print(f"[colab-api] NETWORK_ERROR while requesting {accel}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"message": resp.text[:300]}
+
+    if not resp.ok:
+        err = data.get("error") if isinstance(data, dict) and "error" in data else data
+        # 若缓存项目失效（被禁用/权限变），清缓存便于下次重探
+        if resp.status_code in (403, 404) and PROJECT_CACHE_FILE.is_file():
+            try:
+                PROJECT_CACHE_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(format_api_error(f"allocating {accel}", err, resp.status_code), file=sys.stderr)
+        return 1
+
+    runtime_name = ((data.get("metadata") or {}).get("runtime") or "") if isinstance(data, dict) else ""
+    op_name = (data.get("name") or "") if isinstance(data, dict) else ""
+
+    if op_name.startswith("operations/"):
+        deadline = t0 + max(15, timeout)
+        while not data.get("done"):
+            if _INTERRUPTED:
+                if runtime_name:
+                    delete_runtime_safe(sess, hdrs, runtime_name)
+                print("[colab-api] INTERRUPTED: 收到停止信号，已尝试清理在途运行时", file=sys.stderr)
+                return 130
+            if time.monotonic() >= deadline:
+                if runtime_name:
+                    delete_runtime_safe(sess, hdrs, runtime_name)
+                print(f"[colab-api] TIMEOUT while allocating {accel} (>{timeout}s)", file=sys.stderr)
+                return 1
+            time.sleep(2)
+            try:
+                op_r = sess.get(f"{API_BASE}/{op_name}", headers=hdrs, timeout=15)
+                if op_r.ok:
+                    data = op_r.json()
+            except Exception as exc:
+                # 短暂网络抖动继续在超时内重试轮询
+                if time.monotonic() >= deadline:
+                    print(f"[colab-api] POLL_ERROR while allocating {accel}: {type(exc).__name__}", file=sys.stderr)
+                    return 1
+
+        if data.get("error"):
+            print(format_api_error(f"allocating {accel}", data["error"]), file=sys.stderr)
+            return 1
+        runtime_obj = data.get("response") or {}
+    elif op_name.startswith("runtimes/"):
+        runtime_obj = data
+    else:
+        print(f"[colab-api] UNEXPECTED_RESPONSE: {json.dumps(data, ensure_ascii=False)[:300]}", file=sys.stderr)
+        return 1
+
+    if _INTERRUPTED:
+        rname = runtime_obj.get("name") or runtime_name
+        delete_runtime_safe(sess, hdrs, rname)
+        print("[colab-api] INTERRUPTED: 分配完成瞬间收到停止信号，已立即释放运行时", file=sys.stderr)
+        return 130
+
+    endpoint = register_session_state(session_name, runtime_obj, gpu=gpu, tpu=tpu, high_mem=high_mem)
+    elapsed = round(time.monotonic() - t0, 1)
+    print(f"[colab-api] Assigned endpoint={endpoint} in {elapsed}s", flush=True)
+    print("[colab] Session READY.", flush=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-s", "--session", required=True, help="会话名称（如 g4-ninfer / a100-ninfer）")
+    parser.add_argument("--gpu", default=None, help="GPU 型号（T4/L4/G4/A100/H100）")
+    parser.add_argument("--tpu", default=None, help="TPU 型号（V5E1/V6E1）")
+    parser.add_argument("--high-mem", action="store_true", help="请求高内存规格（仅 NONE/T4/A100 生效）")
+    parser.add_argument("--timeout", type=int, default=95, help="LRO 等待超时秒数（默认 95）")
+    args = parser.parse_args()
+    sys.exit(
+        allocate_via_colab_api(
+            session_name=args.session,
+            gpu=args.gpu,
+            tpu=args.tpu,
+            high_mem=args.high_mem,
+            timeout=args.timeout,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

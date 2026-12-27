@@ -1,0 +1,372 @@
+#!/bin/bash
+# 统一动态部署脚本（支持 .ninfer 的 NInfer / NInfer-all 以及 .gguf 的 llama-server）
+# 根据冻结的 active-deploy-plan.json（或 deploy-spec.json）按实际抢到机型动态下发配置。
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SESSION="${NINFER_SESSION:-g4-ninfer}"
+DEFAULT_GPU_ID="$(printf '%s' "$SESSION" | sed -E 's/-ninfer(-[0-9]+)?$//')"
+GPU_ID="${NINFER_GPU_ID:-$DEFAULT_GPU_ID}"
+SLOT_ID="${NINFER_SLOT_ID:-1}"
+[[ "$SLOT_ID" =~ ^[1-9][0-9]*$ ]] || SLOT_ID=1
+ENV_FILE="$ROOT/private/credentials/ninfer.env"
+LOG="${NINFER_DEPLOY_LOG:-$ROOT/private/logs/deploy-unified.log}"
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+mkdir -p "$ROOT/private/logs"
+
+stamp() { date '+%F %T'; }
+note() { printf '%s %s\n' "$(stamp)" "$*" | tee -a "$LOG"; }
+
+# 默认使用普通 colab ssh，避免 --force 粗暴杀掉页面「远端日志」或本机转发隧道；
+# 仅在确实命中旧 SSH 僵尸连接（HTTP 429 / Too Many / stale）时降级 --force 清理 1 次重试
+ssh_exec() {
+  local err_tmp rc=0
+  err_tmp="$(mktemp)"
+  if colab ssh -s "$SESSION" -- "$@" 2>"$err_tmp"; then
+    rm -f "$err_tmp"
+    return 0
+  else
+    rc=$?
+  fi
+  if grep -qiE '429|too many|stale ssh' "$err_tmp" 2>/dev/null; then
+    note "SSH 命中旧连接冲突（429），降级使用 --force 清理一次后重试"
+    rm -f "$err_tmp"
+    colab ssh --force -s "$SESSION" -- "$@"
+    return $?
+  fi
+  rm -f "$err_tmp"
+  return "$rc"
+}
+
+# 部署失败、进程异常退出或 serve 连续崩溃时，自动抓回远端核心日志尾巴写入本地部署日志（全量脱敏防漏密钥）
+dump_remote_diag() {
+  local reason="${1:-部署失败}"
+  note "开始拉取远端诊断日志（原因：${reason}）"
+  local diag_out=""
+  diag_out="$(ssh_exec bash -lc '
+    echo "----- REMOTE /content/logs/serve.log (tail 30) -----"
+    if [ -s /content/logs/serve.log ]; then
+      tail -n 30 /content/logs/serve.log 2>/dev/null
+    else
+      echo "(serve.log 为空或不存在)"
+    fi
+    echo "----- REMOTE /content/logs/frpc.log (tail 10) -----"
+    if [ -s /content/logs/frpc.log ]; then
+      tail -n 10 /content/logs/frpc.log 2>/dev/null
+    else
+      echo "(frpc.log 为空或不存在)"
+    fi
+    echo "----- REMOTE /content/logs/deploy-unified.log (tail 15) -----"
+    if [ -s /content/logs/deploy-unified.log ]; then
+      tail -n 15 /content/logs/deploy-unified.log 2>/dev/null
+    else
+      echo "(deploy-unified.log 为空或不存在)"
+    fi
+  ' 2>/dev/null || true)"
+  if [ -n "$diag_out" ]; then
+    python3 -c '
+import re, sys
+log_path, ts = sys.argv[1], sys.argv[2]
+bearer_re = re.compile(r"\b(Bearer)\s+[^\s\"\x27,}]+", re.I)
+secret_re = re.compile(
+    r"([\"\x27]?(?:api[_-]?key|token|authorization|secret|password)[\"\x27]?(?:\s*[:=]\s*|\s+)[\"\x27]?)[^\s\"\x27,}]+",
+    re.I,
+)
+with open(log_path, "a", encoding="utf-8") as fh:
+    for line in sys.stdin.read().splitlines():
+        safe = bearer_re.sub(r"\1 ***", line)
+        safe = secret_re.sub(r"\1***", safe)
+        fh.write(f"{ts} [REMOTE-DIAG] {safe}\n")
+' "$LOG" "$(stamp)" <<<"$diag_out" 2>/dev/null || true
+  else
+    note "未能通过 SSH 拉取到远端诊断日志（可能连接已断开）"
+  fi
+}
+
+TMPD=""
+cleanup() {
+  if [ -n "${TMPD:-}" ] && [ -d "$TMPD" ]; then
+    rm -rf "$TMPD"
+  fi
+  if [ -n "${NINFER_DEPLOY_SPEC:-}" ] && [ -f "${NINFER_DEPLOY_SPEC:-}" ]; then
+    case "$(basename "$NINFER_DEPLOY_SPEC")" in
+      deploy-spec-*.json) rm -f "$NINFER_DEPLOY_SPEC" ;;
+    esac
+  fi
+}
+trap cleanup EXIT
+
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+
+ACCESS_MODE="local_forward"
+if [ -n "${VPS_HOST:-}" ] && [ -n "${FRP_TOKEN:-}" ] && [ -n "${LLM_SUBDOMAIN:-}" ]; then
+  ACCESS_MODE="vps_frp"
+fi
+BASE_LOCAL_PORT="${LOCAL_FORWARD_PORT:-${COLAB_LOCAL_LLM_PORT:-18080}}"
+LOCAL_FORWARD_PORT=$(( BASE_LOCAL_PORT + SLOT_ID - 1 ))
+LOCAL_FORWARD_BIND="${LOCAL_FORWARD_BIND:-127.0.0.1}"
+LOCAL_FWD_PID="$ROOT/private/local-forward-${SESSION}.pid"
+
+if [ -z "${API_TOKEN:-}" ]; then
+  LOCAL_TOK_FILE="$ROOT/private/credentials/local-api.token"
+  mkdir -p "$(dirname "$LOCAL_TOK_FILE")"
+  if [ ! -s "$LOCAL_TOK_FILE" ]; then
+    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$LOCAL_TOK_FILE"
+    chmod 600 "$LOCAL_TOK_FILE"
+  fi
+  API_TOKEN="$(cat "$LOCAL_TOK_FILE")"
+  export API_TOKEN
+fi
+
+if ! colab sessions 2>/dev/null | grep -Fq "[$SESSION]"; then
+  note "会话 $SESSION 不在线，先抢卡"
+  exit 1
+fi
+
+TMPD="$(mktemp -d)"
+
+# 1. 生成本次 deploy-spec.json（优先使用独立临时 NINFER_DEPLOY_SPEC，其次冻结的 active-deploy-plan.json）
+SPEC_JSON="$TMPD/deploy-spec.json"
+python3 - "$ROOT" "$GPU_ID" "$SPEC_JSON" "${NINFER_DEPLOY_SPEC:-}" >>"$LOG" 2>&1 <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+gpu_id = sys.argv[2]
+out_path = Path(sys.argv[3])
+explicit_env = sys.argv[4].strip() if len(sys.argv) > 4 else ""
+sys.path.insert(0, str(root / "app"))
+import model_catalog
+
+private_dir = root / "private"
+explicit_spec = Path(explicit_env) if explicit_env else (private_dir / "deploy-spec.json")
+active_plan = private_dir / "active-deploy-plan.json"
+config_file = private_dir / "console_config.json"
+
+if explicit_spec.is_file():
+    data = json.loads(explicit_spec.read_text(encoding="utf-8"))
+    if data.get("gpu_id") == gpu_id:
+        out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        explicit_spec.unlink(missing_ok=True)
+        print(f"使用指定 deploy-spec.json（{data.get('model_name')} / {data.get('engine')}）")
+        sys.exit(0)
+
+if active_plan.is_file():
+    plan_cfg = json.loads(active_plan.read_text(encoding="utf-8"))
+elif config_file.is_file():
+    plan_cfg = json.loads(config_file.read_text(encoding="utf-8"))
+else:
+    plan_cfg = {}
+
+spec = model_catalog.build_deploy_spec(gpu_id, plan_cfg)
+out_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+print(f"已生成 deploy-spec.json：gpu={gpu_id} engine={spec['engine']} model={spec['model_name']}")
+PY
+
+note "渲染并上传配置（会话 ${SESSION} · 机型 ${GPU_ID}）"
+NINFER_SESSION="$SESSION" python3 "$ROOT/scripts/ninfer/render_unified_config.py" "$SPEC_JSON" "$TMPD" >>"$LOG" 2>&1 || {
+  note "统一配置渲染失败"; exit 1; }
+
+colab upload -s "$SESSION" "$SPEC_JSON" /content/deploy-spec.json >>"$LOG" 2>&1
+if [ -f "$TMPD/frpc.toml" ]; then
+  colab upload -s "$SESSION" "$TMPD/frpc.toml" /content/frpc.toml >>"$LOG" 2>&1
+else
+  ssh_exec 'rm -f /content/frpc.toml' >>"$LOG" 2>&1 || true
+fi
+for cfg_name in ninfer.local.toml ninfer-a100.ini llama-server.json; do
+  if [ -f "$TMPD/$cfg_name" ]; then
+    colab upload -s "$SESSION" "$TMPD/$cfg_name" "/content/$cfg_name" >>"$LOG" 2>&1
+  fi
+done
+colab upload -s "$SESSION" "$ROOT/scripts/ninfer/supervise.py" /content/supervise.py >>"$LOG" 2>&1
+colab upload -s "$SESSION" "$ROOT/scripts/ninfer/restore_cache.py" /content/restore_cache.py >>"$LOG" 2>&1
+colab upload -s "$SESSION" "$ROOT/scripts/ninfer/deploy-unified-remote.sh" /content/deploy-unified-remote.sh >>"$LOG" 2>&1
+
+# 本地预解析短效 Google Drive API v3 清单与 access_token（零 rclone 入 Colab，防平台 18~60s 秒杀回收）
+RCLONE_LOCAL="$ROOT/private/credentials/rclone.conf"
+if [ -f "$RCLONE_LOCAL" ] && grep -Eq '^[[:space:]]*\[gdrive\][[:space:]]*$' "$RCLONE_LOCAL" 2>/dev/null; then
+  DRIVE_API_TMP="$TMPD/drive-api.json"
+  if python3 "$ROOT/scripts/ninfer/prepare_drive_token.py" "$DRIVE_API_TMP" "$RCLONE_LOCAL" >>"$LOG" 2>&1 \
+     && [ -s "$DRIVE_API_TMP" ] \
+     && colab upload -s "$SESSION" "$DRIVE_API_TMP" /content/.drive-api.json >>"$LOG" 2>&1; then
+    note "已直传短效云盘直连凭据到 /content/.drive-api.json（原生 HTTPS 直连 Drive API v3，零 rclone 秒启）"
+  else
+    note "警告：云盘直连凭据准备或上传失败，将尝试原生 Drive 或 Hugging Face 公开源"
+  fi
+fi
+
+bash "$ROOT/scripts/ninfer/mount-drive.sh" "$SESSION" || note "Drive 挂载未确认，将使用云盘直连 API 或 Hugging Face 公开源"
+
+DEPLOY_ID="deploy-$(date +%s)-$$"
+if ssh_exec bash -lc "pgrep -f '[p]ython3 /content/supervise\.py' >/dev/null 2>&1" >/dev/null 2>&1; then
+  note "清理远端驻留在 Jupyter 内核中的旧守护（批次 ${DEPLOY_ID}）"
+  colab restart-kernel -s "$SESSION" >>"$LOG" 2>&1 || true
+fi
+
+note "启动远程部署（后台，批次 ${DEPLOY_ID}）"
+ssh_exec bash -lc "
+  rm -f /content/.rclone.conf /root/.config/rclone/rclone.conf 2>/dev/null || true
+  chmod 600 /content/frpc.toml /content/ninfer.local.toml /content/ninfer-a100.ini /content/llama-server.json /content/.drive-api.json 2>/dev/null || true
+  chmod +x /content/deploy-unified-remote.sh
+  mkdir -p /content/logs
+  # 使用字符类正则防止 pkill -f 误杀自身 bash -lc；等待旧服务彻底退出后再启动新批次
+  pkill -f '^[b]ash /content/deploy-unified-remote\.sh' 2>/dev/null || true
+  pkill -f '[p]ython3 /content/supervise\.py' 2>/dev/null || true
+  pkill -x ninfer-serve 2>/dev/null || true
+  pkill -x llama-server 2>/dev/null || true
+  pkill -x frpc 2>/dev/null || true
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
+      break
+    fi
+    [ \"\$_i\" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
+    sleep 1
+  done
+  printf 'STARTING:%s\n' '${DEPLOY_ID}' > /content/logs/deploy-unified.state
+  NINFER_DEPLOY_ID='${DEPLOY_ID}' setsid nohup bash /content/deploy-unified-remote.sh >/content/logs/deploy-unified.log 2>&1 </dev/null &
+  echo 'started ${DEPLOY_ID}'
+" >>"$LOG" 2>&1
+
+note "等待部署完成（Drive 缓存命中约 1~3 分钟，首次 HF 下载视模型体积而定）"
+DEPLOY_POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-30}"
+[[ "$DEPLOY_POLL_INTERVAL" =~ ^[0-9]+$ ]] || DEPLOY_POLL_INTERVAL=30
+DEPLOY_CRASH_STREAK_LIMIT="${DEPLOY_CRASH_STREAK_LIMIT:-6}"
+[[ "$DEPLOY_CRASH_STREAK_LIMIT" =~ ^[1-9][0-9]*$ ]] || DEPLOY_CRASH_STREAK_LIMIT=6
+deadline=$(( $(date +%s) + ${DEPLOY_TIMEOUT_SECONDS:-3600} ))
+offline_streak=0
+serve_crash_streak=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  [ "$DEPLOY_POLL_INTERVAL" -gt 0 ] && sleep "$DEPLOY_POLL_INTERVAL"
+  # 单回合普通 SSH 一次性拿回 state / alive / health / tail，绝不使用 --force 踢断其他会话
+  probe_out=""
+  probe_rc=0
+  probe_out="$(ssh_exec bash -lc "
+    st=\"\$(head -n 1 /content/logs/deploy-unified.state 2>/dev/null || true)\"
+    alive=0
+    if pgrep -f '^[b]ash /content/deploy-unified-remote\\.sh' >/dev/null 2>&1 || [ \"\$st\" = 'SUPERVISING:${DEPLOY_ID}' ]; then
+      alive=1
+    fi
+    hlth=0
+    if [ \"\$st\" = 'SUPERVISING:${DEPLOY_ID}' ] && curl -sf -m 5 http://127.0.0.1:18080/health >/dev/null 2>&1; then
+      hlth=1
+    fi
+    restarts=\"\$(cat /content/logs/serve.restarts 2>/dev/null | tr -dc '0-9' || true)\"
+    [ -n \"\$restarts\" ] || restarts=0
+    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__SERVE_RESTARTS__=%s\n__TAIL_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$restarts\"
+    tail -n 5 /content/logs/deploy-unified.log 2>/dev/null || true
+  " 2>/dev/null)" || probe_rc=$?
+
+  state_line=""
+  remote_alive="1"
+  remote_health="0"
+  remote_restarts="0"
+  tail_out=""
+  if [ "$probe_rc" -eq 0 ] && [ -n "$probe_out" ]; then
+    state_line="$(printf '%s\n' "$probe_out" | sed -n 's/^__STATE__=//p' | head -n 1)"
+    remote_alive="$(printf '%s\n' "$probe_out" | sed -n 's/^__ALIVE__=//p' | head -n 1)"
+    remote_health="$(printf '%s\n' "$probe_out" | sed -n 's/^__HEALTH__=//p' | head -n 1)"
+    remote_restarts="$(printf '%s\n' "$probe_out" | sed -n 's/^__SERVE_RESTARTS__=//p' | head -n 1)"
+    [[ "$remote_restarts" =~ ^[0-9]+$ ]] || remote_restarts=0
+    tail_out="$(printf '%s\n' "$probe_out" | sed -n '/^__TAIL_START__$/,$p' | tail -n +2)"
+    offline_streak=0
+  else
+    # SSH 异常时立刻只读核验云端会话是否已被回收；连续 2 次确认 OFFLINE 立刻以 42 退出回退重抢
+    sess_state="$(python3 "$ROOT/scripts/ninfer/colab_state.py" session "$SESSION" 2>>"$LOG" || echo UNKNOWN)"
+    if [ "$sess_state" = "OFFLINE" ]; then
+      offline_streak=$((offline_streak + 1))
+      note "部署轮询检测会话 $SESSION 离线（连续第 ${offline_streak}/2 次确认）"
+      if [ "$offline_streak" -ge 2 ]; then
+        note "检测到部署途中会话 $SESSION 已被平台回收（OFFLINE），中止等待并交由调度器自动回退"
+        exit 42
+      fi
+      continue
+    fi
+    offline_streak=0
+  fi
+
+  printf '%s [%s] %s\n' "$(stamp)" "${state_line:-PENDING}" "$(python3 -c 'import sys; print(sys.stdin.read().replace("\n"," ")[:220], end="")' <<<"$tail_out" 2>/dev/null || true)" >>"$LOG"
+
+  case "$state_line" in
+    "FAILED:${DEPLOY_ID}:"*)
+      note "远程部署失败（${state_line#FAILED:${DEPLOY_ID}:}），见远端日志"
+      dump_remote_diag "${state_line#FAILED:${DEPLOY_ID}:}"
+      exit 1
+      ;;
+    "SUPERVISING:${DEPLOY_ID}")
+      if [ "$remote_health" = "1" ]; then
+        serve_crash_streak=0
+        if [ "$ACCESS_MODE" = "vps_frp" ]; then
+          note "新批次后端已就绪（${DEPLOY_ID}），验证本节点 frpc 与公网健康"
+          frpc_ok=0
+          if ssh_exec bash -lc 'pgrep -x frpc >/dev/null 2>&1 && ! tail -n 5 /content/logs/frpc.log 2>/dev/null | grep -qiE "start error|login to server failed|port already used"' >/dev/null 2>&1; then
+            frpc_ok=1
+          fi
+          if [ "$frpc_ok" -eq 1 ] && curl -sf -m 20 "https://${LLM_SUBDOMAIN}/health" >/dev/null 2>&1; then
+            note "统一部署完成，公网健康检查通过（会话 $SESSION · ${DEPLOY_ID}）"
+            exit 0
+          fi
+        else
+          note "新批次后端已就绪（${DEPLOY_ID}），启动本机 SSH 端口转发 127.0.0.1:${LOCAL_FORWARD_PORT}"
+          if [ -f "$LOCAL_FWD_PID" ]; then
+            old_fwd="$(cat "$LOCAL_FWD_PID" 2>/dev/null || true)"
+            [ -n "$old_fwd" ] && kill "$old_fwd" 2>/dev/null || true
+            rm -f "$LOCAL_FWD_PID"
+          fi
+          nohup ssh -N \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -o "ProxyCommand=colab ssh --proxy-mode -s ${SESSION}" \
+            -L "${LOCAL_FORWARD_BIND}:${LOCAL_FORWARD_PORT}:127.0.0.1:18080" \
+            root@colab >>"$LOG" 2>&1 </dev/null &
+          echo "$!" > "$LOCAL_FWD_PID"
+          sleep 2
+          if curl -sf -m 10 "http://127.0.0.1:${LOCAL_FORWARD_PORT}/health" >/dev/null 2>&1; then
+            note "统一部署完成，本机直连转发健康检查通过（http://127.0.0.1:${LOCAL_FORWARD_PORT}/v1 · ${DEPLOY_ID}）"
+            exit 0
+          fi
+        fi
+      else
+        if [ "$remote_restarts" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then
+          note "检测到推理服务累计崩溃重启 ${remote_restarts} 次（阈值 ${DEPLOY_CRASH_STREAK_LIMIT}）且仍未就绪，提前中止本轮等待并拉取远端报错日志"
+          dump_remote_diag "serve 累计崩溃重启 ${remote_restarts} 次"
+          exit 1
+        elif printf '%s' "$tail_out" | grep -qE 'serve False|serve exited rc='; then
+          serve_crash_streak=$((serve_crash_streak + 1))
+          if [ "$serve_crash_streak" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then
+            note "检测到推理服务持续崩溃重启（连续 ${serve_crash_streak} 次轮询 serve False），提前中止本轮等待并拉取远端报错日志"
+            dump_remote_diag "serve 连续崩溃（${serve_crash_streak} 次）"
+            exit 1
+          fi
+        else
+          serve_crash_streak=0
+        fi
+      fi
+      ;;
+    "STARTING:${DEPLOY_ID}"|"RUNNING:${DEPLOY_ID}")
+      if [ "$remote_alive" != "1" ]; then
+        note "远程部署进程已意外退出（批次 ${DEPLOY_ID}），请查看 /content/logs/deploy-unified.log"
+        dump_remote_diag "远程部署进程意外退出"
+        exit 1
+      fi
+      ;;
+    STARTING:deploy-*|RUNNING:deploy-*|SUPERVISING:deploy-*|FAILED:deploy-*)
+      note "检测到已被新批次接管（当前状态 ${state_line}），结束旧批次 ${DEPLOY_ID} 轮询"
+      exit 0
+      ;;
+  esac
+done
+
+note "等待服务超时，检查 $LOG 与 /content/logs/deploy-unified.log"
+dump_remote_diag "等待服务超时"
+exit 1

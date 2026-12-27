@@ -1,0 +1,124 @@
+"""Read-only checks for google-colab-cli 0.8.1. Never infer absence from errors."""
+import argparse
+import re
+import subprocess
+import sys
+
+
+def unknown(reason):
+    print(f'[colab-state] {reason}', file=sys.stderr)
+    return 'UNKNOWN'
+
+
+def query(*args):
+    try:
+        proc = subprocess.run(['colab', *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=25, check=True)
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        # Do not log raw CLI output, endpoints or authentication details.
+        return unknown(f'{args[0]} {type(exc).__name__} rc={getattr(exc, "returncode", "-")}')
+    if proc.stderr.strip():
+        return unknown(f'{args[0]} unexpected stderr')
+    return proc.stdout.strip()
+
+
+def inventory_detailed():
+    """返回 {session: (hardware, shape)}，供需要校验 HIGHMEM/STANDARD 规格的逻辑使用。"""
+    listing = query('sessions')
+    if listing == 'UNKNOWN':
+        return listing
+    names = {}
+    empty = False
+    for line in listing.splitlines():
+        if re.fullmatch(r'\[colab\] Pruned \d+ stale local session\(s\)\.', line):
+            continue
+        if line == '[colab] No active sessions found on server.':
+            empty = True
+            continue
+        row = re.fullmatch(r'\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s+([^|]+)\|\s+Shape:\s+([^|]+)\|\s+Variant:\s+\w+', line)
+        if not row:
+            return unknown('unrecognized sessions response')
+        sess_name = row[1].strip()
+        endpoint = row[2].strip()
+        hw = row[3].strip().upper()
+        shape = row[4].strip().upper()
+        if sess_name == '?':
+            return unknown(f'untracked assignment ({endpoint})')
+        if sess_name in names:
+            return unknown('unrecognized sessions response')
+        names[sess_name] = (hw, shape)
+    if empty == bool(names):
+        return unknown('inconsistent sessions response')
+    return names
+
+
+def inventory():
+    """保持既有契约：返回 {session: hardware} 字符串映射（兼容 start_drive.py 等调用方）。"""
+    detailed = inventory_detailed()
+    if detailed == 'UNKNOWN':
+        return detailed
+    return {sess: hw for sess, (hw, _shape) in detailed.items()}
+
+
+def _session_slug(name):
+    """兼容单机命名 (g4-ninfer / a100_std-ninfer) 与多槽位命名 (g4-ninfer-2 / a100_std-ninfer-3)。"""
+    low = (name or '').strip().lower()
+    m = re.match(r'^([a-z0-9_]+)-ninfer(?:-\d+)?$', low)
+    if m:
+        return m.group(1)
+    return low.split('-')[0]
+
+
+def session(name, exclusive=False, allocating=False):
+    names = inventory_detailed()
+    if names == 'UNKNOWN':
+        return names
+    if exclusive and names.keys() - {name}:
+        return unknown('another session is active')
+    if name in names:
+        raw_entry = names[name]
+        hw, shape = raw_entry if isinstance(raw_entry, tuple) else (raw_entry, '')
+        slug = _session_slug(name)
+        expected_hw = slug.split('_')[0].upper()
+        if allocating and hw != expected_hw:
+            return unknown('dedicated session hardware mismatch')
+        if allocating and shape:
+            if slug == 'a100' and 'HIGH' not in shape:
+                return unknown('dedicated session shape mismatch')
+            if slug == 'a100_std' and 'HIGH' in shape:
+                return unknown('dedicated session shape mismatch')
+        return 'ONLINE'
+    # An empty local store + auth error may also produce the normal empty message.
+    usage = query('usage')
+    counts = re.findall(r'^Active assignments: (\d+)$', usage, re.M)
+    if counts != [str(len(names))]:
+        return unknown('usage and sessions disagree')
+    if allocating:
+        balances = re.findall(r'^Current balance: (\d+(?:\.\d+)?) compute units$', usage, re.M)
+        if len(balances) != 1 or float(balances[0]) <= 0:
+            return unknown('CU balance missing or empty')
+    return 'OFFLINE'
+
+
+def backend(name):
+    # Only the remote command may report a backend failure. SSH errors are inconclusive.
+    probe = '''code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/health)
+case "$?:$code" in
+  0:2??) echo HEALTHY ;;
+  0:5??|7:000) echo UNHEALTHY ;;
+  *) echo UNKNOWN ;;
+esac'''
+    state = query('ssh', '-s', name, '--', probe)
+    return state if state in ('HEALTHY', 'UNHEALTHY') else unknown('backend inconclusive')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('check', choices=('session', 'exclusive', 'backend', 'allocate', 'multi_allocate'))
+    parser.add_argument('name')
+    args = parser.parse_args()
+    print(backend(args.name) if args.check == 'backend' else session(
+        args.name,
+        exclusive=args.check in ('exclusive', 'allocate'),
+        allocating=args.check in ('allocate', 'multi_allocate'),
+    ))
