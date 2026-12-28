@@ -141,7 +141,7 @@ def extract_endpoint(runtime_obj: dict) -> str:
     if ep:
         return ep
     url = (conn.get("url") or "").strip()
-    # 形如 https://8080-gpu-g4-s-usw4a1-9vg7msmd1yh3-a.us-west4.prod.r.colab.dev
+    # 形如 https://8080-gpu-g4-s-usw4a1-example00001-a.us-west4.prod.r.colab.dev
     m = re.search(r"https?://\d+-([a-z0-9-]+?)-[a-z]\.[a-z0-9-]+\.prod\.r\.colab\.dev", url)
     if m:
         return m.group(1)

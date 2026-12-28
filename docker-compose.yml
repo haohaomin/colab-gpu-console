@@ -6,6 +6,8 @@ services:
     container_name: colab-gpu-console
     restart: unless-stopped
     ports:
+      # 默认仅绑定回环地址 127.0.0.1，避免局域网/公网裸露；
+      # 如需外网访问，请配合 HTTPS 反向代理并设置 COLAB_CONSOLE_AUTH_TOKEN
       - "127.0.0.1:${COLAB_CONSOLE_PORT:-18888}:18888"
       - "127.0.0.1:${COLAB_LOCAL_LLM_PORT:-18080}:18080"
     environment:
@@ -13,7 +15,10 @@ services:
       COLAB_CONSOLE_PORT: 18888
       LOCAL_FORWARD_BIND: 0.0.0.0
       COLAB_CONSOLE_AUTH_TOKEN: "${COLAB_CONSOLE_AUTH_TOKEN:-}"
+      COLAB_TRUST_PROXY_HEADERS: "${COLAB_TRUST_PROXY_HEADERS:-}"
       DRIVE_MODELS_DIR: "${DRIVE_MODELS_DIR:-LLM_Models}"
+      COLAB_API_PROJECT: "${COLAB_API_PROJECT:-}"
+      VISION_MEMORY_BUDGET: "${VISION_MEMORY_BUDGET:-}"
       TZ: "${TZ:-UTC}"
     cap_drop:
       - ALL

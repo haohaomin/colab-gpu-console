@@ -773,10 +773,10 @@ class TestCoreLogicAndContracts(ConsoleServerTestBase):
             api_mod.extract_endpoint({
                 "name": "runtimes/r-abc",
                 "connectionInfo": {
-                    "url": "https://8080-gpu-g4-s-usw4a1-9vg7msmd1yh3-a.us-west4.prod.r.colab.dev",
+                    "url": "https://8080-gpu-g4-s-usw4a1-example00001-a.us-west4.prod.r.colab.dev",
                 },
             }),
-            "gpu-g4-s-usw4a1-9vg7msmd1yh3",
+            "gpu-g4-s-usw4a1-example00001",
         )
 
         err_txt = api_mod.format_api_error(
@@ -1919,14 +1919,14 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
     def test_v60_orphan_session_parsing_no_stale_deploy_and_actions(self):
         """v6.0 回归：识别 [?] 孤儿会话及其 endpoint，不串显陈旧部署日志，并支持安全释放接口。"""
         raw_out = (
-            "[?] gpu-g4-s-use5a0-rvcmd9tcc6zg | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+            "[?] gpu-g4-s-use5a0-example00002 | Hardware: G4 | Shape: Standard | Variant: GPU\n"
             "[?] gpu-a100-s-use1b2-abcdef123456 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"
         )
         known, items, err = server.parse_sessions_output(raw_out)
         self.assertTrue(known, err)
         self.assertEqual(len(items), 2)
         self.assertTrue(items[0]["orphaned"])
-        self.assertEqual(items[0]["endpoint"], "gpu-g4-s-use5a0-rvcmd9tcc6zg")
+        self.assertEqual(items[0]["endpoint"], "gpu-g4-s-use5a0-example00002")
         self.assertIn("未登记 G4", items[0]["display_name"])
 
         # 写入陈旧部署完成日志，验证孤儿状态下 /api/status 绝不误显“部署完成，入口健康检查通过”
@@ -1950,7 +1950,7 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         self.assertTrue(data["has_orphan_machine"])
         self.assertEqual(data["deploy_substage"], "", "孤儿会话绝不能串显陈旧部署完成日志")
         self.assertNotEqual(data["session"], "?")
-        self.assertEqual(data["orphan_items"][0]["endpoint"], "gpu-g4-s-use5a0-rvcmd9tcc6zg")
+        self.assertEqual(data["orphan_items"][0]["endpoint"], "gpu-g4-s-use5a0-example00002")
 
         # stop_orphan 拦截非法注入 endpoint，合法 endpoint 调用 colab stop -s <endpoint>
         hdrs = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"}
@@ -1962,10 +1962,10 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
                  {"known": True, "items": [items[0]], "checked_at": "18:52:50", "error": ""},
                  {"known": True, "items": [], "checked_at": "18:53:00", "error": ""},
              ]):
-            st_ok, _, raw_ok = self.request("POST", "/api/action", json.dumps({"action": "stop_orphan", "endpoint": "gpu-g4-s-use5a0-rvcmd9tcc6zg"}).encode("utf-8"), hdrs)
+            st_ok, _, raw_ok = self.request("POST", "/api/action", json.dumps({"action": "stop_orphan", "endpoint": "gpu-g4-s-use5a0-example00002"}).encode("utf-8"), hdrs)
         self.assertEqual(st_ok, 200)
         self.assertTrue(json.loads(raw_ok.decode("utf-8"))["ok"])
-        self.assertEqual(run_mock.call_args.args[0], ["colab", "stop", "-s", "gpu-g4-s-use5a0-rvcmd9tcc6zg"])
+        self.assertEqual(run_mock.call_args.args[0], ["colab", "stop", "-s", "gpu-g4-s-use5a0-example00002"])
 
         # 追加日志按最新批次起点截断：旧批次 DEPLOY_FAILED 绝不污染新批次“渲染并上传配置”
         (self.log_dir / "deploy-unified.log").write_text(
