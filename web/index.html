@@ -5012,6 +5012,13 @@ function resolveOrbModelBadgeState(opts = {}) {
       title: "当前为接管保活模式，等待远端保活心跳回传模型健康与开机时长",
     };
   }
+  if (!App.running && hasManaged && !kaOk && App.endpoint.access_mode === "local_forward") {
+    return {
+      cls: "warn",
+      html: '<span class="pill-dot"></span><span class="orb-ind-txt">已纳管 · 开启保活可探模型</span>',
+      title: "当前实例已纳管但未开启保活与本地转发，开启保活后可自动观测远端模型与开机时长",
+    };
+  }
   if (remoteHealth === "200") {
     const code = App.publicHealth?.code ? `HTTP ${App.publicHealth.code}` : "未通";
     return {
@@ -5668,10 +5675,10 @@ function getLiveUsedSeconds() {
   const refSec = Math.floor(refMs / 1000);
   const syncDelta = App.usedSecondsSyncedAt > 0 ? Math.max(0, Math.floor((refMs - App.usedSecondsSyncedAt) / 1000)) : 0;
 
-  // 1) 独立保活/接管态（无正式调度运行）：优先按机器真实开机时长计时，绝不混入上一轮已停机正式调度的历史 usedSeconds
+  // 1) 独立保活/接管态（无正式调度运行）：优先按机器真实开机时长计时，绝不混入上一轮已停机正式调度的历史 usedSeconds 或已停槽位残留
   if (!App.running && hasManaged && (kaActive || Boolean(App.publicHealth?.ok))) {
     const standaloneSlots = slots.filter(s => {
-      if (!s || s.state === "deploying") return false;
+      if (!s || s.state === "deploying" || s.state === "stopped" || !s.session) return false;
       const since = Number(s.online_since || s.keepalive?.vm_boot_at || s.keepalive?.started_at || 0);
       return since > 0;
     });
@@ -8849,6 +8856,11 @@ function setLogExpanded(expanded, opts = {}) {
   }
   if (App.logExpanded) {
     if (!wasDrawerOpen && !opts.preserveFilter) {
+      if (App.clearedActive) {
+        App.clearedActive = false;
+        App.clearedAtMs = 0;
+        App.clearedLocalCount = 0;
+      }
       const def = resolveDefaultLogFilterForCurrentState();
       setActiveLogFilter(def.source, def.level);
     }
@@ -8867,6 +8879,11 @@ function toggleLogDrawer(forceOpen, opts = {}) {
     setLogExpanded(false);
   }
   if (App.logDrawerOpen && !wasOpen && !opts.preserveFilter) {
+    if (App.clearedActive) {
+      App.clearedActive = false;
+      App.clearedAtMs = 0;
+      App.clearedLocalCount = 0;
+    }
     const def = resolveDefaultLogFilterForCurrentState();
     setActiveLogFilter(def.source, def.level);
   }

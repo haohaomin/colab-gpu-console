@@ -4728,6 +4728,23 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(cl_deploy["slots"][0]["state"], "deploying")
         self.assertEqual(cl_deploy["slots"][0]["online_since"], 0)
 
+        # 2a-3) 正式调度运行中但保活进程未跑（running_proc=False, pid!=None）时，必须清空过期 remote_health
+        with mock.patch.object(server, "is_keepalive_running", return_value=False), \
+             mock.patch.object(server, "has_child_process", return_value=False):
+            ka_no_proc = server.parse_keepalive_info("g4-ninfer", 9876, {"interval": 120})
+        self.assertEqual(ka_no_proc["remote_health"], "")
+
+        # 2a-4) 多机独立保活下，read_cluster_slots 优先绑定 first_m 自带的 keepalive 避免张冠李戴
+        m1_ka = {"status": "IDLE", "started_at": 0, "vm_boot_at": 0}
+        m2_ka = {"status": "ONLINE", "started_at": expected_ts, "vm_boot_at": expected_boot_at}
+        multi_machines = [
+            {"name": "g4-ninfer", "orphaned": False, "hardware": "G4", "endpoint": "m-s-g4", "keepalive": m1_ka},
+            {"name": "a100-ninfer", "orphaned": False, "hardware": "A100", "endpoint": "m-s-a100", "keepalive": m2_ka},
+        ]
+        cl_multi = server.read_cluster_slots(None, {"gpuPool": ["g4"]}, None, multi_machines, {"ok": False}, m2_ka)
+        self.assertEqual(cl_multi["slots"][0]["online_since"], 0)
+        self.assertEqual(cl_multi["slots"][0]["keepalive"]["status"], "IDLE")
+
         # 2b) 日志无 START 时，保活运行中可回退读取 PID 文件 mtime
         ka_log.unlink()
         pid_file = server.PRIVATE_DIR / "keepalive-g4-ninfer.pid"
@@ -4811,6 +4828,19 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(body2["round_usage"]["basis"], "vm_uptime")
         self.assertGreaterEqual(body2["round_usage"]["consumed_cu"], 23.5)
 
+        # 3c) 独立接管但尚无可用速率（无法估算）时，绝不泄漏历史停机冻结值 9.99
+        fake_probes_no_rate = dict(fake_probes)
+        fake_probes_no_rate["usage"] = {"known": True, "balance": 2172.0, "rate": 0.0, "assignments": 1, "checked_at": "11:45:00", "error": ""}
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={}), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes_no_rate), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True):
+            st3, _, raw3 = self.request("GET", "/api/status")
+        self.assertEqual(st3, 200)
+        body3 = json.loads(raw3.decode("utf-8"))
+        self.assertFalse(body3["round_usage"]["available"])
+        self.assertNotEqual(body3["round_usage"]["source"], "frozen")
+
     def test_frontend_orb_live_clock_and_log_state_default_filter(self):
         """回归：校验 web/index.html 全部脚本语法，并在 Node 沙箱真实执行灵动岛计时与日志按状态默认展开逻辑。"""
         import shutil
@@ -4865,7 +4895,10 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertNotIn("模型异常", res["orb_badges"]["acquiring_wait"]["html"])
         self.assertEqual(res["orb_badges"]["pure_orphan"]["cls"], "warn")
         self.assertNotIn("模型异常", res["orb_badges"]["pure_orphan"]["html"])
+        self.assertEqual(res["orb_badges"]["adopted_no_ka"]["cls"], "warn")
+        self.assertNotIn("模型异常", res["orb_badges"]["adopted_no_ka"]["html"])
         self.assertEqual(res["live_paused"], 600)
+        self.assertFalse(res["cleared_after_reopen"])
 
 
 _FRONTEND_ORB_LOG_HARNESS = r"""
@@ -4945,7 +4978,7 @@ vm.runInContext(`
 const App = sandbox.__App;
 const nowSec = Math.floor(Date.now() / 1000);
 
-// 1) 独立接管保活（含历史停机残留 usedSeconds=3600 不得压盖回跳）
+// 1) 独立接管保活（含历史停机残留 usedSeconds=3600 及已停槽位残留 online_since 不得压盖回跳）
 Object.assign(App, {
   online: true, stopping: false, running: false, paused: false, acquiring: false, pos: 2,
   hasMachine: true, hasOrphan: false, managedMachineNames: ["g4-ninfer"],
@@ -4953,13 +4986,18 @@ Object.assign(App, {
   runtimeMeta: { online_since: 0, used_seconds: 3600 },
   publicHealth: { ok: false, code: null },
   keepalive: { status: "ONLINE", process_running: true, started_at: nowSec - 185, elapsed_seconds: 185 },
-  cluster: { slots: [{ slot_id: 1, state: "idle", online_since: nowSec - 185, keepalive: { status: "ONLINE", process_running: true, started_at: nowSec - 185 } }] },
+  cluster: {
+    slots: [
+      { slot_id: 1, state: "stopped", session: "", online_since: nowSec - 99999 },
+      { slot_id: 2, state: "idle", session: "g4-ninfer", online_since: nowSec - 185, keepalive: { status: "ONLINE", process_running: true, started_at: nowSec - 185 } },
+    ],
+  },
 });
 const liveKa = sandbox.getLiveUsedSeconds();
 
 // 1a) 独立接管且后端返回 vm_boot_at（约 7200s 前）时，优先按机器真实开机时长计时
 App.keepalive = { status: "ONLINE", process_running: true, started_at: nowSec - 185, elapsed_seconds: 185, vm_boot_at: nowSec - 7200, vm_uptime_seconds: 7200 };
-App.cluster = { slots: [{ slot_id: 1, state: "idle", online_since: nowSec - 7200, keepalive: App.keepalive }] };
+App.cluster = { slots: [{ slot_id: 1, state: "idle", session: "g4-ninfer", online_since: nowSec - 7200, keepalive: App.keepalive }] };
 const liveVmBoot = sandbox.getLiveUsedSeconds();
 
 // 1b) 正式调度部署阶段（running=true, pos=3, online_since=0，即使 keepalive 已启动并带 vm_boot_at）不得误走表
@@ -5039,8 +5077,12 @@ sandbox.setLogExpanded(true);
 const expandPreservedSource = App.logSource;
 
 fetchLogCalls.length = 0;
+App.clearedActive = true;
 sandbox.toggleLogDrawer(false);
 const collapsePreviewCalls = fetchLogCalls.filter(x => x.open === false).length;
+sandbox.toggleLogDrawer(true);
+const clearedAfterReopen = Boolean(App.clearedActive);
+sandbox.toggleLogDrawer(false);
 
 sandbox.openLogsWithFilter("deploy", "all", { expand: false });
 const explicitOpenSource = App.logSource;
@@ -5077,6 +5119,11 @@ const orbBadges = {
   pure_orphan: evalBadge({
     running: false, acquiring: false, hasMachine: false, hasOrphan: true, managedMachineNames: [], machineItems: [{ orphaned: true }], machineNames: ["?"],
   }, { modelOk: false, kaOk: false }),
+  adopted_no_ka: evalBadge({
+    running: false, hasMachine: true, hasOrphan: false, managedMachineNames: ["g4-ninfer"],
+    endpoint: { access_mode: "local_forward", base_url: "https://colab.example.com", model_id: "qwen" },
+    keepalive: { status: "IDLE", process_running: false, remote_health: "" },
+  }, { modelOk: false, kaOk: false }),
 };
 
 console.log(JSON.stringify({
@@ -5093,6 +5140,7 @@ console.log(JSON.stringify({
   drawer_keepalive_pill_active: drawerKeepalivePillActive,
   expand_preserved_source: expandPreservedSource,
   collapse_preview_calls: collapsePreviewCalls,
+  cleared_after_reopen: clearedAfterReopen,
   explicit_open_source: explicitOpenSource,
   orb_badges: orbBadges,
 }));

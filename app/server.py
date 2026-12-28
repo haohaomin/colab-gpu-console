@@ -2361,19 +2361,26 @@ def parse_keepalive_info(active_sess, pid, cfg):
     if not is_valid_sess:
         return info
 
+    kp_log_cache = [None]
+
+    def _get_kp_log_lines():
+        if kp_log_cache[0] is None:
+            kp_log_path = LOG_DIR / f"keepalive-{active_sess}.log"
+            if kp_log_path.exists():
+                kp_log_cache[0] = read_tail(kp_log_path, max_bytes=65536).splitlines()
+            else:
+                kp_log_cache[0] = []
+        return kp_log_cache[0]
+
     def _parse_local_ts(ts_str):
         try:
             return int(datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").timestamp())
-        except Exception:
+        except (ValueError, OverflowError, OSError):
             return 0
 
-    def _resolve_ka_started_at(log_lines=None, kind_val="", last_ts_str=""):
-        # 1. 优先从 keepalive-<sess>.log 最后一条 START 记录读取精确启动时刻
-        lines_to_scan = log_lines
-        if lines_to_scan is None:
-            kp_log_path = LOG_DIR / f"keepalive-{active_sess}.log"
-            if kp_log_path.exists():
-                lines_to_scan = read_tail(kp_log_path, max_bytes=65536).splitlines()
+    def _resolve_ka_started_at(kind_val="", last_ts_str=""):
+        # 1. 优先从 keepalive-<sess>.log 最后一条 START 记录读取精确启动时刻（单次调用仅读一次）
+        lines_to_scan = _get_kp_log_lines()
         if lines_to_scan:
             for ln in reversed(lines_to_scan):
                 m_start = re.match(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+START\b", ln.strip())
@@ -2455,12 +2462,10 @@ def parse_keepalive_info(active_sess, pid, cfg):
     cnt_match = re.search(r"第\s*(\d+)\s*次", detail)
     count = int(cnt_match.group(1)) if cnt_match else 0
 
-    kp_log_lines = None
     if kind == "ALIVE" and count == 0:
         # 兼容旧格式：从 keepalive-<sess>.log 最后一次 START 之后统计 ALIVE 次数
-        kp_log = LOG_DIR / f"keepalive-{active_sess}.log"
-        if kp_log.exists():
-            kp_log_lines = read_tail(kp_log, max_bytes=65536).splitlines()
+        kp_log_lines = _get_kp_log_lines()
+        if kp_log_lines:
             start_idx = 0
             for idx, line in enumerate(kp_log_lines):
                 if " START " in line:
@@ -2480,7 +2485,7 @@ def parse_keepalive_info(active_sess, pid, cfg):
         info["status"] = "UNKNOWN"
 
     if running_proc and info["status"] in ("ONLINE", "STARTING"):
-        st_ts = _resolve_ka_started_at(kp_log_lines, kind_val=kind, last_ts_str=last_time_str)
+        st_ts = _resolve_ka_started_at(kind_val=kind, last_ts_str=last_time_str)
         if st_ts > 0:
             info["started_at"] = st_ts
             info["elapsed_seconds"] = max(0, int(time.time()) - st_ts)
@@ -2492,11 +2497,7 @@ def parse_keepalive_info(active_sess, pid, cfg):
                 vm_boot_at = beat_ts - parsed_uptime_sec
         elif kind == "ALIVE":
             # 若偶发单轮 exec_warn 缺 uptime=，从本轮 START 之后最近一条含 uptime= 的心跳回溯，避免时钟回跳
-            lines_scan = kp_log_lines
-            if lines_scan is None:
-                kp_log_path = LOG_DIR / f"keepalive-{active_sess}.log"
-                if kp_log_path.exists():
-                    lines_scan = read_tail(kp_log_path, max_bytes=65536).splitlines()
+            lines_scan = _get_kp_log_lines()
             if lines_scan:
                 for ln in reversed(lines_scan):
                     s_ln = ln.strip()
@@ -2512,7 +2513,7 @@ def parse_keepalive_info(active_sess, pid, cfg):
         if vm_boot_at > 0:
             info["vm_boot_at"] = vm_boot_at
             info["vm_uptime_seconds"] = max(parsed_uptime_sec, int(time.time()) - vm_boot_at)
-    elif info["status"] in ("STALE", "GONE", "IDLE"):
+    elif (not running_proc) or info["status"] in ("STALE", "GONE", "IDLE"):
         info["remote_health"] = ""
 
     if kind in ("ALIVE", "START") and running_proc:
@@ -4508,6 +4509,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
             if not wpid and item.get("state") in ("online", "acquiring", "deploying", "paused", "quota_cap"):
                 item["state"] = "stopped"
                 item["session"] = ""
+                item["online_since"] = 0
             sn = str(item.get("session") or "")
             if sn and sn != "?":
                 item["keepalive"] = parse_keepalive_info(sn, wpid or pid, cfg)
@@ -4579,10 +4581,15 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
     # 单机模式或未落盘 cluster-slots.json 时合成统一槽位对象
     non_orphan = [m for m in (machine_items or []) if not m.get("orphaned")]
     first_m = non_orphan[0] if non_orphan else None
+    first_ka = (
+        first_m.get("keepalive")
+        if (first_m and isinstance(first_m.get("keepalive"), dict) and first_m["keepalive"].get("status") != "UNMANAGED")
+        else keepalive_info
+    )
     acq_started = int((runtime_meta or {}).get("acquire_started_at") or (runtime_meta or {}).get("run_started_at") or 0)
     rm_online_since = int((runtime_meta or {}).get("online_since") or 0) if pid else 0
-    ka_boot_at = int((keepalive_info or {}).get("vm_boot_at") or 0)
-    ka_started_at = int((keepalive_info or {}).get("started_at") or 0)
+    ka_boot_at = int((first_ka or {}).get("vm_boot_at") or 0)
+    ka_started_at = int((first_ka or {}).get("started_at") or 0)
     ka_online_since = ka_boot_at if ka_boot_at > 0 else ka_started_at
     # 正式调度运行中严格以 runtime_meta.online_since 为准（防止部署期提前走表）；仅独立接管态回退到保活/开机时间
     slot_online_since = (rm_online_since if pid else ka_online_since) if first_m else 0
@@ -4606,7 +4613,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
         "online_since": slot_online_since,
         "vm_boot_at": ka_boot_at if first_m else 0,
         "deploy_substage": deploy_substage if st == "deploying" else "",
-        "keepalive": keepalive_info if first_m else None,
+        "keepalive": first_ka if first_m else None,
         "quota_cap": False,
         "last_error": "",
     }
@@ -7497,7 +7504,15 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 (name for name in managed_names if (PRIVATE_DIR / f"keepalive-{name}.status").exists()),
                 managed_names[0],
             )
-        keepalive_info = parse_keepalive_info(active_sess, pid, cfg)
+        reused_ka = next(
+            (
+                item["keepalive"]
+                for item in managed_items
+                if item.get("name") == active_sess and isinstance(item.get("keepalive"), dict)
+            ),
+            None,
+        )
+        keepalive_info = dict(reused_ka) if reused_ka is not None else parse_keepalive_info(active_sess, pid, cfg)
 
         acquire_status_map = {}
         for slug in GPU_SLUGS:
@@ -7714,7 +7729,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 patch_runtime_meta({"FINAL_CONSUMED_CU": f"{frozen_val:.2f}"})
                 round_usage = compute_round_usage(runtime_meta, usage, running=False)
 
-        # 独立保活接管（无正式调度、无单槽工作进程且非停止中）时优先按机器真实开机时长估算消耗，其次回退保活接管时长，绝不污染历史停机 meta 冻结值
+        # 独立保活接管（无正式调度、无单槽工作进程且非停止中）时优先按机器真实开机时长估算消耗，其次回退保活接管时长，绝不污染或串显历史停机冻结值
         if not effective_running and not stopping and has_managed_machine:
             ka_boot_at = int((keepalive_info or {}).get("vm_boot_at") or 0)
             ka_started_at = int((keepalive_info or {}).get("started_at") or 0)
@@ -7724,18 +7739,23 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 if ka_boot_at > 0
                 else (max(0, now_ep - ka_started_at) if ka_started_at > 0 else 0)
             )
+            ka_ru = None
             if eff_elapsed > 0:
-                ka_ru = compute_round_usage({"used_seconds": eff_elapsed}, usage, running=True)
-                if ka_ru.get("available"):
-                    eff_rate = ka_ru.get("rate") or 0
+                cand = compute_round_usage({"used_seconds": eff_elapsed}, usage, running=True)
+                if cand.get("available"):
+                    eff_rate = cand.get("rate") or 0
                     if ka_boot_at > 0:
                         h_u, m_u = eff_elapsed // 3600, (eff_elapsed % 3600) // 60
-                        ka_ru["basis"] = "vm_uptime"
-                        ka_ru["detail"] = f"按当前机器真实开机时长（{h_u}小时{m_u:02d}分）× 消耗速率估算（{eff_rate:.2f} CU/hr）"
+                        cand["basis"] = "vm_uptime"
+                        cand["detail"] = f"按当前机器真实开机时长（{h_u}小时{m_u:02d}分）× 消耗速率估算（{eff_rate:.2f} CU/hr）"
                     else:
-                        ka_ru["basis"] = "keepalive_session"
-                        ka_ru["detail"] = f"按接管保活时长 × 消耗速率估算（{eff_rate:.2f} CU/hr）"
-                    round_usage = ka_ru
+                        cand["basis"] = "keepalive_session"
+                        cand["detail"] = f"按接管保活时长 × 消耗速率估算（{eff_rate:.2f} CU/hr）"
+                    ka_ru = cand
+            if ka_ru is not None:
+                round_usage = ka_ru
+            elif round_usage.get("source") == "frozen":
+                round_usage = compute_round_usage(None, usage, running=False)
 
         preflight = evaluate_preflight_gate(
             cfg, auth_health, usage, drive_scan_now, vps_tunnel, model_match, endpoint_info

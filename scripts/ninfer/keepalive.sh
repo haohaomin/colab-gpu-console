@@ -39,12 +39,39 @@ export COLAB_CLI_REQUEST_TIMEOUT=45
 mkdir -p "$ROOT/private/logs" || exit 1
 echo "$$" >"$PIDFILE"
 spid=""
+active_cmd_pid=""
+active_tmp_out=""
 cleanup_ka() {
   [ -n "${spid:-}" ] && kill "$spid" 2>/dev/null || true
+  [ -n "${active_cmd_pid:-}" ] && kill -TERM "$active_cmd_pid" 2>/dev/null || true
+  [ -n "${active_tmp_out:-}" ] && rm -f "$active_tmp_out" 2>/dev/null || true
   rm -f "$PIDFILE"
 }
 trap 'cleanup_ka; exit 0' TERM INT
 trap 'cleanup_ka' EXIT
+
+# 可被单 PID SIGTERM 秒级中断的命令输出捕获封装
+run_capture_interruptible() {
+  local out_var="$1"
+  local rc_var="$2"
+  shift 2
+  local tmp_file
+  tmp_file="$(mktemp "${ROOT}/private/.ka-out.XXXXXX")" || return 1
+  active_tmp_out="$tmp_file"
+  "$@" >"$tmp_file" &
+  active_cmd_pid=$!
+  local rc=0
+  wait "$active_cmd_pid" || rc=$?
+  active_cmd_pid=""
+  local content=""
+  if [ -f "$tmp_file" ]; then
+    content="$(cat "$tmp_file" 2>/dev/null || true)"
+    rm -f "$tmp_file" 2>/dev/null || true
+  fi
+  active_tmp_out=""
+  printf -v "$out_var" '%s' "$content"
+  printf -v "$rc_var" '%d' "$rc"
+}
 
 stamp() { date '+%F %T'; }
 report() {
@@ -64,6 +91,8 @@ cmd = sys.argv[2:]
 proc = subprocess.Popen(cmd, start_new_session=True)
 
 def _kill_tree():
+    if proc.poll() is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
@@ -71,10 +100,11 @@ def _kill_tree():
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         try:
             proc.wait(timeout=2)
         except Exception:
@@ -162,26 +192,44 @@ print(f'HB_OK kernel=OK torch={torch_tag} free={free_tag} health={hcode}{up_part
 run_ssh_heartbeat_fallback() {
   local ssh_to="${KEEPALIVE_SSH_FALLBACK_TIMEOUT:-22}"
   [[ "$ssh_to" =~ ^[1-9][0-9]*$ ]] || ssh_to=22
-  local remote_cmd='python3 -c "import os,subprocess,time,urllib.error,urllib.request
-t0=time.monotonic()
-h=\"0\"
+  local b64_code
+  b64_code="$(python3 -c '
+import base64
+src = """import os, subprocess, time, urllib.error, urllib.request
+t0 = time.monotonic()
+h = "0"
 try:
- with urllib.request.urlopen(\"http://127.0.0.1:18080/health\",timeout=3) as r: h=str(r.status)
-except urllib.error.HTTPError as e: h=str(e.code)
-except Exception: h=\"0\"
-ft=\"-\"
-try:
- o=subprocess.check_output([\"nvidia-smi\",\"--query-gpu=memory.free\",\"--format=csv,noheader,nounits\"],stderr=subprocess.DEVNULL,text=True,timeout=5).strip().splitlines()
- if o: ft=f\"{int(float(o[0].strip()))/1024.0:.1f}G\"
-except Exception: pass
-up=-1
-try: up=max(0,int(time.time()-os.stat(\"/proc/1\").st_ctime))
+    with urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=3) as r:
+        h = str(r.status)
+except urllib.error.HTTPError as e:
+    h = str(e.code)
 except Exception:
- try:
-  with open(\"/proc/uptime\") as f: up=int(float(f.read().split()[0]))
- except Exception: up=-1
-upp=f\" uptime={up}\" if up>=0 else \"\"
-print(f\"HB_SSH free={ft} health={h}{upp} rtt={int((time.monotonic()-t0)*1000)}ms\",flush=True)"'
+    h = "0"
+ft = "-"
+try:
+    o = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+        stderr=subprocess.DEVNULL, text=True, timeout=5
+    ).strip().splitlines()
+    if o:
+        ft = f"{int(float(o[0].strip())) / 1024.0:.1f}G"
+except Exception:
+    pass
+up = -1
+try:
+    up = max(0, int(time.time() - os.stat("/proc/1").st_ctime))
+except Exception:
+    try:
+        with open("/proc/uptime") as f:
+            up = int(float(f.read().split()[0]))
+    except Exception:
+        up = -1
+upp = f" uptime={up}" if up >= 0 else ""
+print(f"HB_SSH free={ft} health={h}{upp} rtt={int((time.monotonic()-t0)*1000)}ms", flush=True)
+"""
+print(base64.b64encode(src.encode("utf-8")).decode("ascii"))
+')"
+  local remote_cmd="python3 -c \"import base64;exec(base64.b64decode('${b64_code}'))\""
   run_with_hard_timeout "$ssh_to" colab ssh -s "$SESSION" -- "$remote_cmd" </dev/null 2>>"$LOG"
 }
 
@@ -198,7 +246,10 @@ else
 fi
 
 while true; do
-  state="$(run_with_hard_timeout 55 python3 "$ROOT/scripts/ninfer/colab_state.py" session "$SESSION" 2>>"$LOG")" || state=UNKNOWN
+  state=""
+  state_rc=0
+  run_capture_interruptible state state_rc run_with_hard_timeout 55 python3 "$ROOT/scripts/ninfer/colab_state.py" session "$SESSION" 2>>"$LOG"
+  [ "$state_rc" -eq 0 ] || state=UNKNOWN
   case "$state" in
     ONLINE)
       count=$((count + 1))
@@ -210,7 +261,7 @@ while true; do
         fi
         hb_out=""
         hb_rc=0
-        hb_out="$(run_kernel_heartbeat "$do_torch" "$TORCH_MIN_FREE_MB")" || hb_rc=$?
+        run_capture_interruptible hb_out hb_rc run_kernel_heartbeat "$do_torch" "$TORCH_MIN_FREE_MB"
         hb_line="$(printf '%s\n' "$hb_out" | grep -E 'HB_OK ' | tail -n 1 || true)"
         if [ "$hb_rc" -eq 0 ] && [ -n "$hb_line" ]; then
           if [ "$do_torch" = "True" ]; then
@@ -221,8 +272,10 @@ while true; do
         else
           # exec 偶发网络抖动或内核正忙：尝试轻量 SSH 补采远端健康、显存与开机时长，云端列表仍确认 ONLINE 绝不误杀
           ssh_out=""
+          ssh_rc=0
           ssh_line=""
-          if ssh_out="$(run_ssh_heartbeat_fallback)"; then
+          run_capture_interruptible ssh_out ssh_rc run_ssh_heartbeat_fallback
+          if [ "$ssh_rc" -eq 0 ]; then
             ssh_line="$(printf '%s\n' "$ssh_out" | grep -E 'HB_SSH ' | tail -n 1 || true)"
           fi
           if [ -n "$ssh_line" ]; then
