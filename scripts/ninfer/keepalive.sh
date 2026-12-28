@@ -53,16 +53,61 @@ report() {
   printf '%s %s %s\n' "$(stamp)" "$1" "${2:-}" >>"$LOG"
 }
 
+run_with_hard_timeout() {
+  local sec="$1"
+  shift
+  python3 -c '
+import os, signal, subprocess, sys
+
+sec = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+
+def _kill_tree():
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+def _on_sig(signum, _frame):
+    _kill_tree()
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_sig)
+signal.signal(signal.SIGINT, _on_sig)
+try:
+    sys.exit(proc.wait(timeout=sec))
+except subprocess.TimeoutExpired:
+    _kill_tree()
+    sys.exit(124)
+' "$sec" "$@"
+}
+
 run_kernel_heartbeat() {
   local do_torch="$1"
   local min_free="$2"
+  local hard_to="${KEEPALIVE_EXEC_HARD_TIMEOUT:-50}"
+  [[ "$hard_to" =~ ^[1-9][0-9]*$ ]] || hard_to=50
   local py_code
-  py_code="import subprocess, sys, time, urllib.request
+  py_code="import os, subprocess, sys, time, urllib.error, urllib.request
 t0 = time.monotonic()
 hcode = '0'
 try:
     with urllib.request.urlopen('http://127.0.0.1:18080/health', timeout=3) as r:
         hcode = str(r.status)
+except urllib.error.HTTPError as e:
+    hcode = str(e.code)
 except Exception:
     hcode = '0'
 free_mb = -1
@@ -77,6 +122,15 @@ try:
         free_tag = f'{free_mb / 1024.0:.1f}G'
 except Exception:
     pass
+uptime_sec = -1
+try:
+    uptime_sec = max(0, int(time.time() - os.stat('/proc/1').st_ctime))
+except Exception:
+    try:
+        with open('/proc/uptime') as uf:
+            uptime_sec = int(float(uf.read().split()[0]))
+    except Exception:
+        uptime_sec = -1
 torch_tag = 'off'
 if ${do_torch}:
     if free_mb >= 0 and free_mb < ${min_free}:
@@ -98,10 +152,37 @@ if ${do_torch}:
             torch_tag = line[-1].strip() if (r.returncode == 0 and line) else 'none'
         except Exception:
             torch_tag = 'none'
-print(f'HB_OK kernel=OK torch={torch_tag} free={free_tag} health={hcode} rtt={int((time.monotonic()-t0)*1000)}ms', flush=True)
+up_part = f' uptime={uptime_sec}' if uptime_sec >= 0 else ''
+print(f'HB_OK kernel=OK torch={torch_tag} free={free_tag} health={hcode}{up_part} rtt={int((time.monotonic()-t0)*1000)}ms', flush=True)
 "
-  # google-colab-cli 0.8.1 exec 无 -c 选项，内联代码须通过 stdin 管道传入
-  printf '%s\n' "$py_code" | colab exec -s "$SESSION" --timeout 35 2>>"$LOG"
+  # google-colab-cli 0.8.1 exec 无 -c 选项，内联代码须通过 stdin 管道传入；外层加进程组硬超时防止 websocket 挂死
+  printf '%s\n' "$py_code" | run_with_hard_timeout "$hard_to" colab exec -s "$SESSION" --timeout 35 2>>"$LOG"
+}
+
+run_ssh_heartbeat_fallback() {
+  local ssh_to="${KEEPALIVE_SSH_FALLBACK_TIMEOUT:-22}"
+  [[ "$ssh_to" =~ ^[1-9][0-9]*$ ]] || ssh_to=22
+  local remote_cmd='python3 -c "import os,subprocess,time,urllib.error,urllib.request
+t0=time.monotonic()
+h=\"0\"
+try:
+ with urllib.request.urlopen(\"http://127.0.0.1:18080/health\",timeout=3) as r: h=str(r.status)
+except urllib.error.HTTPError as e: h=str(e.code)
+except Exception: h=\"0\"
+ft=\"-\"
+try:
+ o=subprocess.check_output([\"nvidia-smi\",\"--query-gpu=memory.free\",\"--format=csv,noheader,nounits\"],stderr=subprocess.DEVNULL,text=True,timeout=5).strip().splitlines()
+ if o: ft=f\"{int(float(o[0].strip()))/1024.0:.1f}G\"
+except Exception: pass
+up=-1
+try: up=max(0,int(time.time()-os.stat(\"/proc/1\").st_ctime))
+except Exception:
+ try:
+  with open(\"/proc/uptime\") as f: up=int(float(f.read().split()[0]))
+ except Exception: up=-1
+upp=f\" uptime={up}\" if up>=0 else \"\"
+print(f\"HB_SSH free={ft} health={h}{upp} rtt={int((time.monotonic()-t0)*1000)}ms\",flush=True)"'
+  run_with_hard_timeout "$ssh_to" colab ssh -s "$SESSION" -- "$remote_cmd" </dev/null 2>>"$LOG"
 }
 
 count=0
@@ -117,7 +198,7 @@ else
 fi
 
 while true; do
-  state="$(python3 "$ROOT/scripts/ninfer/colab_state.py" session "$SESSION" 2>>"$LOG")" || state=UNKNOWN
+  state="$(run_with_hard_timeout 55 python3 "$ROOT/scripts/ninfer/colab_state.py" session "$SESSION" 2>>"$LOG")" || state=UNKNOWN
   case "$state" in
     ONLINE)
       count=$((count + 1))
@@ -138,8 +219,18 @@ while true; do
           meta_kv="${hb_line#*HB_OK }"
           report ALIVE "第 ${count} 次双保险真保活在线（mode=dual ${meta_kv}）"
         else
-          # exec 偶发网络抖动或内核正忙：云端列表仍确认 ONLINE，严禁误杀
-          report ALIVE "第 ${count} 次保活在线（mode=dual exec_warn=rc${hb_rc}，云端会话仍在列表）"
+          # exec 偶发网络抖动或内核正忙：尝试轻量 SSH 补采远端健康、显存与开机时长，云端列表仍确认 ONLINE 绝不误杀
+          ssh_out=""
+          ssh_line=""
+          if ssh_out="$(run_ssh_heartbeat_fallback)"; then
+            ssh_line="$(printf '%s\n' "$ssh_out" | grep -E 'HB_SSH ' | tail -n 1 || true)"
+          fi
+          if [ -n "$ssh_line" ]; then
+            ssh_kv="${ssh_line#*HB_SSH }"
+            report ALIVE "第 ${count} 次保活在线（mode=dual exec_warn=rc${hb_rc} fallback=ssh ${ssh_kv}）"
+          else
+            report ALIVE "第 ${count} 次保活在线（mode=dual exec_warn=rc${hb_rc}，云端会话仍在列表）"
+          fi
         fi
       else
         report ALIVE "第 ${count} 次只读巡检在线（mode=readonly 会话仍在分配列表）"

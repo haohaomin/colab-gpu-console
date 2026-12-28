@@ -4675,27 +4675,58 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         )
         ka_status = server.PRIVATE_DIR / "keepalive-g4-ninfer.status"
         ka_status.write_text(
-            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 rtt=24ms）\n",
+            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 uptime=7200 rtt=24ms）\n",
             encoding="utf-8",
         )
+        expected_boot_at = int((now_dt - timedelta(seconds=10)).timestamp()) - 7200
 
-        # 1) 独立保活进程存活（无调度 pid）时，started_at 必须精准命中最新 START，并透传到 slot_one.online_since
+        # 1) 独立保活进程存活（无调度 pid）时，started_at 命中最新 START，vm_boot_at 命中远端 uptime，并透传到 slot_one.online_since
         with mock.patch.object(server, "is_keepalive_running", return_value=True):
             ka_info = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
         self.assertEqual(ka_info["status"], "ONLINE")
         self.assertEqual(ka_info["started_at"], expected_ts)
         self.assertGreaterEqual(ka_info["elapsed_seconds"], 360)
+        self.assertEqual(ka_info["vm_boot_at"], expected_boot_at)
+        self.assertGreaterEqual(ka_info["vm_uptime_seconds"], 7200)
 
         fake_machine = [{"name": "g4-ninfer", "orphaned": False, "hardware": "G4", "endpoint": "m-s-g4"}]
         cl = server.read_cluster_slots(None, {"gpuPool": ["g4"]}, None, fake_machine, {"ok": False}, ka_info)
-        self.assertEqual(cl["slots"][0]["online_since"], expected_ts)
+        self.assertEqual(cl["slots"][0]["online_since"], expected_boot_at)
+        self.assertEqual(cl["slots"][0]["vm_boot_at"], expected_boot_at)
 
-        # 2) 保活进程已停（STALE / GONE）时，started_at 与 elapsed_seconds 必须归零，绝不误继续走表
+        # 2) 保活进程已停（STALE / GONE）时，started_at / vm_boot_at / remote_health 必须全部归零，绝不误继续走表或误报旧健康
         with mock.patch.object(server, "is_keepalive_running", return_value=False):
             ka_stale = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
         self.assertEqual(ka_stale["status"], "STALE")
         self.assertEqual(ka_stale["started_at"], 0)
         self.assertEqual(ka_stale["elapsed_seconds"], 0)
+        self.assertEqual(ka_stale["vm_boot_at"], 0)
+        self.assertEqual(ka_stale["vm_uptime_seconds"], 0)
+        self.assertEqual(ka_stale["remote_health"], "")
+
+        # 2a) 偶发单轮 exec_warn 不含 uptime= 时，应从本轮 START 后的最近 ALIVE 日志回溯 vm_boot_at 防时钟回跳
+        ka_log.write_text(
+            f"{old_start} START 旧轮保活启动\n"
+            f"{cur_start} START 双保险真保活启动（内核每 120s + 轻量 Torch 每 300s）\n"
+            f"{cur_beat} ALIVE 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 uptime=7200 rtt=24ms）\n",
+            encoding="utf-8",
+        )
+        ka_status.write_text(
+            f"ALIVE {cur_beat} 第 2 次保活在线（mode=dual exec_warn=rc124，云端会话仍在列表）\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(server, "is_keepalive_running", return_value=True):
+            ka_backtrack = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
+        self.assertEqual(ka_backtrack["vm_boot_at"], expected_boot_at)
+        ka_status.write_text(
+            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 uptime=7200 rtt=24ms）\n",
+            encoding="utf-8",
+        )
+
+        # 2a-2) 正式调度部署期（pid 存活且 rm_online_since=0）严禁把 ka_boot_at 写入 slot_one.online_since
+        cl_deploy = server.read_cluster_slots(9876, {"gpuPool": ["g4"]}, {"online_since": 0}, fake_machine, {"ok": False}, ka_info)
+        self.assertEqual(cl_deploy["slots"][0]["state"], "deploying")
+        self.assertEqual(cl_deploy["slots"][0]["online_since"], 0)
 
         # 2b) 日志无 START 时，保活运行中可回退读取 PID 文件 mtime
         ka_log.unlink()
@@ -4718,8 +4749,9 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             ka_gone = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
         self.assertEqual(ka_gone["status"], "GONE")
         self.assertEqual(ka_gone["started_at"], 0)
+        self.assertEqual(ka_gone["vm_boot_at"], 0)
         ka_status.write_text(
-            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 rtt=24ms）\n",
+            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 uptime=7200 rtt=24ms）\n",
             encoding="utf-8",
         )
 
@@ -4756,15 +4788,17 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(st, 200)
         body = json.loads(raw.decode("utf-8"))
         self.assertEqual(body["keepalive"]["started_at"], expected_ts)
-        self.assertEqual(body["cluster"]["slots"][0]["online_since"], expected_ts)
+        self.assertEqual(body["keepalive"]["vm_boot_at"], expected_boot_at)
+        self.assertEqual(body["cluster"]["slots"][0]["online_since"], expected_boot_at)
         self.assertTrue(body["round_usage"]["available"])
         self.assertEqual(body["round_usage"]["source"], "rate_estimate")
-        self.assertGreater(body["round_usage"]["consumed_cu"], 0)
-        # 确认磁盘 meta 写入的是历史停机的 0.20（60s*12/3600），绝不会被独立保活估算值（~1.25）污染
+        self.assertEqual(body["round_usage"]["basis"], "vm_uptime")
+        self.assertGreaterEqual(body["round_usage"]["consumed_cu"], 23.5)
+        # 确认磁盘 meta 写入的是历史停机的 0.20（60s*12/3600），绝不会被独立保活估算值（~24.0）污染
         saved_meta = server.read_env_kv(server.META_FILE)
         self.assertNotAlmostEqual(float(saved_meta.get("FINAL_CONSUMED_CU", "-1")), float(body["round_usage"]["consumed_cu"]), places=2)
 
-        # 3b) 历史停机 meta 已冻结（FINAL_CONSUMED_CU=9.99）时，独立保活仍优先展示当前活跃估算而非历史 9.99
+        # 3b) 历史停机 meta 已冻结（FINAL_CONSUMED_CU=9.99）时，独立保活仍优先展示按机器开机时长估算（~24.0）而非历史 9.99
         server.patch_runtime_meta({"FINAL_CONSUMED_CU": "9.99"})
         with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
              mock.patch.object(server, "list_active_slot_workers", return_value={}), \
@@ -4774,7 +4808,8 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(st2, 200)
         body2 = json.loads(raw2.decode("utf-8"))
         self.assertEqual(body2["round_usage"]["source"], "rate_estimate")
-        self.assertLess(body2["round_usage"]["consumed_cu"], 5.0)
+        self.assertEqual(body2["round_usage"]["basis"], "vm_uptime")
+        self.assertGreaterEqual(body2["round_usage"]["consumed_cu"], 23.5)
 
     def test_frontend_orb_live_clock_and_log_state_default_filter(self):
         """回归：校验 web/index.html 全部脚本语法，并在 Node 沙箱真实执行灵动岛计时与日志按状态默认展开逻辑。"""
@@ -4816,6 +4851,21 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(res["expand_preserved_source"], "window")
         self.assertEqual(res["collapse_preview_calls"], 1)
         self.assertEqual(res["explicit_open_source"], "deploy")
+        self.assertGreaterEqual(res["live_vm_boot"], 7198)
+        self.assertEqual(res["orb_badges"]["adopted_remote_200"]["cls"], "ok")
+        self.assertIn("远端模型 HTTP 200", res["orb_badges"]["adopted_remote_200"]["html"])
+        self.assertEqual(res["orb_badges"]["adopted_pending"]["cls"], "info")
+        self.assertNotIn("模型异常", res["orb_badges"]["adopted_pending"]["html"])
+        self.assertEqual(res["orb_badges"]["adopted_no_serve"]["cls"], "info")
+        self.assertEqual(res["orb_badges"]["adopted_remote_503"]["cls"], "danger")
+        self.assertEqual(res["orb_badges"]["adopted_vps_mismatch"]["cls"], "warn")
+        self.assertEqual(res["orb_badges"]["running_down"]["cls"], "danger")
+        self.assertIn("模型异常", res["orb_badges"]["running_down"]["html"])
+        self.assertEqual(res["orb_badges"]["acquiring_wait"]["cls"], "info")
+        self.assertNotIn("模型异常", res["orb_badges"]["acquiring_wait"]["html"])
+        self.assertEqual(res["orb_badges"]["pure_orphan"]["cls"], "warn")
+        self.assertNotIn("模型异常", res["orb_badges"]["pure_orphan"]["html"])
+        self.assertEqual(res["live_paused"], 600)
 
 
 _FRONTEND_ORB_LOG_HARNESS = r"""
@@ -4907,17 +4957,31 @@ Object.assign(App, {
 });
 const liveKa = sandbox.getLiveUsedSeconds();
 
-// 1b) 正式调度部署阶段（online_since=0）不得误递增
+// 1a) 独立接管且后端返回 vm_boot_at（约 7200s 前）时，优先按机器真实开机时长计时
+App.keepalive = { status: "ONLINE", process_running: true, started_at: nowSec - 185, elapsed_seconds: 185, vm_boot_at: nowSec - 7200, vm_uptime_seconds: 7200 };
+App.cluster = { slots: [{ slot_id: 1, state: "idle", online_since: nowSec - 7200, keepalive: App.keepalive }] };
+const liveVmBoot = sandbox.getLiveUsedSeconds();
+
+// 1b) 正式调度部署阶段（running=true, pos=3, online_since=0，即使 keepalive 已启动并带 vm_boot_at）不得误走表
 Object.assign(App, {
   online: true, stopping: false, running: true, paused: false, acquiring: false, pos: 3,
   hasMachine: true, hasOrphan: false, managedMachineNames: ["g4-ninfer"],
   usedSeconds: 0, usedSecondsSyncedAt: Date.now() - 4000, managedOnlineFallbackAt: 0,
   runtimeMeta: { online_since: 0, used_seconds: 0 },
   publicHealth: { ok: false, code: null },
-  keepalive: { status: "IDLE", process_running: false, started_at: 0, elapsed_seconds: 0 },
-  cluster: { slots: [{ slot_id: 1, state: "deploying", online_since: 0, keepalive: null }] },
+  keepalive: { status: "ONLINE", process_running: true, started_at: nowSec - 60, elapsed_seconds: 60, vm_boot_at: nowSec - 7200, vm_uptime_seconds: 7200 },
+  cluster: { slots: [{ slot_id: 1, state: "deploying", online_since: 0, keepalive: { status: "ONLINE", process_running: true, vm_boot_at: nowSec - 7200 } }] },
 });
 const liveDeploy = sandbox.getLiveUsedSeconds();
+
+// 1c) 正式调度暂停态（running=true, paused=true）不得继续递增，也不得被 vm_boot_at 压盖
+Object.assign(App, {
+  running: true, paused: true, pos: 5, usedSeconds: 600, usedSecondsSyncedAt: Date.now() - 10000,
+  runtimeMeta: { online_since: nowSec - 600, used_seconds: 600 },
+  publicHealth: { ok: true, code: 200 },
+  cluster: { slots: [{ slot_id: 1, state: "online", online_since: nowSec - 600 }] },
+});
+const livePaused = sandbox.getLiveUsedSeconds();
 
 // 2) 老服务端兜底
 Object.assign(App, {
@@ -4981,10 +5045,46 @@ const collapsePreviewCalls = fetchLogCalls.filter(x => x.open === false).length;
 sandbox.openLogsWithFilter("deploy", "all", { expand: false });
 const explicitOpenSource = App.logSource;
 
+// 6) 独立接管保活的灵动岛模型状态胶囊（不误报「模型异常」）
+const evalBadge = (appPatch, opts) => {
+  Object.assign(App, {
+    online: true, stopping: false, running: false, paused: false, hasMachine: true, hasOrphan: false,
+    managedMachineNames: ["g4-ninfer"],
+    endpoint: { access_mode: "local_forward", base_url: "https://colab.example.com", model_id: "qwen" },
+    publicHealth: { ok: false, code: null },
+    keepalive: { status: "ONLINE", process_running: true, remote_health: "" },
+  }, appPatch);
+  const b = sandbox.resolveOrbModelBadgeState(opts);
+  return { cls: b.cls, html: b.html };
+};
+const orbBadges = {
+  adopted_remote_200: evalBadge({ keepalive: { status: "ONLINE", process_running: true, remote_health: "200" } }, { modelOk: false, kaOk: true }),
+  adopted_pending: evalBadge({ keepalive: { status: "STARTING", process_running: true, remote_health: "" } }, { modelOk: false, kaOk: true }),
+  adopted_no_serve: evalBadge({ keepalive: { status: "ONLINE", process_running: true, remote_health: "0" } }, { modelOk: false, kaOk: true }),
+  adopted_remote_503: evalBadge({ keepalive: { status: "ONLINE", process_running: true, remote_health: "503" } }, { modelOk: false, kaOk: true }),
+  adopted_vps_mismatch: evalBadge({
+    endpoint: { access_mode: "vps_frp", base_url: "https://llm.example.com", model_id: "qwen" },
+    publicHealth: { ok: false, code: 502 },
+    keepalive: { status: "ONLINE", process_running: true, remote_health: "200" },
+  }, { modelOk: false, kaOk: true }),
+  running_down: evalBadge({
+    running: true,
+    keepalive: { status: "ONLINE", process_running: true, remote_health: "0" },
+  }, { modelOk: false, kaOk: true }),
+  acquiring_wait: evalBadge({
+    running: true, acquiring: true, hasMachine: false, hasOrphan: false, managedMachineNames: [], machineItems: [], machineNames: [],
+  }, { modelOk: false, kaOk: false }),
+  pure_orphan: evalBadge({
+    running: false, acquiring: false, hasMachine: false, hasOrphan: true, managedMachineNames: [], machineItems: [{ orphaned: true }], machineNames: ["?"],
+  }, { modelOk: false, kaOk: false }),
+};
+
 console.log(JSON.stringify({
   script_count: scripts.length,
   live_ka: liveKa,
+  live_vm_boot: liveVmBoot,
   live_deploy: liveDeploy,
+  live_paused: livePaused,
   live_fallback: liveFallback,
   live_idle: liveIdle,
   live_frozen: liveFrozen,
@@ -4994,6 +5094,7 @@ console.log(JSON.stringify({
   expand_preserved_source: expandPreservedSource,
   collapse_preview_calls: collapsePreviewCalls,
   explicit_open_source: explicitOpenSource,
+  orb_badges: orbBadges,
 }));
 """
 

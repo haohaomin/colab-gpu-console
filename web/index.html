@@ -4924,6 +4924,110 @@ function isKeepaliveRunningForOrb() {
   return Boolean(App.keepalive?.process_running || st === "ONLINE" || st === "STARTING");
 }
 
+function resolveOrbModelBadgeState(opts = {}) {
+  const isIdlePreview = Boolean(opts.isIdlePreview);
+  const deployingMode = Boolean(opts.deployingMode);
+  const modelOk = Boolean(opts.modelOk);
+  const kaOk = Boolean(opts.kaOk);
+  const hasManaged = hasManagedMachineForOrb();
+  const hasAnyMach = hasAnyCloudMachineForOrb();
+  const remoteHealth = String(App.keepalive?.remote_health || "").trim();
+
+  if (isIdlePreview) {
+    return {
+      cls: "info",
+      html: '<span class="pill-dot"></span><span class="orb-ind-txt">待命 · 统一路由待启动</span>',
+      title: "",
+    };
+  }
+  if (App.running && !hasAnyMach) {
+    return {
+      cls: "info",
+      html: '<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">排队抢卡中 · 尚未分配实例</span>',
+      title: "",
+    };
+  }
+  if (deployingMode) {
+    return {
+      cls: "info",
+      html: '<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">模型载入中 · 等待 200</span>',
+      title: "",
+    };
+  }
+  if (App.hasOrphan && !hasManaged) {
+    return {
+      cls: "warn",
+      html: '<span class="pill-dot"></span><span class="orb-ind-txt">未纳管实例 · 建议先接管保活</span>',
+      title: "检测到云端未纳管实例，接管保活后可观测远端模型与显存状态",
+    };
+  }
+  if (modelOk) {
+    const vpsLat = App.vpsTunnel?.ok && App.vpsTunnel?.latency_ms != null
+      ? `VPS ${App.vpsTunnel.latency_ms}ms`
+      : "公网就绪";
+    const latTxt = App.endpoint.access_mode === "local_forward" ? "本机转发" : vpsLat;
+    return {
+      cls: "ok",
+      html: `<span class="pill-dot"></span><span class="orb-ind-txt">模型 HTTP 200 · ${escapeHtml(latTxt)}</span>`,
+      title: "",
+    };
+  }
+  // 独立接管保活态（非本控制台调度/转发）：结合远端保活探针准确展示，绝不把未建本地隧道误报为「模型异常」
+  if (!App.running && hasManaged && kaOk) {
+    if (remoteHealth === "200") {
+      if (App.endpoint.access_mode === "vps_frp") {
+        const pubCode = App.publicHealth?.code ? `HTTP ${App.publicHealth.code}` : "待响应";
+        return {
+          cls: "warn",
+          html: `<span class="pill-dot"></span><span class="orb-ind-txt">公网入口 ${escapeHtml(pubCode)} · 远端 200</span>`,
+          title: "远端模型推理服务 HTTP 200 正常，但当前配置的公网域名入口暂未通畅，请检查 VPS/FRP 配置",
+        };
+      }
+      return {
+        cls: "ok",
+        html: '<span class="pill-dot"></span><span class="orb-ind-txt">远端模型 HTTP 200 · 独立接管</span>',
+        title: "远端推理引擎已就绪（HTTP 200）。当前为独立接管保活模式，如需经本控制台入口访问请配置 VPS/FRP 或点「复用部署」",
+      };
+    }
+    if (remoteHealth === "0") {
+      return {
+        cls: "info",
+        html: '<span class="pill-dot"></span><span class="orb-ind-txt">仅保活护航 · 远端未启推理</span>',
+        title: "当前实例已纳管并保活护航中，远端 18080 端口暂未监听推理服务",
+      };
+    }
+    if (/^\d{3}$/.test(remoteHealth)) {
+      return {
+        cls: "danger",
+        html: `<span class="pill-dot"></span><span class="orb-ind-txt">远端模型异常 · HTTP ${escapeHtml(remoteHealth)}</span>`,
+        title: `远端保活探针检测到推理服务返回 HTTP ${remoteHealth}`,
+      };
+    }
+    const pendingLabel = App.endpoint.access_mode === "vps_frp"
+      ? "独立保活护航 · 等待远端探活"
+      : "独立保活护航 · 未绑本地入口";
+    return {
+      cls: "info",
+      html: `<span class="pill-dot"></span><span class="orb-ind-txt">${escapeHtml(pendingLabel)}</span>`,
+      title: "当前为接管保活模式，等待远端保活心跳回传模型健康与开机时长",
+    };
+  }
+  if (remoteHealth === "200") {
+    const code = App.publicHealth?.code ? `HTTP ${App.publicHealth.code}` : "未通";
+    return {
+      cls: "warn",
+      html: `<span class="pill-dot"></span><span class="orb-ind-txt">入口 ${escapeHtml(code)} · 远端模型 200</span>`,
+      title: "远端推理服务返回 HTTP 200，但本控制台探测的访问入口未通畅",
+    };
+  }
+  const code = App.publicHealth?.code ? `HTTP ${App.publicHealth.code}` : "待响应";
+  return {
+    cls: "danger",
+    html: `<span class="pill-dot"></span><span class="orb-ind-txt">模型异常 · ${escapeHtml(code)}</span>`,
+    title: "",
+  };
+}
+
 function hasAnyCloudMachineForOrb() {
   if (Array.isArray(App.machineItems) && App.machineItems.length > 0) return true;
   if (Array.isArray(App.machineNames) && App.machineNames.length > 0) return true;
@@ -5190,7 +5294,10 @@ function updateStatusOrbContent() {
     if (deployingMode) {
       stopSub.textContent = App.deploySubstage || "正在拉起推理引擎与守护";
     } else if (!App.running && hasManagedMachineForOrb()) {
-      stopSub.textContent = kaOk ? "独立保活护航中 · 手动释放" : "已纳管实例 · 未启用自动停";
+      const hasVmBoot = Number(App.keepalive?.vm_boot_at || 0) > 0;
+      stopSub.textContent = kaOk
+        ? (hasVmBoot ? "独立保活护航 · 按机器开机计时" : "独立保活护航中 · 手动释放")
+        : "已纳管实例 · 未启用自动停";
     } else if (!App.running && App.hasOrphan) {
       stopSub.textContent = "未纳管实例 · 未启用自动停";
     } else {
@@ -5201,7 +5308,7 @@ function updateStatusOrbContent() {
   const qTrack = document.getElementById("orbQuotaTrack");
   const qFill = document.getElementById("orbQuotaFill");
   if (qTrack && qFill) {
-    if (App.maxUsageSeconds > 0 && !deployingMode) {
+    if (App.running && App.maxUsageSeconds > 0 && !deployingMode) {
       const pct = Math.min(100, Math.max(2, Math.round((getLiveUsedSeconds() / App.maxUsageSeconds) * 100)));
       qTrack.classList.add("show");
       qFill.style.width = `${pct}%`;
@@ -5253,23 +5360,10 @@ function updateStatusOrbContent() {
   // 双生命线状态胶囊
   const mEl = document.getElementById("orbModelBadge");
   if (mEl) {
-    if (isIdlePreview) {
-      mEl.className = "orb-ind-val info";
-      setHtmlIfChanged(mEl, '<span class="pill-dot"></span><span class="orb-ind-txt">待命 · 统一路由待启动</span>');
-    } else if (deployingMode) {
-      mEl.className = "orb-ind-val info";
-      setHtmlIfChanged(mEl, '<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">模型载入中 · 等待 200</span>');
-    } else if (modelOk) {
-      const latTxt = App.endpoint.access_mode === "local_forward"
-        ? "本机转发"
-        : (App.vpsTunnel?.ok ? `VPS ${App.vpsTunnel.latency_ms}ms` : "公网就绪");
-      mEl.className = "orb-ind-val ok";
-      setHtmlIfChanged(mEl, `<span class="pill-dot"></span><span class="orb-ind-txt">模型 HTTP 200 · ${escapeHtml(latTxt)}</span>`);
-    } else {
-      const code = App.publicHealth?.code ? `HTTP ${App.publicHealth.code}` : "待响应";
-      mEl.className = "orb-ind-val danger";
-      setHtmlIfChanged(mEl, `<span class="pill-dot"></span><span class="orb-ind-txt">模型异常 · ${escapeHtml(code)}</span>`);
-    }
+    const badge = resolveOrbModelBadgeState({ isIdlePreview, deployingMode, modelOk, kaOk });
+    mEl.className = `orb-ind-val ${badge.cls}`;
+    mEl.title = badge.title || "";
+    setHtmlIfChanged(mEl, badge.html);
   }
 
   const kEl = document.getElementById("orbKeepaliveBadge");
@@ -5569,44 +5663,54 @@ function getLiveUsedSeconds() {
   const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
   const hasManaged = hasManagedMachineForOrb();
   const kaActive = isKeepaliveRunningForOrb();
-  const onlineSlots = slots.filter(s => {
-    if (!s) return false;
-    const since = Number(s.online_since || s.keepalive?.started_at || 0);
-    if (since <= 0) return false;
-    if (s.state === "online") return true;
-    const ska = String(s.keepalive?.status || "").toUpperCase();
-    return Boolean(hasManaged && (s.keepalive?.process_running || ska === "ONLINE" || ska === "STARTING"));
-  });
   const canTick = Boolean(App.online && !App.stopping);
   const refMs = canTick ? Date.now() : (App.usedSecondsSyncedAt || Date.now());
   const refSec = Math.floor(refMs / 1000);
   const syncDelta = App.usedSecondsSyncedAt > 0 ? Math.max(0, Math.floor((refMs - App.usedSecondsSyncedAt) / 1000)) : 0;
+
+  // 1) 独立保活/接管态（无正式调度运行）：优先按机器真实开机时长计时，绝不混入上一轮已停机正式调度的历史 usedSeconds
+  if (!App.running && hasManaged && (kaActive || Boolean(App.publicHealth?.ok))) {
+    const standaloneSlots = slots.filter(s => {
+      if (!s || s.state === "deploying") return false;
+      const since = Number(s.online_since || s.keepalive?.vm_boot_at || s.keepalive?.started_at || 0);
+      return since > 0;
+    });
+    const standaloneSlotMax = standaloneSlots.reduce((mx, s) => {
+      const since = Number(s.online_since || s.keepalive?.vm_boot_at || s.keepalive?.started_at || 0);
+      const dur = Math.max(0, refSec - since);
+      return dur > mx ? dur : mx;
+    }, 0);
+    let keepaliveLive = 0;
+    if (canTick) {
+      const vmBootAt = Number(App.keepalive?.vm_boot_at || 0);
+      const vmUptime = Number(App.keepalive?.vm_uptime_seconds || 0);
+      const fromVmBoot = vmBootAt > 0 ? Math.max(0, refSec - vmBootAt) : 0;
+      const fromVmUptime = vmUptime > 0 ? (vmUptime + syncDelta) : 0;
+      const vmLive = Math.max(fromVmBoot, fromVmUptime);
+
+      const kaStarted = Number(App.keepalive?.started_at || 0);
+      const kaElapsed = Number(App.keepalive?.elapsed_seconds || 0);
+      const fromStarted = kaStarted > 0 ? Math.max(0, refSec - kaStarted) : 0;
+      const fromElapsed = kaElapsed > 0 ? (kaElapsed + syncDelta) : 0;
+      keepaliveLive = Math.max(vmLive, fromStarted, fromElapsed);
+      if (keepaliveLive === 0 && App.managedOnlineFallbackAt > 0) {
+        keepaliveLive = Math.max(0, Math.floor((refMs - App.managedOnlineFallbackAt) / 1000));
+      }
+    }
+    return Math.max(standaloneSlotMax, keepaliveLive);
+  }
+
+  // 2) 正式调度运行态或停机冻结态：仅统计 state==="online" 槽位与已上线计费时长，严禁部署期或暂停态误走表
+  const onlineSlots = (!App.paused)
+    ? slots.filter(s => s && s.state === "online" && Number(s.online_since || 0) > 0)
+    : [];
   const slotMaxOnline = onlineSlots.reduce((mx, s) => {
-    const since = Number(s.online_since || s.keepalive?.started_at || 0);
-    const dur = Math.max(0, refSec - since);
+    const dur = Math.max(0, refSec - Number(s.online_since || 0));
     return dur > mx ? dur : mx;
   }, 0);
 
-  let keepaliveLive = 0;
-  if (canTick && hasManaged && (kaActive || Boolean(App.publicHealth?.ok))) {
-    const kaStarted = Number(App.keepalive?.started_at || 0);
-    const kaElapsed = Number(App.keepalive?.elapsed_seconds || 0);
-    const fromStarted = kaStarted > 0 ? Math.max(0, refSec - kaStarted) : 0;
-    const fromElapsed = kaElapsed > 0 ? (kaElapsed + syncDelta) : 0;
-    keepaliveLive = Math.max(fromStarted, fromElapsed);
-    if (keepaliveLive === 0 && App.managedOnlineFallbackAt > 0) {
-      keepaliveLive = Math.max(0, Math.floor((refMs - App.managedOnlineFallbackAt) / 1000));
-    }
-  }
-
-  // 独立保活/接管态（无正式调度运行）：避免混入上一轮已收盘正式调度的历史 usedSeconds 造成覆盖或每 2.5s 回跳
-  if (!App.running && hasManaged && (kaActive || Boolean(App.publicHealth?.ok))) {
-    return Math.max(slotMaxOnline, keepaliveLive);
-  }
-
   const base = Math.max(0, Number(App.usedSeconds || 0));
   const metaOnlineSince = Number(App.runtimeMeta?.online_since || 0);
-  // 仅当服务端真正在计费在线（online_since > 0 或公网/pos=5 已上线）时才本地递增，避免部署期（pos=2..4）每 2.5s 回跳
   const activelyCounting = Boolean(
     canTick && App.running && !App.paused && (
       metaOnlineSince > 0 ||
@@ -5616,7 +5720,7 @@ function getLiveUsedSeconds() {
     )
   );
   const live = activelyCounting ? (base + syncDelta) : base;
-  return Math.max(live, slotMaxOnline, keepaliveLive);
+  return Math.max(live, slotMaxOnline);
 }
 
 function formatDuration(sec) {
