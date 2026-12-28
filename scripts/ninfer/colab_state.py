@@ -22,12 +22,17 @@ def query(*args):
     return proc.stdout.strip()
 
 
-def inventory_detailed():
-    """返回 {session: (hardware, shape)}，供需要校验 HIGHMEM/STANDARD 规格的逻辑使用。"""
+def _inventory_with_untracked(allow_untracked=False):
+    """返回 ({session: (hardware, shape)}, untracked_count) 或 'UNKNOWN'。
+
+    allow_untracked=True 仅用于 multi_allocate 多机并存场景：忽略未占本槽位名的外部 [?] 实例，
+    但仍累计 untracked_count 参与 Active assignments 总数一致性校验，防止接口残缺误判。
+    """
     listing = query('sessions')
     if listing == 'UNKNOWN':
         return listing
     names = {}
+    untracked_count = 0
     empty = False
     for line in listing.splitlines():
         if re.fullmatch(r'\[colab\] Pruned \d+ stale local session\(s\)\.', line):
@@ -43,13 +48,25 @@ def inventory_detailed():
         hw = row[3].strip().upper()
         shape = row[4].strip().upper()
         if sess_name == '?':
+            if allow_untracked:
+                untracked_count += 1
+                continue
             return unknown(f'untracked assignment ({endpoint})')
         if sess_name in names:
             return unknown('unrecognized sessions response')
         names[sess_name] = (hw, shape)
-    if empty == bool(names):
+    total_found = len(names) + untracked_count
+    if empty == bool(total_found):
         return unknown('inconsistent sessions response')
-    return names
+    return names, untracked_count
+
+
+def inventory_detailed():
+    """返回 {session: (hardware, shape)}，供需要校验 HIGHMEM/STANDARD 规格的逻辑使用。"""
+    res = _inventory_with_untracked(allow_untracked=False)
+    if res == 'UNKNOWN':
+        return res
+    return res[0]
 
 
 def inventory():
@@ -69,11 +86,12 @@ def _session_slug(name):
     return low.split('-')[0]
 
 
-def session(name, exclusive=False, allocating=False):
-    names = inventory_detailed()
-    if names == 'UNKNOWN':
-        return names
-    if exclusive and names.keys() - {name}:
+def session(name, exclusive=False, allocating=False, allow_untracked=False):
+    res = _inventory_with_untracked(allow_untracked=allow_untracked)
+    if res == 'UNKNOWN':
+        return res
+    names, untracked_count = res
+    if exclusive and (names.keys() - {name} or untracked_count > 0):
         return unknown('another session is active')
     if name in names:
         raw_entry = names[name]
@@ -91,7 +109,7 @@ def session(name, exclusive=False, allocating=False):
     # An empty local store + auth error may also produce the normal empty message.
     usage = query('usage')
     counts = re.findall(r'^Active assignments: (\d+)$', usage, re.M)
-    if counts != [str(len(names))]:
+    if counts != [str(len(names) + untracked_count)]:
         return unknown('usage and sessions disagree')
     if allocating:
         balances = re.findall(r'^Current balance: (\d+(?:\.\d+)?) compute units$', usage, re.M)
@@ -121,4 +139,5 @@ if __name__ == '__main__':
         args.name,
         exclusive=args.check in ('exclusive', 'allocate'),
         allocating=args.check in ('allocate', 'multi_allocate'),
+        allow_untracked=(args.check == 'multi_allocate'),
     ))

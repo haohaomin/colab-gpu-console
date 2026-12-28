@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Colab 控制台 v5.0 模型目录、Google Drive 实时索引、Hugging Face 公开搜索与严格显存匹配引擎。
+"""Colab 控制台模型目录、Google Drive 实时索引、Hugging Face 模态分类搜索与严格显存匹配引擎。
 
 仅依赖 Python 标准库，无第三方包依赖。
 设计约束（按已确认方案）：
-1. 支持 .ninfer（NInfer / NInfer-all）与 .gguf（预编译 llama-server）双引擎；
-2. 仅支持公开免登录 Hugging Face 模型，遇到 gated / 401 / 403 明确提示不支持；
+1. 支持文本/视觉 LLM（.ninfer / .gguf）与图片/视频双引擎（sd.cpp / vllm-omni）；
+2. 默认公开免登录模式，支持可选 HF_TOKEN 解锁门控模型，严禁回显或日志泄漏明文令牌；
 3. 严格只跑用户选定的首选模型，绝不降级换小模型；选定模型后自动匹配兼容 GPU 机型，
    显存不足或引擎不兼容的机型明确标注原因并禁止勾选/启动；
 4. 非内置模型的字节大小由后端 Drive 索引或 HF 文件树权威元数据核验，严防伪造小体积绕过显存门槛。
 """
 
+import hashlib
 import json
 import math
 import os
@@ -28,9 +29,144 @@ from pathlib import Path
 GIB = 1024 ** 3
 HF_API_BASE = "https://huggingface.co"
 HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\.(gguf|ninfer)$", re.I)
+SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\.(gguf|ninfer|safetensors|diffusers)$", re.I)
 SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$")
+SAFE_ALLOW_PATTERN_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._+/*?-]{0,159}|\*\.[A-Za-z0-9._-]{1,32})$")
 SHARDED_GGUF_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.I)
+SHARDED_SAFETENSORS_RE = re.compile(r"-\d{5}-of-\d{5}\.safetensors$", re.I)
+HF_TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
+
+MODALITY_META = {
+    "text": {"id": "text", "label": "文本对话", "short": "文本", "icon": "💬"},
+    "vision": {"id": "vision", "label": "图文理解", "short": "视觉", "icon": "👁️"},
+    "image": {"id": "image", "label": "图片生成", "short": "图片", "icon": "🎨"},
+    "video": {"id": "video", "label": "视频生成", "short": "视频", "icon": "🎬"},
+    "unknown": {"id": "unknown", "label": "通用/待识别", "short": "通用", "icon": "📦"},
+}
+VALID_MODALITIES = ("all", "text", "vision", "image", "video", "unknown")
+VALID_ENGINES = ("ninfer", "ninfer-all", "llama.cpp", "sd.cpp", "vllm-omni")
+VALID_ASSET_ROLES = ("model", "ngram", "diffusion_model", "clip", "t5", "vae", "diffusers_repo")
+MEDIA_ENGINES = ("sd.cpp", "vllm-omni")
+
+_MODALITY_PIPELINE_TAGS = {
+    "video": "text-to-video",
+    "image": "text-to-image",
+    "vision": "image-text-to-text",
+    "text": "text-generation",
+}
+
+_PIPELINE_TAG_TO_MODALITY = {
+    "text-to-video": "video",
+    "image-to-video": "video",
+    "video-to-video": "video",
+    "text-to-image": "image",
+    "image-to-image": "image",
+    "unconditional-image-generation": "image",
+    "inpainting": "image",
+    "image-text-to-text": "vision",
+    "video-text-to-text": "vision",
+    "visual-question-answering": "vision",
+    "document-question-answering": "vision",
+    "image-to-text": "vision",
+    "any-to-any": "vision",
+    "text-generation": "text",
+    "conversational": "text",
+    "feature-extraction": "text",
+    "text2text-generation": "text",
+    "fill-mask": "text",
+    "question-answering": "text",
+    "summarization": "text",
+    "translation": "text",
+}
+
+_VIDEO_TAGS = {
+    "text-to-video", "image-to-video", "video-to-video", "video-generation",
+    "wan", "wan2", "wan2.1", "wan2.2", "ltx", "ltx-video", "ltx2", "ltx-2",
+    "hunyuanvideo", "hunyuan-video", "cogvideox", "cogvideo", "mochi", "mochi-1",
+    "skyreels", "pyramid-flow", "allegro", "svd", "stable-video-diffusion", "stepvideo",
+}
+_IMAGE_TAGS = {
+    "text-to-image", "image-to-image", "image-generation",
+    "flux", "flux.1", "flux.2", "flux2", "sdxl", "stable-diffusion",
+    "stable-diffusion-xl", "stable-diffusion-3", "sd3", "sd3.5",
+    "qwen-image", "z-image", "hidream", "glm-image", "kolors", "pixart",
+    "auraflow", "aura-flow", "sana", "lumina", "playground", "hunyuan-dit",
+    "hunyuandit", "hunyuan-image", "kandinsky", "chroma", "omnigen",
+}
+_VISION_TAGS = {
+    "image-text-to-text", "video-text-to-text", "visual-question-answering",
+    "document-question-answering", "image-to-text", "vision", "vlm", "multimodal",
+    "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "llava", "internvl", "minicpm-v",
+    "pixtral", "idefics", "paligemma", "molmo", "cogvlm", "florence",
+}
+_TEXT_TAGS = {
+    "text-generation", "conversational", "llm", "causal-lm", "text-generation-inference",
+}
+
+_VIDEO_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"wan[._-]?2(?:[._-][0-9]+)?|wan[0-9]|ltx[._-]?video|ltx[._-]?2|"
+    r"hunyuan[._-]?video|cogvideox?|mochi[._-]?1|skyreels|animatediff|"
+    r"svd|stable[._-]?video|t2v|i2v|v2v|video[._-]?gen|stepvideo|pyramid[._-]?flow"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_IMAGE_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"flux(?:[._-]?[12])?|qwen[._-]?image|z[._-]?image|sd[._-]?xl|sd[._-]?3(?:\.?5)?|"
+    r"sd[._-]?1\.?5|sd[._-]?2\.?1|stable[._-]?diffusion|hidream|glm[._-]?image|"
+    r"kolors|pixart|auraflow|sana|lumina|hunyuan[._-]?dit|hunyuan[._-]?image|"
+    r"chroma|pony[._-]?diffusion|illustrious|juggernaut|dreamshaper|realvis|"
+    r"realistic[._-]?vision|cyberrealistic|majicmix|animagine|counterfeit|"
+    r"deliberate|epicrealism|playground[._-]?v[0-9]|kandinsky|omnigen|t2i|i2i"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_VISION_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"vl|vlm|vision|mmproj|llava|internvl|minicpm[._-]?v|pixtral|idefics|"
+    r"paligemma|molmo|qvq|glm[._-]?4v|cogvlm|yi[._-]?vl|deepseek[._-]?vl|florence"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_TEXT_LLM_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"qwen[0-9.]*|llama[0-9.]*|deepseek|mistral|mixtral|gemma[0-9.]*|phi[._-]?[0-9.]*|"
+    r"baichuan|chatglm|glm[._-]?[345]|internlm|command[._-]?r|smollm|olmo|nemotron|"
+    r"falcon|starcoder|codellama|codestral|devstral|qwq|instruct|chat|gguf|ninfer|"
+    r"gpt[._-]?oss|kimi|minimax"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_LORA_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(lora|lycoris|locon|loha|dora|peft)(?:$|[^a-z0-9])",
+    re.I,
+)
+_DIFFUSION_SUBCOMPONENT_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"vae|ae|clip|clip[._-]?l|clip[._-]?g|t5|t5xxl|umt5|text[._-]?encoder|"
+    r"controlnet|ip[._-]?adapter|adapter[._-]?model|mmproj|upscaler|esrgan|lora|lycoris"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_DIT_MULTI_COMPONENT_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"flux(?:[._-]?[12])?|sd[._-]?3(?:\.?5)?|qwen[._-]?image|z[._-]?image|"
+    r"hidream|glm[._-]?image|chroma|hunyuan[._-]?dit|hunyuan[._-]?image|"
+    r"lumina|auraflow|sana|wan[._-]?2?|ltx[._-]?video|ltx[._-]?2|cogvideox?|dit|transformer"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_SD_STANDALONE_CKPT_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"sdxl|sd[._-]?xl|sd[._-]?1\.?5|sd[._-]?2\.?1|v1[._-]?5|stable[._-]?diffusion[._-]?(?:xl|v1|1\.5|2\.1)|"
+    r"juggernaut|dreamshaper|realvis|realistic[._-]?vision|cyberrealistic|majicmix|"
+    r"animagine|counterfeit|deliberate|epicrealism|pony[._-]?diffusion|illustrious|checkpoint"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_DIFFUSERS_MODEL_EXTS = (".safetensors", ".bin", ".pt", ".pth")
+_DIFFUSERS_CONFIG_EXTS = (".json", ".txt", ".model", ".tiktoken", ".vocab", ".merges", ".py")
 
 # 6 种官方 Colab API v1beta 实测可用 GPU 机型目录
 # 注意：A100 High-RAM 80GB 保留 id="a100"（会话名 a100-ninfer），100% 兼容历史配置与状态文件
@@ -43,8 +179,8 @@ GPU_CATALOG = [
         "api_gpu": "G4",
         "high_mem": False,
         "session": "g4-ninfer",
-        "engines": ["ninfer", "ninfer-all", "llama.cpp"],
-        "note": "96GB Blackwell · 大模型首选",
+        "engines": ["ninfer", "ninfer-all", "llama.cpp", "vllm-omni", "sd.cpp"],
+        "note": "96GB Blackwell · 大模型/视频生成首选",
     },
     {
         "id": "h100",
@@ -54,8 +190,8 @@ GPU_CATALOG = [
         "api_gpu": "H100",
         "high_mem": False,
         "session": "h100-ninfer",
-        "engines": ["ninfer-all", "llama.cpp"],
-        "note": "80GB Hopper · 高吞吐推理",
+        "engines": ["ninfer-all", "llama.cpp", "vllm-omni", "sd.cpp"],
+        "note": "80GB Hopper · 高吞吐推理与生图/视频",
     },
     {
         "id": "a100",
@@ -65,8 +201,8 @@ GPU_CATALOG = [
         "api_gpu": "A100",
         "high_mem": True,
         "session": "a100-ninfer",
-        "engines": ["ninfer-all", "llama.cpp"],
-        "note": "80GB High-RAM · 稳定兜底",
+        "engines": ["ninfer-all", "llama.cpp", "vllm-omni", "sd.cpp"],
+        "note": "80GB High-RAM · 稳定兜底与视频模型",
     },
     {
         "id": "a100_std",
@@ -76,8 +212,8 @@ GPU_CATALOG = [
         "api_gpu": "A100",
         "high_mem": False,
         "session": "a100_std-ninfer",
-        "engines": ["ninfer-all", "llama.cpp"],
-        "note": "40GB 标准内存 · 中大型模型",
+        "engines": ["ninfer-all", "llama.cpp", "vllm-omni", "sd.cpp"],
+        "note": "40GB 标准内存 · 中大型模型与生图",
     },
     {
         "id": "l4",
@@ -87,8 +223,8 @@ GPU_CATALOG = [
         "api_gpu": "L4",
         "high_mem": False,
         "session": "l4-ninfer",
-        "engines": ["llama.cpp"],
-        "note": "24GB Ada · 14B~32B 量化 GGUF",
+        "engines": ["llama.cpp", "sd.cpp", "vllm-omni"],
+        "note": "24GB Ada · 14B~32B GGUF / 生图 / 轻量视频",
     },
     {
         "id": "t4",
@@ -98,8 +234,8 @@ GPU_CATALOG = [
         "api_gpu": "T4",
         "high_mem": False,
         "session": "t4-ninfer",
-        "engines": ["llama.cpp"],
-        "note": "16GB Turing · 7B~14B 量化 GGUF",
+        "engines": ["llama.cpp", "sd.cpp", "vllm-omni"],
+        "note": "16GB Turing · 7B~14B GGUF / 低显存生图",
     },
 ]
 
@@ -203,10 +339,22 @@ def _clone_model_dict(model):
     cloned = dict(model)
     assets = model.get("assets")
     if isinstance(assets, list):
-        cloned["assets"] = [dict(a) if isinstance(a, dict) else a for a in assets]
+        copied_assets = []
+        for a in assets:
+            if isinstance(a, dict):
+                ca = dict(a)
+                if isinstance(ca.get("allow_patterns"), list):
+                    ca["allow_patterns"] = list(ca["allow_patterns"])
+                copied_assets.append(ca)
+            else:
+                copied_assets.append(a)
+        cloned["assets"] = copied_assets
     compat = model.get("compatible_gpus")
     if isinstance(compat, list):
         cloned["compatible_gpus"] = list(compat)
+    engine_args = model.get("engine_args")
+    if isinstance(engine_args, dict):
+        cloned["engine_args"] = dict(engine_args)
     return cloned
 
 
@@ -379,12 +527,215 @@ def format_size_gb(size_bytes):
     return round(float(size_bytes) / GIB, 2)
 
 
+def redact_hf_token(text, hf_token=""):
+    """对文本中的 Hugging Face 令牌执行脱敏，绝不回显明文。"""
+    out = str(text or "")
+    tok = str(hf_token or "").strip()
+    if len(tok) >= 6:
+        out = out.replace(tok, "***")
+        encoded = urllib.parse.quote(tok, safe="")
+        if encoded and encoded != tok:
+            out = out.replace(encoded, "***")
+    return HF_TOKEN_REDACT_RE.sub("***", out)
+
+
+def get_modality_meta(modality):
+    key = str(modality or "").strip().lower()
+    return dict(MODALITY_META.get(key) or MODALITY_META["unknown"])
+
+
+def _extract_sibling_paths(repo_meta=None, siblings=None):
+    paths = []
+    seen = set()
+    sources = []
+    if siblings is not None:
+        sources.append(siblings)
+    if isinstance(repo_meta, dict) and isinstance(repo_meta.get("siblings"), list):
+        sources.append(repo_meta.get("siblings"))
+    for seq in sources:
+        if not isinstance(seq, (list, tuple)):
+            continue
+        for item in seq:
+            if isinstance(item, str):
+                p = item.strip()
+            elif isinstance(item, dict):
+                p = str(item.get("rfilename") or item.get("path") or item.get("name") or "").strip()
+            else:
+                p = ""
+            if p and p not in seen:
+                seen.add(p)
+                paths.append(p)
+    return paths
+
+
+def classify_filename_modality(filename):
+    """基于文件名启发式判定模态（用于 Google Drive 列表项与无元数据的本地路径）。"""
+    raw = str(filename or "").strip()
+    if not raw:
+        return "unknown"
+    name = Path(raw).name
+    low = name.lower()
+    if _VIDEO_NAME_RE.search(low):
+        return "video"
+    if _IMAGE_NAME_RE.search(low):
+        return "image"
+    if _VISION_NAME_RE.search(low) or "mmproj" in low or "-vl-" in low or low.endswith("-vl"):
+        return "vision"
+    if low.endswith((".gguf", ".ninfer")):
+        return "text"
+    if _TEXT_LLM_NAME_RE.search(low):
+        return "text"
+    return "unknown"
+
+
+def classify_hf_modality(repo_meta, siblings=None):
+    """Hugging Face 三层联合模态分类器。
+
+    第 1 层：权威 pipeline_tag；
+    第 2 层：tags + library_name 兜底；
+    第 3 层：仓库名与文件树启发式。
+    返回标准枚举值：text / vision / image / video / unknown。
+    """
+    meta = repo_meta if isinstance(repo_meta, dict) else {}
+
+    # 第 1 层：权威 pipeline_tag
+    ptag = str(meta.get("pipeline_tag") or "").strip().lower()
+    if ptag in _PIPELINE_TAG_TO_MODALITY:
+        return _PIPELINE_TAG_TO_MODALITY[ptag]
+
+    # 收集第 2 层标签与库名
+    raw_tags = meta.get("tags") if isinstance(meta.get("tags"), (list, tuple)) else []
+    tags = {str(t or "").strip().lower() for t in raw_tags if str(t or "").strip()}
+    lib = str(meta.get("library_name") or "").strip().lower()
+    repo_id = str(meta.get("id") or meta.get("modelId") or meta.get("repo") or "").strip()
+    repo_low = repo_id.lower()
+    sibling_paths = _extract_sibling_paths(meta, siblings)
+    sibling_lows = [p.lower() for p in sibling_paths]
+    has_model_index = any(Path(p).name == "model_index.json" for p in sibling_lows)
+
+    # 第 2 层：tags + library_name
+    if tags & _VIDEO_TAGS:
+        return "video"
+    if tags & _IMAGE_TAGS:
+        return "image"
+    if tags & _VISION_TAGS:
+        return "vision"
+    if tags & _TEXT_TAGS:
+        return "text"
+
+    # 第 3 层：仓库名与文件树启发式（视频 > 图片 > 视觉 > diffusers默认生图 > 文本LLM）
+    if _VIDEO_NAME_RE.search(repo_low) or any(_VIDEO_NAME_RE.search(p) for p in sibling_lows):
+        return "video"
+    if _IMAGE_NAME_RE.search(repo_low) or any(_IMAGE_NAME_RE.search(p) for p in sibling_lows):
+        return "image"
+    if (
+        "-vl-" in repo_low
+        or repo_low.endswith("-vl")
+        or _VISION_NAME_RE.search(repo_low)
+        or any(("mmproj" in p or "-vl-" in p or _VISION_NAME_RE.search(p)) for p in sibling_lows)
+    ):
+        return "vision"
+
+    # diffusers 库或含 model_index.json 且非视频，按生图归类
+    if lib == "diffusers" or "diffusers" in tags or has_model_index:
+        return "image"
+
+    # 常见 LLM（含 GGUF/NInfer 或知名对话模型家族名）
+    if any(p.endswith((".gguf", ".ninfer")) for p in sibling_lows) or _TEXT_LLM_NAME_RE.search(repo_low):
+        return "text"
+
+    return "unknown"
+
+
+def is_lora_repo(repo_meta=None, sibling_paths=None):
+    """识别纯 LoRA 补丁仓（无 model_index.json 且无完整主干权重）。"""
+    meta = repo_meta if isinstance(repo_meta, dict) else {}
+    paths = list(sibling_paths) if sibling_paths is not None else _extract_sibling_paths(meta)
+    lows = [p.lower() for p in paths]
+    if any(Path(p).name == "model_index.json" for p in lows):
+        return False
+
+    repo_id = str(meta.get("id") or meta.get("modelId") or meta.get("repo") or "").strip().lower()
+    raw_tags = meta.get("tags") if isinstance(meta.get("tags"), (list, tuple)) else []
+    tags = {str(t or "").strip().lower() for t in raw_tags if str(t or "").strip()}
+    lib = str(meta.get("library_name") or "").strip().lower()
+
+    has_lora_tag = bool(tags & {"lora", "lycoris", "dora", "peft"}) or lib == "peft"
+    has_lora_name = bool(_LORA_TOKEN_RE.search(repo_id))
+    weight_paths = [p for p in lows if p.endswith((".safetensors", ".bin", ".pt", ".ckpt", ".gguf", ".ninfer"))]
+    has_adapter_files = any(
+        Path(p).name in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+        for p in lows
+    )
+    all_weights_look_lora = bool(weight_paths) and all(
+        (_LORA_TOKEN_RE.search(Path(p).name) or Path(p).name in ("adapter_model.safetensors", "adapter_model.bin"))
+        for p in weight_paths
+    )
+    has_full_llm_weight = any(
+        p.endswith((".gguf", ".ninfer")) and not _LORA_TOKEN_RE.search(Path(p).name)
+        for p in lows
+    )
+
+    if has_full_llm_weight and not has_lora_name and not has_lora_tag:
+        return False
+    if has_lora_tag or has_lora_name or has_adapter_files or all_weights_look_lora:
+        return True
+    return False
+
+
+def _is_diffusion_subcomponent(filename):
+    low = Path(str(filename or "")).name.lower()
+    return bool(_DIFFUSION_SUBCOMPONENT_RE.search(low))
+
+
+def _repo_has_companion_encoders_and_vae(sibling_paths):
+    """检查仓库内是否同时包含文本编码器（CLIP/T5/Qwen）与 VAE 伴生权重文件。"""
+    lows = [str(p or "").lower() for p in (sibling_paths or [])]
+    weight_lows = [p for p in lows if p.endswith((".safetensors", ".gguf", ".bin", ".pt", ".ckpt"))]
+    has_vae = any(
+        re.search(r"(?:^|[^a-z0-9])(vae|ae)(?:$|[^a-z0-9])", Path(p).stem)
+        for p in weight_lows
+    )
+    has_encoder = any(
+        re.search(r"(?:^|[^a-z0-9])(clip|clip[._-]?l|clip[._-]?g|t5|t5xxl|umt5|text[._-]?encoder|qwen[0-9.]*[._-]?vl)", Path(p).stem)
+        for p in weight_lows
+    )
+    return has_vae and has_encoder
+
+
+def _is_standalone_sd_checkpoint(repo_id, filename, modality):
+    """判断单文件 .safetensors / .gguf 是否属于可由 sd.cpp 独立运行的完整生图模型（非残缺 DiT 主干）。"""
+    if modality != "image":
+        return False
+    fname = Path(str(filename or "")).name
+    low_f = fname.lower()
+    low_r = str(repo_id or "").lower()
+    if _LORA_TOKEN_RE.search(low_f) or _is_diffusion_subcomponent(low_f):
+        return False
+    if is_sharded_gguf(fname) or is_sharded_safetensors(fname):
+        return False
+    # 现代多组件 DiT 架构（FLUX/SD3/Qwen-Image/Z-Image/HiDream 等）单独一个主干文件缺编码器/VAE
+    if _DIT_MULTI_COMPONENT_RE.search(low_f) or _DIT_MULTI_COMPONENT_RE.search(low_r):
+        return False
+    # 传统 SDXL / SD1.5 / SD2.1 及社区融合 Checkpoint 可由 sd.cpp 单文件独立运行
+    if _SD_STANDALONE_CKPT_RE.search(low_f) or _SD_STANDALONE_CKPT_RE.search(low_r):
+        return True
+    # 明确为 image 模态且不在多组件 DiT 列表内的单文件 .safetensors 完整权重
+    if low_f.endswith(".safetensors"):
+        return True
+    return False
+
+
 def detect_model_format(filename):
     low = (filename or "").lower()
     if low.endswith(".gguf"):
         return "gguf"
     if low.endswith(".ninfer"):
         return "ninfer"
+    if low.endswith(".safetensors"):
+        return "safetensors"
+    if low.endswith(".diffusers"):
+        return "diffusers"
     return ""
 
 
@@ -392,20 +743,24 @@ def is_sharded_gguf(filename):
     return bool(SHARDED_GGUF_RE.search(filename or ""))
 
 
+def is_sharded_safetensors(filename):
+    return bool(SHARDED_SAFETENSORS_RE.search(filename or ""))
+
+
 def validate_safe_basename(filename):
-    """严格校验模型文件名：禁止路径、隐藏名、前导连字符及非 .gguf/.ninfer 扩展名。"""
+    """严格校验模型文件名：禁止路径、隐藏名、前导连字符及非白名单扩展名。"""
     name = str(filename or "").strip()
-    if not name or "/" in name or "\\" in name or ".." in name or "\r" in name or "\n" in name:
+    if not name or "/" in name or "\\" in name or ".." in name or "\r" in name or "\n" in name or "\x00" in name:
         return ""
     if not SAFE_BASENAME_RE.fullmatch(name):
         return ""
     return name
 
 
-def validate_safe_remote_path(remote_path):
+def validate_safe_remote_path(remote_path, allow_diffusers_index=False):
     """逐段校验 HF 仓库内相对路径：防路径遍历、绝对路径及前导 `-` 参数注入。"""
     raw = str(remote_path or "").strip().lstrip("/")
-    if not raw or "\\" in raw or "\r" in raw or "\n" in raw:
+    if not raw or "\\" in raw or "\r" in raw or "\n" in raw or "\x00" in raw:
         return ""
     parts = raw.split("/")
     if len(parts) > 8:
@@ -413,9 +768,86 @@ def validate_safe_remote_path(remote_path):
     for seg in parts[:-1]:
         if not seg or seg in (".", "..") or not SAFE_PATH_SEGMENT_RE.fullmatch(seg):
             return ""
-    if not validate_safe_basename(parts[-1]):
+    last = parts[-1]
+    if allow_diffusers_index and last == "model_index.json":
+        return "/".join(parts)
+    if not validate_safe_basename(last):
         return ""
     return "/".join(parts)
+
+
+def _validate_safe_tree_path(remote_path):
+    """校验 Diffusers 仓库文件树内任意相对路径安全性（防路径遍历、控制字符与前导连字符）。"""
+    raw = str(remote_path or "").strip().lstrip("/")
+    if not raw or "\\" in raw or "\r" in raw or "\n" in raw or "\x00" in raw:
+        return ""
+    parts = raw.split("/")
+    if len(parts) > 8:
+        return ""
+    for seg in parts:
+        if not seg or seg in (".", "..") or not SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+            return ""
+    return "/".join(parts)
+
+
+def _sanitize_allow_patterns(patterns, strict=False):
+    if patterns is None:
+        return []
+    if not isinstance(patterns, list):
+        if strict:
+            raise ValueError("allow_patterns 必须为字符串列表")
+        return []
+    out = []
+    seen = set()
+    for p in patterns[:128]:
+        s = str(p or "").strip()
+        if not s:
+            continue
+        if (
+            s.startswith("/")
+            or s.startswith("-")
+            or "\\" in s
+            or ".." in s
+            or "\r" in s
+            or "\n" in s
+            or "\x00" in s
+            or not SAFE_ALLOW_PATTERN_RE.fullmatch(s)
+        ):
+            if strict:
+                raise ValueError(f"非法的 allow_patterns 条目：{p!r}")
+            continue
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _sanitize_engine_args(raw_args, strict=False):
+    """清洗媒体引擎启动参数（白名单字段，严禁控制字符与未知注入键）。"""
+    if not raw_args:
+        return {}
+    if not isinstance(raw_args, dict):
+        if strict:
+            raise ValueError("engine_args 必须为对象")
+        return {}
+    clean = {}
+    allowed_str_keys = ("quantization", "precision_variant")
+    allowed_bool_keys = ("cpu_offload", "vae_tiling")
+    for k, v in raw_args.items():
+        if k in allowed_str_keys:
+            sv = str(v or "").strip()
+            if not sv:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", sv):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.{k}：{v!r}")
+                continue
+            clean[k] = sv
+        elif k in allowed_bool_keys:
+            clean[k] = bool(v)
+        elif strict:
+            raise ValueError(f"不支持的 engine_args 字段：{k!r}")
+    return clean
 
 
 def _safe_int(value, default=0):
@@ -427,14 +859,26 @@ def _safe_int(value, default=0):
         raise ValueError(f"无效的整数参数：{value!r}")
 
 
-def infer_engine(fmt, filename="", explicit_engine=""):
-    if explicit_engine in ("ninfer", "ninfer-all", "llama.cpp"):
-        if fmt == "gguf" and explicit_engine != "llama.cpp":
-            return "llama.cpp"
-        if fmt == "ninfer" and explicit_engine == "llama.cpp":
+def infer_engine(fmt, filename="", explicit_engine="", modality=""):
+    exp = str(explicit_engine or "").strip()
+    mod = str(modality or "").strip().lower()
+    if fmt == "diffusers":
+        return "vllm-omni"
+    if fmt == "safetensors":
+        return "sd.cpp"
+    if exp in VALID_ENGINES:
+        if fmt == "gguf":
+            if exp in ("llama.cpp", "sd.cpp"):
+                return exp
+            return "sd.cpp" if mod == "image" else "llama.cpp"
+        if fmt == "ninfer":
+            if exp in ("ninfer", "ninfer-all"):
+                return exp
             return "ninfer-all"
-        return explicit_engine
+        return exp
     if fmt == "gguf":
+        if mod == "image":
+            return "sd.cpp"
         return "llama.cpp"
     if fmt == "ninfer":
         low = (filename or "").lower()
@@ -444,19 +888,75 @@ def infer_engine(fmt, filename="", explicit_engine=""):
     return ""
 
 
-def estimate_min_vram_gb(size_bytes, fmt="gguf", explicit_min=None):
+def estimate_min_vram_gb(size_bytes, fmt="gguf", explicit_min=None, modality="text", engine=""):
     if explicit_min is not None and int(explicit_min) > 0:
         return int(explicit_min)
     gb = max(0.5, float(size_bytes or 0) / GIB)
+    mod = str(modality or "text").strip().lower()
+    eng = str(engine or "").strip().lower()
+
+    # 1. sd.cpp 低显存生图引擎（含单文件 safetensors 或生图 GGUF）
+    if eng == "sd.cpp" or fmt == "safetensors":
+        reserve = 2.0 if gb <= 8.0 else 3.5
+        return max(6, int(math.ceil(gb * 1.15 + reserve)))
+
+    # 2. vllm-omni 引擎（官方 Diffusers 生图/生视频）
+    if eng == "vllm-omni" or fmt == "diffusers" or mod in ("image", "video"):
+        if mod == "video":
+            if gb <= 10.0:
+                return max(12, int(math.ceil(gb * 1.25 + 3.5)))
+            if gb <= 26.0:
+                return max(24, int(math.ceil(gb * 1.28 + 6.0)))
+            return max(44, int(math.ceil(gb * 1.32 + 8.0)))
+        # image via vllm-omni
+        reserve = 4.0 if gb <= 16.0 else 6.0
+        return max(12, int(math.ceil(gb * 1.22 + reserve)))
+
+    # 3. 原有 LLM / 视觉 LLM 公式（100% 保持现网精确数值不变）
     kv_reserve = 2.0 if gb <= 12.0 else 4.0
     overhead = 1.18 if fmt == "gguf" else 1.20
     return max(4, int(math.ceil(gb * overhead + kv_reserve)))
 
 
+_KNOWN_MODEL_EXTS = (".gguf", ".ninfer", ".safetensors", ".diffusers", ".bin", ".pt", ".pth", ".ckpt")
+
+
+def _strip_known_model_ext(text):
+    raw = str(text or "").strip()
+    low = raw.lower()
+    for ext in _KNOWN_MODEL_EXTS:
+        if low.endswith(ext):
+            return raw[:-len(ext)]
+    return raw
+
+
 def slugify_model_id(name_or_repo, filename=""):
-    base = Path(filename or name_or_repo or "custom-model").stem
+    raw = str(filename or name_or_repo or "custom-model").strip()
+    # 仅截取路径末段并剥离已知模型文件扩展名，绝不对含小数点版本号的仓库名（如 FLUX.1-dev、Wan2.2）误用 Path.stem
+    tail = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    base = _strip_known_model_ext(tail)
     cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", base).strip("-._").lower()
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
     return (cleaned or "custom-model")[:64]
+
+
+def slugify_repo_variant(repo, variant_key=""):
+    """为 Diffusers 仓库及可选精度变体生成唯一、可读且不截断版本号的 slug。"""
+    repo_str = str(repo or "").strip()
+    vkey = str(variant_key or "").strip().lower()
+    tail = repo_str.replace("\\", "/").rsplit("/", 1)[-1] if repo_str else "custom-model"
+    base = _strip_known_model_ext(tail)
+    if vkey and vkey != "default":
+        raw_slug = f"{base}-{vkey}"
+    else:
+        raw_slug = base
+    # 将小数点替换为连字符（如 FLUX.1-dev -> flux-1-dev, Wan2.2-TI2V-5B -> wan2-2-ti2v-5b），避免版本截断撞名
+    cleaned = re.sub(r"[^a-zA-Z0-9-]+", "-", raw_slug).strip("-").lower()
+    cleaned = re.sub(r"-{2,}", "-", cleaned) or "custom-model"
+    if len(cleaned) > 54:
+        digest = hashlib.sha256(f"{repo_str}::{vkey}".encode("utf-8")).hexdigest()[:6]
+        cleaned = f"{cleaned[:47].rstrip('-')}-{digest}"
+    return cleaned
 
 
 def get_compatible_gpus(engine, min_vram_gb):
@@ -468,6 +968,12 @@ def get_compatible_gpus(engine, min_vram_gb):
     return out
 
 
+def clear_hf_meta_cache():
+    """在 HF_TOKEN 变更或清空时立即失效元数据短期缓存，防止门控仓权限被旧缓存绕过。"""
+    with HF_META_LOCK:
+        HF_META_CACHE.clear()
+
+
 def _get_cached_hf_asset_meta(repo, remote_path):
     now = time.monotonic()
     with HF_META_LOCK:
@@ -477,7 +983,7 @@ def _get_cached_hf_asset_meta(repo, remote_path):
     return None
 
 
-def _put_cached_hf_asset_meta(repo, remote_path, size, sha256):
+def _put_cached_hf_asset_meta(repo, remote_path, size, sha256, requires_hf_token=False):
     if not repo or not remote_path or not size or size <= 0:
         return
     with HF_META_LOCK:
@@ -486,14 +992,15 @@ def _put_cached_hf_asset_meta(repo, remote_path, size, sha256):
         HF_META_CACHE[(repo, remote_path)] = {
             "size": int(size),
             "sha256": str(sha256 or ""),
+            "requires_hf_token": bool(requires_hf_token),
             "ts": time.monotonic(),
         }
 
 
-def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify_remote_hf=False):
+def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify_remote_hf=False, hf_token=""):
     """规范化已选模型结构。
 
-    strict=True 时对空模型、非法文件名、分片 GGUF、空资产、缺失有效体积直接抛出 ValueError，
+    strict=True 时对空模型、非法文件名、分片权重、空资产、缺失有效体积直接抛出 ValueError，
     防止通过伪造客户端字段绕过显存门槛或触发路径/参数注入；
     strict=False 且未选模型时返回 None（保持干净初始态，不再强制预选内置模型）。
     """
@@ -525,43 +1032,58 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
                 if strict:
                     raise ValueError("模型 assets 条目格式无效")
                 continue
+            raw_role = str(a.get("role") or "model").strip()
+            if raw_role not in VALID_ASSET_ROLES:
+                if strict:
+                    raise ValueError(f"不支持的模型资产角色：{raw_role!r}")
+                raw_role = "model"
             aname = validate_safe_basename(a.get("name"))
             if not aname:
                 if strict:
-                    raise ValueError(f"非法模型文件名（仅支持安全命名的 .gguf/.ninfer）：{a.get('name')!r}")
+                    raise ValueError(f"非法模型文件名（仅支持安全命名的 .gguf/.ninfer/.safetensors/.diffusers）：{a.get('name')!r}")
                 continue
             if is_sharded_gguf(aname):
                 if strict:
                     raise ValueError(f"暂不支持多文件分片 GGUF（{aname}），请选择单文件量化权重")
+                continue
+            if raw_role != "diffusers_repo" and is_sharded_safetensors(aname):
+                if strict:
+                    raise ValueError(f"暂不支持多文件分片 safetensors（{aname}），请选择官方 Diffusers 仓库或单文件权重")
                 continue
             arepo = str(a.get("repo") or raw_repo).strip()
             if arepo and not HF_REPO_RE.match(arepo):
                 if strict:
                     raise ValueError(f"非法的资产仓库名：{arepo}")
                 arepo = ""
-            raw_rpath = str(a.get("remote_path") or aname).strip()
-            remote_path = validate_safe_remote_path(raw_rpath)
+            raw_rpath = str(a.get("remote_path") or ("model_index.json" if raw_role == "diffusers_repo" else aname)).strip()
+            remote_path = validate_safe_remote_path(raw_rpath, allow_diffusers_index=(raw_role == "diffusers_repo"))
             if not remote_path:
                 if strict:
                     raise ValueError(f"非法的模型远端路径：{raw_rpath!r}")
-                remote_path = aname
+                remote_path = "model_index.json" if raw_role == "diffusers_repo" else aname
             asize = max(0, _safe_int(a.get("size"), 0))
             asha = str(a.get("sha256") or "").strip().lower()
             if asha and not re.fullmatch(r"[0-9a-f]{64}", asha):
                 if strict:
                     raise ValueError("模型 sha256 格式无效")
                 asha = ""
-            clean_assets.append({
-                "role": "ngram" if a.get("role") == "ngram" else "model",
+            item_asset = {
+                "role": raw_role,
                 "name": aname,
                 "remote_path": remote_path,
                 "size": asize,
                 "sha256": asha,
                 "repo": arepo,
-            })
+            }
+            if raw_role == "diffusers_repo" or a.get("allow_patterns") is not None:
+                patterns = _sanitize_allow_patterns(a.get("allow_patterns"), strict=strict)
+                if patterns:
+                    item_asset["allow_patterns"] = patterns
+            clean_assets.append(item_asset)
 
     if not clean_assets and raw_file:
-        remote_path = validate_safe_remote_path(raw_file)
+        is_diffusers_file = raw_file.lower().endswith(".diffusers")
+        remote_path = validate_safe_remote_path(raw_file, allow_diffusers_index=is_diffusers_file)
         fname = validate_safe_basename(Path(remote_path).name if remote_path else raw_file)
         if not fname or not remote_path:
             if strict:
@@ -569,14 +1091,17 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
         elif is_sharded_gguf(fname):
             if strict:
                 raise ValueError(f"暂不支持多文件分片 GGUF（{fname}），请选择单文件量化权重")
+        elif is_sharded_safetensors(fname):
+            if strict:
+                raise ValueError(f"暂不支持多文件分片 safetensors（{fname}），请选择单文件权重")
         else:
             asha = str(raw.get("sha256") or "").strip().lower()
             if asha and not re.fullmatch(r"[0-9a-f]{64}", asha):
                 asha = ""
             clean_assets.append({
-                "role": "model",
+                "role": "diffusers_repo" if is_diffusers_file else "model",
                 "name": fname,
-                "remote_path": remote_path,
+                "remote_path": "model_index.json" if is_diffusers_file else remote_path,
                 "size": max(0, _safe_int(raw.get("size_bytes"), 0)),
                 "sha256": asha,
                 "repo": raw_repo,
@@ -584,27 +1109,39 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
 
     if not clean_assets:
         if strict:
-            raise ValueError("缺少有效的 .gguf 或 .ninfer 模型资产文件")
+            raise ValueError("缺少有效的 .gguf / .ninfer / .safetensors / .diffusers 模型资产文件")
         return None
 
     # 权威体积校正：优先使用 HF 短期缓存（或按需查 HF）与 Drive 真实大小，防止客户端伪造 size 绕过显存校验
+    authoritative_auth_required = False
     for asset in clean_assets:
         arepo = asset.get("repo") or ""
-        rpath = asset.get("remote_path") or asset["name"]
+        cache_key = asset["name"] if asset.get("role") == "diffusers_repo" else (asset.get("remote_path") or asset["name"])
         if arepo:
-            cached_hf = _get_cached_hf_asset_meta(arepo, rpath)
+            cached_hf = _get_cached_hf_asset_meta(arepo, cache_key)
+            # 若缓存记录为门控/私有资产且当前处于严格远端校验但无有效令牌，必须失效缓存重新联网鉴权
+            if cached_hf and cached_hf.get("requires_hf_token") and verify_remote_hf and not str(hf_token or "").strip():
+                cached_hf = None
             if not cached_hf and verify_remote_hf:
-                listed = list_hf_model_files(arepo, drive_files_by_name=drive_map)
-                if listed.get("gated"):
-                    raise ValueError(listed.get("msg") or "受限/门控模型，首期暂不支持")
-                if listed.get("ok"):
-                    cached_hf = _get_cached_hf_asset_meta(arepo, rpath)
+                listed = list_hf_model_files(arepo, drive_files_by_name=drive_map, hf_token=hf_token)
+                if not listed.get("ok"):
+                    if listed.get("gated"):
+                        raise ValueError(listed.get("msg") or "受限/门控模型：需配置可选 HF_TOKEN 并同意协议后解锁")
+                    http_st = int(listed.get("http_status") or 0)
+                    if strict and http_st in (400, 404):
+                        raise ValueError(listed.get("msg") or f"Hugging Face 仓库不存在或不可访问（HTTP {http_st}）：{arepo}")
+                else:
+                    if listed.get("gated"):
+                        authoritative_auth_required = True
+                    cached_hf = _get_cached_hf_asset_meta(arepo, cache_key)
                     if not cached_hf and strict:
-                        raise ValueError(f"仓库 {arepo} 中未找到有效文件 {rpath}")
+                        raise ValueError(f"仓库 {arepo} 中未找到有效文件 {cache_key}")
             if cached_hf:
                 asset["size"] = cached_hf["size"]
                 if cached_hf.get("sha256"):
                     asset["sha256"] = cached_hf["sha256"]
+                if cached_hf.get("requires_hf_token"):
+                    authoritative_auth_required = True
         else:
             d_entry = drive_map.get(asset["name"])
             if d_entry and int(d_entry.get("size") or 0) > 0:
@@ -615,18 +1152,37 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
 
     primary_asset = clean_assets[0]
     fmt = detect_model_format(primary_asset["name"])
-    if fmt not in ("ninfer", "gguf"):
+    if primary_asset.get("role") == "diffusers_repo":
+        fmt = "diffusers"
+    if fmt not in ("ninfer", "gguf", "safetensors", "diffusers"):
         if strict:
-            raise ValueError(f"不支持的模型格式：{primary_asset['name']}（仅支持 .ninfer 与 .gguf）")
+            raise ValueError(f"不支持的模型格式：{primary_asset['name']}（支持 .ninfer/.gguf/.safetensors/.diffusers）")
         fmt = "gguf"
-    engine = infer_engine(fmt, primary_asset["name"], str(raw.get("engine") or ""))
+
+    raw_modality = str(raw.get("modality") or "").strip().lower()
+    if raw_modality in MODALITY_META:
+        modality = raw_modality
+    else:
+        modality = classify_hf_modality(
+            {"id": raw_repo or primary_asset["name"]},
+            siblings=[a["name"] for a in clean_assets],
+        )
+        if modality == "unknown":
+            modality = classify_filename_modality(primary_asset["name"])
+            if modality == "unknown" and fmt in ("diffusers", "safetensors"):
+                modality = "image"
+
+    engine = infer_engine(fmt, primary_asset["name"], str(raw.get("engine") or ""), modality=modality)
     total_size = sum(int(a["size"] or 0) for a in clean_assets)
     if strict and total_size <= 0:
         raise ValueError("模型体积必须大于 0 字节")
 
-    min_vram = estimate_min_vram_gb(total_size, fmt)
+    min_vram = estimate_min_vram_gb(total_size, fmt, modality=modality, engine=engine)
     raw_ctx = _safe_int(raw.get("max_context"), 32768 if fmt == "gguf" else 262144)
     max_context = max(2048, min(524288, raw_ctx))
+    clean_engine_args = _sanitize_engine_args(raw.get("engine_args"), strict=strict)
+    hf_auth_required = bool(raw.get("hf_auth_required") or raw.get("gated") or authoritative_auth_required)
+    mod_meta = get_modality_meta(modality)
 
     model_obj = {
         "id": mid or slugify_model_id(raw_repo or primary_asset["name"], primary_asset["name"]),
@@ -635,6 +1191,10 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
         "source": "hf" if raw_repo else "drive",
         "format": fmt,
         "engine": engine,
+        "modality": mod_meta["id"],
+        "modality_icon": mod_meta["icon"],
+        "modality_label": mod_meta["label"],
+        "modality_short": mod_meta["short"],
         "repo": raw_repo,
         "file": primary_asset["name"],
         "size_bytes": total_size,
@@ -642,8 +1202,11 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
         "max_context": max_context,
         "assets": clean_assets,
         "builtin": False,
+        "hf_auth_required": hf_auth_required,
         "note": re.sub(r"[\r\n]+", " ", str(raw.get("note") or ""))[:200],
     }
+    if clean_engine_args:
+        model_obj["engine_args"] = clean_engine_args
     return enrich_model_with_drive(model_obj, drive_map)
 
 
@@ -661,7 +1224,7 @@ def check_asset_drive_status(asset, drive_files_by_name):
 
 
 def enrich_model_with_drive(model, drive_files_by_name):
-    """补充体积 GB、兼容机型、每个资产及整体的 Drive 命中状态。"""
+    """补充体积 GB、模态元数据、兼容机型、每个资产及整体的 Drive 命中状态。"""
     m = _clone_model_dict(model)
     drive_map = drive_files_by_name or {}
     statuses = []
@@ -678,10 +1241,22 @@ def enrich_model_with_drive(model, drive_files_by_name):
     if total_size > 0:
         m["size_bytes"] = total_size
     m["size_gb"] = format_size_gb(m.get("size_bytes", 0))
+
+    raw_mod = str(m.get("modality") or "").strip().lower()
+    if raw_mod not in MODALITY_META:
+        raw_mod = classify_filename_modality(m.get("file") or m.get("name") or "")
+    mod_meta = get_modality_meta(raw_mod)
+    m["modality"] = mod_meta["id"]
+    m["modality_icon"] = mod_meta["icon"]
+    m["modality_label"] = mod_meta["label"]
+    m["modality_short"] = mod_meta["short"]
+
     m["min_vram_gb"] = estimate_min_vram_gb(
         m.get("size_bytes", 0),
         m.get("format", "gguf"),
         m.get("min_vram_gb") if m.get("builtin") else None,
+        modality=m["modality"],
+        engine=m.get("engine", ""),
     )
     m["compatible_gpus"] = get_compatible_gpus(m["engine"], m["min_vram_gb"])
 
@@ -824,7 +1399,9 @@ def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
                                 continue
                             size = int(item.get("Size") or 0)
                             low = name.lower()
-                            kind = "weight" if low.endswith((".ninfer", ".gguf")) else (
+                            f_mod = classify_filename_modality(name)
+                            f_mod_meta = get_modality_meta(f_mod)
+                            kind = "weight" if low.endswith((".ninfer", ".gguf", ".safetensors")) else (
                                 "runtime" if low.endswith((".tar.zst", ".tar.gz", ".tgz")) else "other"
                             )
                             files.append({
@@ -834,6 +1411,10 @@ def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
                                 "mod_time": str(item.get("ModTime") or ""),
                                 "kind": kind,
                                 "format": detect_model_format(name),
+                                "modality": f_mod_meta["id"],
+                                "modality_icon": f_mod_meta["icon"],
+                                "modality_label": f_mod_meta["label"],
+                                "modality_short": f_mod_meta["short"],
                             })
                         files.sort(key=lambda x: (0 if x["kind"] == "weight" else 1, -x["size"], x["name"]))
                         if quota_future is not None:
@@ -1024,7 +1605,19 @@ def build_drive_models_catalog(private_dir, force=False, nonblocking=False):
             scan = scan_drive_files(private_dir, force=force)
     else:
         scan = scan_drive_files(private_dir, force=force)
-    files_by_name = {f["name"]: f for f in (scan.get("files") or [])}
+    raw_files = []
+    for f in (scan.get("files") or []):
+        f_copy = dict(f)
+        f_mod = str(f_copy.get("modality") or "").strip().lower()
+        if f_mod not in MODALITY_META:
+            f_mod = classify_filename_modality(f_copy.get("name") or "")
+        f_mod_meta = get_modality_meta(f_mod)
+        f_copy["modality"] = f_mod_meta["id"]
+        f_copy["modality_icon"] = f_mod_meta["icon"]
+        f_copy["modality_label"] = f_mod_meta["label"]
+        f_copy["modality_short"] = f_mod_meta["short"]
+        raw_files.append(f_copy)
+    files_by_name = {f["name"]: f for f in raw_files}
 
     models = []
     # 仅当用户云盘确实存有对应权重文件时，才按内置双文件元数据组装展示；未配云盘或无文件时保持绝对干净
@@ -1033,21 +1626,28 @@ def build_drive_models_catalog(private_dir, force=False, nonblocking=False):
             if any(asset["name"] in files_by_name for asset in bm["assets"]):
                 models.append(enrich_model_with_drive(bm, files_by_name))
 
-    for f in (scan.get("files") or []):
+    for f in raw_files:
         if f["kind"] != "weight" or f["name"] in BUILTIN_ASSET_NAMES:
             continue
-        if "mmproj" in f["name"].lower() or is_sharded_gguf(f["name"]):
+        if "mmproj" in f["name"].lower() or is_sharded_gguf(f["name"]) or is_sharded_safetensors(f["name"]):
             continue
         if not validate_safe_basename(f["name"]) or int(f["size"] or 0) <= 0:
             continue
-        fmt = f["format"]
-        engine = infer_engine(fmt, f["name"])
+        fmt = f["format"] or detect_model_format(f["name"])
+        f_mod = f["modality"]
+        if fmt == "safetensors" and not _is_standalone_sd_checkpoint("", f["name"], f_mod):
+            continue
+        if fmt == "gguf" and f_mod == "image" and not _is_standalone_sd_checkpoint("", f["name"], f_mod):
+            # 散装 DiT GGUF 单文件不能独立跑，保持忽略或避免误跑
+            continue
+        engine = infer_engine(fmt, f["name"], modality=f_mod)
         custom_model = {
             "id": "drive-" + slugify_model_id(f["name"]),
             "name": f["name"],
             "model_id": slugify_model_id(f["name"]),
             "format": fmt,
             "engine": engine,
+            "modality": f_mod,
             "repo": "",
             "file": f["name"],
             "size_bytes": f["size"],
@@ -1067,7 +1667,7 @@ def build_drive_models_catalog(private_dir, force=False, nonblocking=False):
         }
         models.append(enrich_model_with_drive(custom_model, files_by_name))
 
-    runtimes = [f for f in (scan.get("files") or []) if f["kind"] == "runtime"]
+    runtimes = [f for f in raw_files if f["kind"] == "runtime"]
     return {
         "available": bool(scan.get("available")),
         "stale": bool(scan.get("stale")),
@@ -1076,186 +1676,739 @@ def build_drive_models_catalog(private_dir, force=False, nonblocking=False):
         "checked_at": scan.get("checked_at", ""),
         "error": scan.get("error", ""),
         "quota": scan.get("quota") or {"known": False},
-        "files": scan.get("files") or [],
+        "files": raw_files,
         "files_by_name": files_by_name,
         "runtimes": runtimes,
         "models": models,
     }
 
 
-def _hf_get_json(url, timeout=12):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "colab-console/5.0 (public-catalog)",
-            "Accept": "application/json",
-        },
+def _hf_get_json(url, timeout=12, hf_token=""):
+    token = str(hf_token or "").strip()
+    if "\r" in token or "\n" in token or "\x00" in token:
+        raise ValueError("HF_TOKEN 格式无效")
+    headers = {
+        "User-Agent": "colab-console/6.2 (model-catalog)",
+        "Accept": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except urllib.error.HTTPError:
+        raise
+    except Exception as exc:
+        safe_msg = redact_hf_token(str(exc), token)
+        raise RuntimeError(safe_msg or type(exc).__name__) from None
+
+
+def _call_hf_get_json(url, timeout=12, hf_token=""):
+    """兼容既有仅接受 (url, timeout=12) 的单测 mock 桩，仅当提供 hf_token 时传递关键字参数。"""
+    token = str(hf_token or "").strip()
+    if token:
+        return _hf_get_json(url, timeout=timeout, hf_token=token)
+    return _hf_get_json(url, timeout=timeout)
+
+
+def _detect_variant_tag(rel_path):
+    """从 Diffusers 文件路径识别精度/蒸馏变体标识（空字符串表示默认/未标明变体）。"""
+    low = str(rel_path or "").lower()
+    parts = low.split("/")
+    fname = parts[-1]
+    stem = fname
+    for ext in _DIFFUSERS_MODEL_EXTS:
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    # 检查目录名与文件名后缀中的精度/蒸馏特征
+    dir_tokens = set()
+    for seg in parts[:-1]:
+        for tok in re.split(r"[^a-z0-9]+", seg):
+            if tok:
+                dir_tokens.add(tok)
+    name_tokens = set(tok for tok in re.split(r"[^a-z0-9]+", stem) if tok)
+    tokens = dir_tokens | name_tokens
+
+    is_distilled = bool(tokens & {"distilled", "distill", "turbo", "lightning", "schnell"})
+    if tokens & {"fp4", "nvfp4", "mxfp4"}:
+        return "fp4-distilled" if is_distilled else "fp4"
+    if tokens & {"fp8", "e4m3", "e4m3fn", "e5m2"}:
+        return "fp8-distilled" if is_distilled else "fp8"
+    if "int4" in tokens or "nf4" in tokens:
+        return "int4-distilled" if is_distilled else "int4"
+    if "int8" in tokens:
+        return "int8-distilled" if is_distilled else "int8"
+    if is_distilled:
+        return "distilled"
+    if "fp16" in tokens or "f16" in tokens:
+        return "fp16"
+    if "bf16" in tokens or "bfloat16" in tokens:
+        return "bf16"
+    if "fp32" in tokens or "f32" in tokens:
+        return "fp32"
+    return ""
+
+
+def _variant_display_label(variant_key):
+    labels = {
+        "default": "默认精度 (Diffusers)",
+        "bf16": "BF16 精度",
+        "fp16": "FP16 精度",
+        "fp32": "FP32 精度",
+        "fp8": "FP8 量化",
+        "fp8-distilled": "FP8 蒸馏版",
+        "fp4": "FP4 量化",
+        "fp4-distilled": "FP4 蒸馏版",
+        "int8": "INT8 量化",
+        "int8-distilled": "INT8 蒸馏版",
+        "int4": "INT4 量化",
+        "int4-distilled": "INT4 蒸馏版",
+        "distilled": "蒸馏加速版",
+    }
+    return labels.get(variant_key, variant_key.upper())
+
+
+def _is_shared_component_dir(rel_path):
+    """判断路径是否属于多变体 Diffusers 仓中的公用子组件目录（如 text_encoder/vae/tokenizer/scheduler）。"""
+    parts = str(rel_path or "").lower().split("/")
+    if len(parts) < 2:
+        return False
+    top = parts[0]
+    return top in (
+        "tokenizer", "tokenizer_2", "tokenizer_3",
+        "scheduler", "feature_extractor", "image_processor", "processor",
+        "safety_checker", "text_encoder", "text_encoder_2", "text_encoder_3",
+        "vae", "audio_vae", "vocoder", "connectors",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
-def search_hf_models(query, fmt="all", limit=15, drive_files_by_name=None):
-    """公开搜索 Hugging Face 仓库，仅暴露 .ninfer/.gguf，门控模型明确提示不支持。"""
+def _build_diffusers_allow_patterns(selected_paths):
+    """为选中的 Diffusers 变体生成紧凑且安全的 allow_patterns 白名单。"""
+    patterns = ["model_index.json", "*.json"]
+    seen = set(patterns)
+    for p in sorted(selected_paths):
+        if p in seen:
+            continue
+        if p.endswith(".json") and "/" not in p:
+            continue
+        if SAFE_ALLOW_PATTERN_RE.fullmatch(p):
+            seen.add(p)
+            patterns.append(p)
+    return patterns[:128]
+
+
+def _build_diffusers_variant_entries(repo, meta, tree, modality, drive_map):
+    """将含 model_index.json 的 Diffusers 图片/视频仓库按精度变体聚合为独立可部署条目。"""
+    valid_files = []
+    for node in tree:
+        if not isinstance(node, dict) or node.get("type") != "file":
+            continue
+        rpath = _validate_safe_tree_path(node.get("path"))
+        if not rpath:
+            continue
+        lfs = node.get("lfs") if isinstance(node.get("lfs"), dict) else {}
+        size = int(lfs.get("size") or node.get("size") or 0)
+        if size <= 0:
+            continue
+        low = rpath.lower()
+        is_weight = low.endswith(_DIFFUSERS_MODEL_EXTS)
+        is_config = low.endswith(_DIFFUSERS_CONFIG_EXTS) or Path(low).name == "model_index.json"
+        if not (is_weight or is_config):
+            continue
+        valid_files.append({"path": rpath, "size": size, "is_weight": is_weight})
+
+    weight_files = [f for f in valid_files if f["is_weight"]]
+    config_files = [f for f in valid_files if not f["is_weight"]]
+    if not weight_files:
+        return []
+
+    # 按顶层组件目录归组，仅以主干目录（非公用子组件）决定变体集合；
+    # 若仓库已存在标准子目录主干（如 transformer/unet），忽略根目录单文件副本（__root__），避免 FLUX.1-dev/SDXL 计重翻倍
+    comp_files = {}
+    for wf in weight_files:
+        parts = wf["path"].split("/", 1)
+        comp = parts[0].lower() if len(parts) > 1 else "__root__"
+        comp_files.setdefault(comp, []).append(wf)
+
+    shared_comps = {c for c in comp_files if c != "__root__" and _is_shared_component_dir(f"{c}/x")}
+    subdir_backbones = [c for c in comp_files if c != "__root__" and c not in shared_comps]
+    if subdir_backbones:
+        comp_files.pop("__root__", None)
+        backbone_comps = subdir_backbones
+    else:
+        backbone_comps = [c for c in comp_files if c not in shared_comps]
+        if not backbone_comps:
+            backbone_comps = list(comp_files.keys())
+
+    # 统计每个组件目录内按变体标签拆分的文件集合
+    comp_by_tag = {}
+    for comp, flist in comp_files.items():
+        tagged = {}
+        untagged = []
+        for wf in flist:
+            vtag = _detect_variant_tag(wf["path"])
+            if vtag:
+                tagged.setdefault(vtag, []).append(wf)
+            else:
+                untagged.append(wf)
+        comp_by_tag[comp] = (tagged, untagged)
+
+    backbone_explicit_tags = set()
+    backbone_has_untagged = False
+    for comp in backbone_comps:
+        tagged, untagged = comp_by_tag[comp]
+        backbone_explicit_tags.update(tagged.keys())
+        if untagged:
+            backbone_has_untagged = True
+
+    is_multi_variant = (len(backbone_explicit_tags) >= 2) or (
+        len(backbone_explicit_tags) >= 1 and backbone_has_untagged
+    )
+    variant_groups = {}
+    if is_multi_variant:
+        untagged_key = "bf16" if "bf16" not in backbone_explicit_tags else "default"
+        all_vkeys = set(backbone_explicit_tags)
+        if backbone_has_untagged:
+            all_vkeys.add(untagged_key)
+
+        for vkey in all_vkeys:
+            chosen = []
+            has_backbone = False
+            for comp in comp_files:
+                tagged, untagged = comp_by_tag[comp]
+                is_backbone = comp in backbone_comps
+                if vkey == untagged_key and untagged:
+                    picked = untagged
+                elif vkey in tagged:
+                    picked = tagged[vkey]
+                elif untagged:
+                    picked = untagged
+                elif not is_backbone:
+                    # 公用组件无精确匹配且无无后缀文件时，仅择一套基座精度（优先 bf16/fp16）避免双倍计重
+                    picked = None
+                    for pref in ("bf16", "fp16", "fp8", "fp32"):
+                        if pref in tagged:
+                            picked = tagged[pref]
+                            break
+                    if picked is None and tagged:
+                        picked = next(iter(tagged.values()))
+                else:
+                    picked = None
+                if picked:
+                    chosen.extend(picked)
+                    if is_backbone:
+                        has_backbone = True
+            if has_backbone and chosen:
+                variant_groups[vkey] = chosen
+        base_files = config_files
+    else:
+        # 单一标准 Diffusers 仓：若某些公用目录同时含无后缀与显式 fp16/bf16（如官方 SDXL），按单套去重
+        only_key = next(iter(backbone_explicit_tags)) if len(backbone_explicit_tags) == 1 else "default"
+        chosen = []
+        for comp in comp_files:
+            tagged, untagged = comp_by_tag[comp]
+            if only_key != "default" and only_key in tagged:
+                chosen.extend(tagged[only_key])
+            elif untagged:
+                chosen.extend(untagged)
+            elif tagged:
+                picked = None
+                for pref in ("bf16", "fp16", "fp8", "fp32"):
+                    if pref in tagged:
+                        picked = tagged[pref]
+                        break
+                chosen.extend(picked if picked is not None else next(iter(tagged.values())))
+        variant_groups = {only_key: chosen or weight_files}
+        base_files = config_files
+
+    mod_meta = get_modality_meta(modality)
+    is_auth_required = bool(meta.get("gated") or meta.get("private"))
+    variant_order = {
+        "fp4-distilled": 0, "fp4": 1, "int4-distilled": 2, "int4": 3,
+        "fp8-distilled": 4, "fp8": 5, "int8-distilled": 6, "int8": 7,
+        "distilled": 8, "fp16": 9, "bf16": 10, "default": 11, "fp32": 12,
+    }
+
+    entries = []
+    for vkey in sorted(variant_groups.keys(), key=lambda k: (variant_order.get(k, 99), k)):
+        v_weights = variant_groups[vkey]
+        # 避免同路径重复累加
+        seen_paths = {}
+        for f in base_files + v_weights:
+            seen_paths[f["path"]] = f["size"]
+        variant_bytes = sum(seen_paths.values())
+        if variant_bytes <= 0:
+            continue
+
+        slug = slugify_repo_variant(repo, vkey)
+        asset_name = f"{slug}.diffusers"
+        if not validate_safe_basename(asset_name):
+            asset_name = f"{slugify_repo_variant(repo)}.diffusers"
+        allow_patterns = _build_diffusers_allow_patterns(list(seen_paths.keys()))
+
+        # 以 (repo, asset_name) 写入权威缓存（含门控标记），防客户端伪造变体大小或清令牌后绕过门控
+        _put_cached_hf_asset_meta(repo, asset_name, variant_bytes, "", requires_hf_token=is_auth_required)
+
+        engine = "vllm-omni"
+        min_vram = estimate_min_vram_gb(variant_bytes, "diffusers", modality=modality, engine=engine)
+        compat = get_compatible_gpus(engine, min_vram)
+        asset = {
+            "role": "diffusers_repo",
+            "name": asset_name,
+            "remote_path": "model_index.json",
+            "size": variant_bytes,
+            "sha256": "",
+            "repo": repo,
+            "allow_patterns": allow_patterns,
+        }
+        d_status, d_entry = check_asset_drive_status(asset, drive_map)
+        drive_label = {
+            "hit": "Drive 已缓存 · 秒级复用",
+            "size_mismatch": "Drive 同名文件大小不一致 · 将重下修复",
+            "miss": "Drive 未缓存 · 首次从 HF 下载",
+        }[d_status]
+
+        # 列表阶段仅记录模型固有精度/量化参数；vae_tiling 与 cpu_offload 统一交由 build_deploy_spec 按目标 GPU 显存自适应下发
+        engine_args = {
+            "precision_variant": vkey,
+        }
+        if "fp8" in vkey:
+            engine_args["quantization"] = "fp8"
+        elif "fp4" in vkey:
+            engine_args["quantization"] = "fp4"
+        elif "int8" in vkey:
+            engine_args["quantization"] = "int8"
+        elif "int4" in vkey:
+            engine_args["quantization"] = "int4"
+
+        if not compat:
+            usable = False
+            unusable_reason = f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
+        else:
+            usable = True
+            unusable_reason = ""
+
+        vlabel = _variant_display_label(vkey)
+        entries.append({
+            "id": f"hf-{slugify_repo_variant(repo)}-{vkey}",
+            "name": f"{repo.split('/')[-1]} · {vlabel}",
+            "model_id": slug,
+            "source": "hf",
+            "repo": repo,
+            "file": asset_name,
+            "remote_path": "model_index.json",
+            "format": "diffusers",
+            "engine": engine,
+            "modality": mod_meta["id"],
+            "modality_icon": mod_meta["icon"],
+            "modality_label": mod_meta["label"],
+            "modality_short": mod_meta["short"],
+            "variant": vkey,
+            "variant_label": vlabel,
+            "variant_file_count": len(seen_paths),
+            "size_bytes": variant_bytes,
+            "size_gb": format_size_gb(variant_bytes),
+            "min_vram_gb": min_vram,
+            "compatible_gpus": compat,
+            "usable": usable,
+            "unusable_reason": unusable_reason,
+            "drive_status": d_status,
+            "drive_label": drive_label,
+            "drive_size": int(d_entry.get("size") or 0) if d_entry else 0,
+            "sharded": False,
+            "hf_auth_required": is_auth_required,
+            "engine_args": engine_args,
+            "assets": [asset],
+            "max_context": 32768,
+        })
+    return entries
+
+
+def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
+    """评估单条 HF 搜索仓库记录的模态、陷阱类型、可用性与推荐引擎。"""
+    repo_id = str(repo.get("id") or repo.get("modelId") or "").strip()
+    if not repo_id or not HF_REPO_RE.match(repo_id):
+        return None
+    is_gated = bool(repo.get("gated"))
+    is_private = bool(repo.get("private"))
+    has_token = bool(str(hf_token or "").strip())
+    siblings = repo.get("siblings") or []
+    sibling_paths = _extract_sibling_paths(repo, siblings)
+    modality = classify_hf_modality(repo, siblings=sibling_paths)
+    mod_meta = get_modality_meta(modality)
+    has_model_index = any(Path(p).name == "model_index.json" for p in sibling_paths)
+    lora_trap = is_lora_repo(repo, sibling_paths)
+
+    gguf_files = []
+    single_gguf_files = []
+    ninfer_files = []
+    safetensors_files = []
+    standalone_safetensors = []
+    standalone_image_gguf = []
+
+    for rname in sibling_paths:
+        f_fmt = detect_model_format(rname)
+        if not f_fmt:
+            continue
+        base_name = Path(rname).name
+        if "mmproj" in base_name.lower():
+            continue
+        if f_fmt == "gguf":
+            gguf_files.append(rname)
+            if not is_sharded_gguf(base_name):
+                single_gguf_files.append(rname)
+                if modality == "image" and _is_standalone_sd_checkpoint(repo_id, base_name, modality):
+                    standalone_image_gguf.append(rname)
+        elif f_fmt == "ninfer":
+            ninfer_files.append(rname)
+        elif f_fmt == "safetensors":
+            safetensors_files.append(rname)
+            if modality == "image" and _is_standalone_sd_checkpoint(repo_id, base_name, modality):
+                standalone_safetensors.append(rname)
+
+    has_diffusers = has_model_index and modality in ("image", "video")
+    has_companion = _repo_has_companion_encoders_and_vae(sibling_paths) if modality == "image" else False
+
+    # 收集此仓库所有相关候选格式与文件计数（受 fmt 过滤约束）
+    detected_formats = set()
+    usable_formats = set()
+    matched_file_names = []
+    usable_file_count = 0
+
+    if has_diffusers and fmt in ("all", "diffusers"):
+        detected_formats.add("diffusers")
+        usable_formats.add("diffusers")
+        usable_file_count += 1
+        matched_file_names.append("model_index.json")
+
+    if ninfer_files and fmt in ("all", "ninfer"):
+        detected_formats.add("ninfer")
+        usable_formats.add("ninfer")
+        usable_file_count += len(ninfer_files)
+        matched_file_names.extend(ninfer_files)
+
+    if gguf_files and fmt in ("all", "gguf"):
+        detected_formats.add("gguf")
+        matched_file_names.extend(gguf_files)
+        if modality in ("image", "video"):
+            # 生图 GGUF 需完整单文件或仓内自带伴生组件；视频无 model_index.json 的 GGUF 暂不可一键跑
+            if modality == "image" and (standalone_image_gguf or (single_gguf_files and has_companion)):
+                usable_formats.add("gguf")
+                usable_file_count += len(standalone_image_gguf) if standalone_image_gguf else len(single_gguf_files)
+        elif single_gguf_files:
+            usable_formats.add("gguf")
+            usable_file_count += len(single_gguf_files)
+
+    if safetensors_files and not has_diffusers and fmt in ("all", "safetensors"):
+        if standalone_safetensors:
+            detected_formats.add("safetensors")
+            usable_formats.add("safetensors")
+            usable_file_count += len(standalone_safetensors)
+            matched_file_names.extend(standalone_safetensors)
+
+    # 推荐引擎
+    rec_engine = ""
+    if "diffusers" in usable_formats or has_diffusers:
+        rec_engine = "vllm-omni"
+    elif "ninfer" in usable_formats:
+        rec_engine = infer_engine("ninfer", ninfer_files[0]) if ninfer_files else "ninfer-all"
+    elif "safetensors" in usable_formats:
+        rec_engine = "sd.cpp"
+    elif "gguf" in usable_formats:
+        rec_engine = "sd.cpp" if modality == "image" else "llama.cpp"
+
+    drive_hits = sum(1 for rname in matched_file_names if Path(rname).name in drive_map)
+
+    trap_type = ""
+    requires_hf_token = bool(is_gated or is_private)
+
+    if (is_gated or is_private) and not has_token:
+        blocked = True
+        usable = False
+        trap_type = "gated"
+        reason = "受限/门控模型：可在账号与云盘配置可选 HF_TOKEN 并同意协议后解锁"
+    elif lora_trap:
+        blocked = True
+        usable = False
+        trap_type = "lora"
+        reason = "检测到为 LoRA 补丁权重，无法单独部署"
+    elif has_diffusers and fmt in ("all", "diffusers"):
+        blocked = False
+        usable = True
+        reason = ""
+    elif modality in ("image", "video") and gguf_files and not has_diffusers and "gguf" not in usable_formats:
+        blocked = True
+        usable = False
+        trap_type = "incomplete_diffusion"
+        if modality == "video":
+            reason = "缺少配套文本编码器/VAE 组件（视频模型需官方 Diffusers 仓库以 vLLM-Omni 运行）"
+        else:
+            reason = "缺少配套文本编码器/VAE 组件，暂无法单独使用 sd.cpp 一键部署"
+    elif not detected_formats:
+        blocked = True
+        usable = False
+        if fmt == "diffusers":
+            reason = "未包含 model_index.json，非官方 Diffusers 仓库"
+        elif fmt == "safetensors":
+            reason = "无独立可部署的生图单文件 .safetensors 权重"
+        else:
+            reason = "无 .gguf/.ninfer 权重（暂不支持原始 safetensors）"
+    elif usable_file_count <= 0:
+        blocked = True
+        usable = False
+        trap_type = "sharded"
+        reason = "仅含多分片权重，暂不支持单机直接加载"
+    else:
+        blocked = False
+        usable = True
+        reason = ""
+
+    return {
+        "repo": repo_id,
+        "downloads": int(repo.get("downloads") or 0),
+        "likes": int(repo.get("likes") or 0),
+        "gated": is_gated,
+        "private": is_private,
+        "requires_hf_token": requires_hf_token,
+        "hf_auth_required": requires_hf_token,
+        "modality": mod_meta["id"],
+        "modality_icon": mod_meta["icon"],
+        "modality_label": mod_meta["label"],
+        "modality_short": mod_meta["short"],
+        "engine": rec_engine,
+        "trap_type": trap_type,
+        "usable": usable,
+        "blocked": blocked,
+        "blocked_reason": reason,
+        "unusable_reason": reason,
+        "formats": sorted(detected_formats),
+        "file_count": len(matched_file_names),
+        "usable_file_count": usable_file_count,
+        "drive_hits": drive_hits,
+    }
+
+
+def search_hf_models(query, fmt="all", limit=15, drive_files_by_name=None, modality="all", hf_token=""):
+    """搜索 Hugging Face 仓库，支持三层模态分类筛选、陷阱仓过滤与可选 HF_TOKEN 门控解锁。"""
     q = (query or "").strip()
-    if not q:
-        return {"ok": True, "query": "", "items": [], "msg": "请输入模型关键词（如 Qwen、DeepSeek、ninfer、GGUF）"}
     fmt = (fmt or "all").lower()
-    if fmt not in ("all", "ninfer", "gguf"):
+    if fmt not in ("all", "ninfer", "gguf", "diffusers", "safetensors"):
         fmt = "all"
+    modality_filter = (modality or "all").strip().lower()
+    if modality_filter not in VALID_MODALITIES:
+        modality_filter = "all"
     limit = max(1, min(30, int(limit or 15)))
     drive_map = drive_files_by_name or {}
+    token = str(hf_token or "").strip()
 
-    fetch_limit = min(40, max(limit * 2, 20))
-    params = urllib.parse.urlencode({
-        "search": q,
+    if not q and modality_filter == "all":
+        return {"ok": True, "query": "", "modality": modality_filter, "items": [], "msg": "请输入模型关键词（如 Qwen、FLUX、Wan、GGUF）或直接选择模态筛选"}
+
+    fetch_limit = min(50, max(limit * 2, 24))
+    query_params = {
         "limit": str(fetch_limit),
         "sort": "downloads",
         "direction": "-1",
         "full": "true",
-    })
-    url = f"{HF_API_BASE}/api/models?{params}"
+    }
+    if q:
+        query_params["search"] = q
+    elif modality_filter in _MODALITY_PIPELINE_TAGS:
+        query_params["pipeline_tag"] = _MODALITY_PIPELINE_TAGS[modality_filter]
+
+    url = f"{HF_API_BASE}/api/models?{urllib.parse.urlencode(query_params)}"
     try:
-        raw_items = _hf_get_json(url, timeout=14)
+        raw_items = _call_hf_get_json(url, timeout=14, hf_token=token)
     except urllib.error.HTTPError as exc:
-        return {"ok": False, "query": q, "items": [], "msg": f"Hugging Face 搜索接口返回 HTTP {exc.code}"}
+        if exc.code == 401 and token:
+            return {"ok": False, "query": q, "modality": modality_filter, "http_status": 401, "items": [], "msg": "HF_TOKEN 无效或已过期（HTTP 401），请检查令牌配置"}
+        if exc.code == 403 and token:
+            return {"ok": False, "query": q, "modality": modality_filter, "http_status": 403, "items": [], "msg": "Hugging Face 拒绝访问（HTTP 403），请确认令牌权限"}
+        return {"ok": False, "query": q, "modality": modality_filter, "http_status": exc.code, "items": [], "msg": f"Hugging Face 搜索接口返回 HTTP {exc.code}"}
     except Exception as exc:
-        return {"ok": False, "query": q, "items": [], "msg": f"连接 Hugging Face 失败（{type(exc).__name__}）"}
+        err_msg = redact_hf_token(str(exc), token)
+        return {"ok": False, "query": q, "modality": modality_filter, "items": [], "msg": f"连接 Hugging Face 失败（{type(exc).__name__}：{err_msg[:80]}）"}
 
     if not isinstance(raw_items, list):
-        return {"ok": False, "query": q, "items": [], "msg": "Hugging Face 返回格式异常"}
+        return {"ok": False, "query": q, "modality": modality_filter, "items": [], "msg": "Hugging Face 返回格式异常"}
 
-    usable_results = []
-    unusable_results = []
-    for repo in raw_items:
-        if not isinstance(repo, dict):
-            continue
-        repo_id = str(repo.get("id") or repo.get("modelId") or "").strip()
-        if not repo_id or not HF_REPO_RE.match(repo_id):
-            continue
-        is_gated = bool(repo.get("gated"))
-        is_private = bool(repo.get("private"))
-        siblings = repo.get("siblings") or []
-        weight_files = []
-        single_weight_files = []
-        for s in siblings:
-            if not isinstance(s, dict):
+    def _collect(repos_list):
+        usable_list = []
+        unusable_list = []
+        seen_ids = set()
+        for repo in repos_list:
+            if not isinstance(repo, dict):
                 continue
-            rname = str(s.get("rfilename") or "").strip()
-            f_fmt = detect_model_format(rname)
-            if not f_fmt:
+            item = _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=token)
+            if not item or item["repo"] in seen_ids:
                 continue
-            if fmt != "all" and f_fmt != fmt:
+            seen_ids.add(item["repo"])
+            if modality_filter != "all" and item["modality"] != modality_filter:
                 continue
-            if "mmproj" in rname.lower():
-                continue
-            weight_files.append((rname, f_fmt))
-            if not is_sharded_gguf(Path(rname).name):
-                single_weight_files.append((rname, f_fmt))
+            if item["usable"]:
+                usable_list.append(item)
+            else:
+                unusable_list.append(item)
+        return usable_list, unusable_list
 
-        formats = sorted({f_fmt for _, f_fmt in weight_files})
-        drive_hits = sum(1 for rname, _ in weight_files if Path(rname).name in drive_map)
+    usable_results, unusable_results = _collect(raw_items)
 
-        if is_gated or is_private:
-            blocked = True
-            usable = False
-            reason = "受限/门控模型，暂不支持（需登录或同意协议）"
-        elif not weight_files:
-            blocked = True
-            usable = False
-            reason = "无 .gguf/.ninfer 权重（暂不支持原始 safetensors）"
-        elif not single_weight_files:
-            blocked = True
-            usable = False
-            reason = "仅含多分片权重，暂不支持单机直接加载"
-        else:
-            blocked = False
-            usable = True
-            reason = ""
-
-        item = {
-            "repo": repo_id,
-            "downloads": int(repo.get("downloads") or 0),
-            "likes": int(repo.get("likes") or 0),
-            "gated": is_gated,
-            "private": is_private,
-            "usable": usable,
-            "blocked": blocked,
-            "blocked_reason": reason,
-            "unusable_reason": reason,
-            "formats": formats,
-            "file_count": len(weight_files),
-            "usable_file_count": len(single_weight_files),
-            "drive_hits": drive_hits,
-        }
-        if usable:
-            usable_results.append(item)
-        else:
-            unusable_results.append(item)
+    # 若带关键词 + 模态过滤首轮零命中，且该模态有对应 HF pipeline_tag，再做一次定向 pipeline_tag 兜底补查
+    if q and modality_filter in _MODALITY_PIPELINE_TAGS and not usable_results and not unusable_results:
+        fallback_params = dict(query_params)
+        fallback_params["pipeline_tag"] = _MODALITY_PIPELINE_TAGS[modality_filter]
+        fallback_url = f"{HF_API_BASE}/api/models?{urllib.parse.urlencode(fallback_params)}"
+        try:
+            extra_items = _call_hf_get_json(fallback_url, timeout=14, hf_token=token)
+            if isinstance(extra_items, list):
+                usable_results, unusable_results = _collect(extra_items)
+        except Exception:
+            pass
 
     usable_results.sort(key=lambda x: (0 if x["drive_hits"] > 0 else 1, -x["downloads"]))
-    unusable_results.sort(key=lambda x: (0 if x["repo"].lower() == q.lower() else 1, -x["downloads"]))
+    unusable_results.sort(key=lambda x: (0 if (q and x["repo"].lower() == q.lower()) else 1, -x["downloads"]))
     # 可用仓库优先排在前面，并保留适量不可用仓库（置灰标明不可用原因）方便用户明确辨识
     max_unusable = min(5, max(0, limit - len(usable_results))) if usable_results else min(limit, len(unusable_results))
     if usable_results and len(usable_results) >= limit and unusable_results:
-        # 即使可用数已满，若存在精确匹配或热门不可用仓库也保留最多 2 个放末尾对照
         results = usable_results[: max(1, limit - 2)] + unusable_results[:2]
     else:
         results = usable_results[:limit] + unusable_results[:max_unusable]
 
     usable_cnt = sum(1 for r in results if r["usable"])
     unusable_cnt = len(results) - usable_cnt
+    mod_hint = f"（{MODALITY_META[modality_filter]['label']}）" if modality_filter != "all" else ""
     if usable_cnt and unusable_cnt:
-        msg = f"找到 {usable_cnt} 个可用仓库，{unusable_cnt} 个不可用仓库已置灰禁选"
+        msg = f"找到 {usable_cnt} 个可用仓库{mod_hint}，{unusable_cnt} 个不可用仓库已置灰禁选"
     elif usable_cnt:
-        msg = f"找到 {usable_cnt} 个可用公开仓库"
+        msg = f"找到 {usable_cnt} 个可用仓库{mod_hint}"
     elif unusable_cnt:
-        msg = f"找到 {unusable_cnt} 个仓库但均不可用（已置灰标明原因，建议加 GGUF 关键词重试）"
+        msg = f"找到 {unusable_cnt} 个仓库{mod_hint}但均不可用（已置灰标明原因）"
     else:
-        msg = "未找到匹配的 Hugging Face 模型仓库"
-    return {"ok": True, "query": q, "items": results, "msg": msg}
+        msg = f"未找到匹配的 Hugging Face 模型仓库{mod_hint}"
+    return {"ok": True, "query": q, "modality": modality_filter, "items": results, "msg": msg}
 
 
-def list_hf_model_files(repo_id, drive_files_by_name=None):
-    """展开指定 HF 仓库的 .ninfer / .gguf 文件，计算精确体积、所需显存、兼容机型与 Drive 复用态。"""
+def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
+    """展开指定 HF 仓库的可部署权重（支持 LLM GGUF/NInfer、Diffusers 多精度变体聚合与 sd.cpp 单文件）。"""
     repo = (repo_id or "").strip()
     if not HF_REPO_RE.match(repo):
         return {"ok": False, "repo": repo, "files": [], "msg": "仓库名格式无效（应为 owner/repo）"}
 
     drive_map = drive_files_by_name or {}
-    try:
-        meta = _hf_get_json(f"{HF_API_BASE}/api/models/{repo}", timeout=12)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return {"ok": False, "repo": repo, "gated": True, "files": [], "msg": "受限/门控或私有仓库，首期仅支持公开免登录模型"}
-        if exc.code == 404:
-            return {"ok": False, "repo": repo, "files": [], "msg": f"未找到 Hugging Face 仓库：{repo}"}
-        return {"ok": False, "repo": repo, "files": [], "msg": f"读取仓库信息失败（HTTP {exc.code}）"}
-    except Exception as exc:
-        return {"ok": False, "repo": repo, "files": [], "msg": f"连接 Hugging Face 失败（{type(exc).__name__}）"}
+    token = str(hf_token or "").strip()
 
-    if bool(meta.get("gated")) or bool(meta.get("private")):
+    def _http_err_resp(code, default_prefix):
+        if code == 401:
+            if token:
+                return {
+                    "ok": False,
+                    "repo": repo,
+                    "gated": True,
+                    "requires_hf_token": True,
+                    "http_status": 401,
+                    "auth_error": "invalid_token",
+                    "files": [],
+                    "msg": "HF_TOKEN 无效或已过期（HTTP 401），请检查并更新 Hugging Face 令牌",
+                }
+            return {
+                "ok": False,
+                "repo": repo,
+                "gated": True,
+                "requires_hf_token": True,
+                "http_status": 401,
+                "files": [],
+                "msg": "受限/门控或私有仓库（HTTP 401）：可在账号与云盘配置可选 HF_TOKEN 后解锁",
+            }
+        if code == 403:
+            if token:
+                return {
+                    "ok": False,
+                    "repo": repo,
+                    "gated": True,
+                    "requires_hf_token": True,
+                    "http_status": 403,
+                    "auth_error": "license_required",
+                    "files": [],
+                    "msg": "当前 HF_TOKEN 尚未获得该模型访问权限（HTTP 403），请先在 Hugging Face 网页同意模型许可协议后重试",
+                }
+            return {
+                "ok": False,
+                "repo": repo,
+                "gated": True,
+                "requires_hf_token": True,
+                "http_status": 403,
+                "files": [],
+                "msg": "受限/门控模型（HTTP 403）：可在账号与云盘配置可选 HF_TOKEN 并同意协议后解锁",
+            }
+        if code == 404:
+            return {"ok": False, "repo": repo, "http_status": 404, "files": [], "msg": f"未找到 Hugging Face 仓库：{repo}"}
+        return {"ok": False, "repo": repo, "http_status": code, "files": [], "msg": f"{default_prefix}（HTTP {code}）"}
+
+    try:
+        meta = _call_hf_get_json(f"{HF_API_BASE}/api/models/{repo}", timeout=12, hf_token=token)
+    except urllib.error.HTTPError as exc:
+        return _http_err_resp(exc.code, "读取仓库信息失败")
+    except Exception as exc:
+        safe_err = redact_hf_token(str(exc), token)
+        return {"ok": False, "repo": repo, "files": [], "msg": f"连接 Hugging Face 失败（{type(exc).__name__}：{safe_err[:80]}）"}
+
+    is_gated = bool(meta.get("gated"))
+    is_private = bool(meta.get("private"))
+    if (is_gated or is_private) and not token:
         return {
             "ok": False,
             "repo": repo,
             "gated": True,
+            "requires_hf_token": True,
             "files": [],
-            "msg": "该仓库为受限/门控模型（需同意协议或登录），首期暂不支持",
+            "msg": "该仓库为受限/门控模型：可在账号与云盘配置可选 HF_TOKEN 并同意协议后解锁",
         }
 
     try:
-        tree = _hf_get_json(f"{HF_API_BASE}/api/models/{repo}/tree/main?recursive=true", timeout=15)
+        tree = _call_hf_get_json(f"{HF_API_BASE}/api/models/{repo}/tree/main?recursive=true", timeout=15, hf_token=token)
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return {"ok": False, "repo": repo, "gated": True, "files": [], "msg": "该仓库受访问限制，首期仅支持公开免登录模型"}
-        return {"ok": False, "repo": repo, "files": [], "msg": f"读取仓库文件列表失败（HTTP {exc.code}）"}
+        return _http_err_resp(exc.code, "读取仓库文件列表失败")
     except Exception as exc:
-        return {"ok": False, "repo": repo, "files": [], "msg": f"读取仓库文件列表失败（{type(exc).__name__}）"}
+        safe_err = redact_hf_token(str(exc), token)
+        return {"ok": False, "repo": repo, "files": [], "msg": f"读取仓库文件列表失败（{type(exc).__name__}：{safe_err[:80]}）"}
 
     if not isinstance(tree, list):
         return {"ok": False, "repo": repo, "files": [], "msg": "仓库文件树返回格式异常"}
 
+    tree_paths = [
+        str(node.get("path") or "").strip()
+        for node in tree
+        if isinstance(node, dict) and node.get("type") == "file" and node.get("path")
+    ]
+    modality = classify_hf_modality(meta, siblings=tree_paths)
+    mod_meta = get_modality_meta(modality)
+    has_model_index = any(Path(p).name == "model_index.json" for p in tree_paths)
+
+    # 1. 拦截纯 LoRA 补丁仓
+    if is_lora_repo(meta, tree_paths):
+        return {
+            "ok": True,
+            "repo": repo,
+            "gated": is_gated,
+            "requires_hf_token": bool(is_gated or is_private),
+            "modality": mod_meta["id"],
+            "modality_icon": mod_meta["icon"],
+            "modality_label": mod_meta["label"],
+            "modality_short": mod_meta["short"],
+            "trap_type": "lora",
+            "files": [],
+            "msg": "检测到为 LoRA 补丁权重，无法单独部署",
+        }
+
     entries = []
+    # 2. 官方 Diffusers 图片/视频仓：按精度变体聚合为独立 vllm-omni 条目
+    if has_model_index and modality in ("image", "video"):
+        entries.extend(_build_diffusers_variant_entries(repo, meta, tree, modality, drive_map))
+
+    # 3. 保留原有 .gguf / .ninfer 展开逻辑，同时支持无 model_index.json 的单文件生图 .safetensors / sd.cpp .gguf
+    has_companion = _repo_has_companion_encoders_and_vae(tree_paths) if modality == "image" else False
     for node in tree:
         if not isinstance(node, dict) or node.get("type") != "file":
             continue
@@ -1266,6 +2419,15 @@ def list_hf_model_files(repo_id, drive_files_by_name=None):
         fmt = detect_model_format(fname)
         if not fmt or "mmproj" in fname.lower():
             continue
+        # Diffusers 仓已由变体聚合处理，不重复列出其中零散 safetensors
+        if fmt == "safetensors":
+            if has_model_index or modality != "image":
+                continue
+            if not _is_standalone_sd_checkpoint(repo, fname, modality):
+                continue
+        if fmt == "diffusers":
+            continue
+
         lfs = node.get("lfs") if isinstance(node.get("lfs"), dict) else {}
         size = int(lfs.get("size") or node.get("size") or 0)
         if size <= 0:
@@ -1274,11 +2436,18 @@ def list_hf_model_files(repo_id, drive_files_by_name=None):
         if not re.fullmatch(r"[0-9a-f]{64}", sha256):
             sha256 = ""
 
-        _put_cached_hf_asset_meta(repo, rpath, size, sha256)
+        _put_cached_hf_asset_meta(repo, rpath, size, sha256, requires_hf_token=bool(is_gated or is_private))
 
-        is_sharded = is_sharded_gguf(fname)
-        engine = infer_engine(fmt, fname)
-        min_vram = estimate_min_vram_gb(size, fmt)
+        is_sharded = is_sharded_gguf(fname) or is_sharded_safetensors(fname)
+        incomplete_diffusion_reason = ""
+        if fmt == "gguf" and modality in ("image", "video") and not has_model_index:
+            if modality == "video":
+                incomplete_diffusion_reason = "缺少配套文本编码器/VAE 组件（视频模型需官方 Diffusers 仓库以 vLLM-Omni 运行）"
+            elif not _is_standalone_sd_checkpoint(repo, fname, modality) and not has_companion:
+                incomplete_diffusion_reason = "缺少配套文本编码器/VAE 组件，暂无法单独使用 sd.cpp 一键部署"
+
+        engine = infer_engine(fmt, fname, modality=modality)
+        min_vram = estimate_min_vram_gb(size, fmt, modality=modality, engine=engine)
         compat = get_compatible_gpus(engine, min_vram)
         asset = {
             "role": "model",
@@ -1298,6 +2467,9 @@ def list_hf_model_files(repo_id, drive_files_by_name=None):
         if is_sharded:
             usable = False
             unusable_reason = "多分片权重，暂不支持单机直接加载"
+        elif incomplete_diffusion_reason:
+            usable = False
+            unusable_reason = incomplete_diffusion_reason
         elif not compat:
             usable = False
             unusable_reason = f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
@@ -1315,6 +2487,10 @@ def list_hf_model_files(repo_id, drive_files_by_name=None):
             "remote_path": rpath,
             "format": fmt,
             "engine": engine,
+            "modality": mod_meta["id"],
+            "modality_icon": mod_meta["icon"],
+            "modality_label": mod_meta["label"],
+            "modality_short": mod_meta["short"],
             "size_bytes": size,
             "size_gb": format_size_gb(size),
             "min_vram_gb": min_vram,
@@ -1325,28 +2501,42 @@ def list_hf_model_files(repo_id, drive_files_by_name=None):
             "drive_label": drive_label,
             "drive_size": int(d_entry.get("size") or 0) if d_entry else 0,
             "sharded": is_sharded,
+            "hf_auth_required": bool(is_gated or is_private),
             "assets": [asset],
-            "max_context": 32768 if fmt == "gguf" else 262144,
+            "max_context": 32768 if fmt in ("gguf", "safetensors") else 262144,
         })
 
     entries.sort(key=lambda x: (0 if x["usable"] else 1, 0 if x["drive_status"] == "hit" else 1, x["size_bytes"]))
     usable_f = sum(1 for x in entries if x["usable"])
     unusable_f = len(entries) - usable_f
-    msg = (
-        f"共 {usable_f} 个可用权重" + (f"（另有 {unusable_f} 个不可用已置灰）" if unusable_f else "")
-        if entries
-        else "该仓库未包含 .ninfer 或 .gguf 文件（暂不支持原始 safetensors）"
-    )
-    return {"ok": True, "repo": repo, "gated": False, "files": entries, "msg": msg}
+    if entries:
+        msg = f"共 {usable_f} 个可用权重" + (f"（另有 {unusable_f} 个不可用已置灰）" if unusable_f else "")
+    elif modality in ("image", "video"):
+        msg = "该仓库缺少可独立部署的 Diffusers 变体或单文件生图权重"
+    else:
+        msg = "该仓库未包含 .ninfer 或 .gguf 文件（暂不支持原始 safetensors）"
+    return {
+        "ok": True,
+        "repo": repo,
+        "gated": is_gated,
+        "requires_hf_token": bool(is_gated or is_private),
+        "modality": mod_meta["id"],
+        "modality_icon": mod_meta["icon"],
+        "modality_label": mod_meta["label"],
+        "modality_short": mod_meta["short"],
+        "files": entries,
+        "msg": msg,
+    }
 
 
-def evaluate_strict_match(selected_model, gpu_pool, drive_files_by_name=None, strict=False, verify_remote_hf=False):
+def evaluate_strict_match(selected_model, gpu_pool, drive_files_by_name=None, strict=False, verify_remote_hf=False, hf_token=""):
     """严格不降级匹配引擎：校验当前首选模型与已勾选机型池的逐项兼容性。"""
     model = normalize_selected_model(
         selected_model,
         drive_files_by_name,
         strict=strict,
         verify_remote_hf=verify_remote_hf,
+        hf_token=hf_token,
     )
     pool = [g for g in (gpu_pool or []) if g in GPU_BY_ID]
     seen = set()
@@ -1405,7 +2595,7 @@ def evaluate_strict_match(selected_model, gpu_pool, drive_files_by_name=None, st
             if engine == "ninfer":
                 reason = "引擎不兼容：该权重为 G4 专用 NInfer，仅支持 G4"
             else:
-                reason = f"引擎不兼容：{gpu['short']} 仅支持 .gguf（llama.cpp），不支持 .{model['format']}"
+                reason = f"引擎不兼容：{gpu['short']} 不支持引擎 {engine}（.{model['format']}）"
         elif not vram_ok:
             reason = f"显存不足：模型需 ≥ {min_vram} GB，{gpu['short']} 仅 {vram} GB（严格模式不降级）"
         else:
@@ -1477,7 +2667,12 @@ def recommend_models_for_gpus(gpu_pool, available_models):
 
 
 def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
-    """为即将部署的指定 GPU 实例生成标准化 deploy-spec.json 内容。"""
+    """为即将部署的指定 GPU 实例生成标准化 deploy-spec.json 内容。
+
+    - 原有 LLM 引擎（ninfer / ninfer-all / llama.cpp）保持 schema_version=1 向后兼容；
+    - 媒体引擎（sd.cpp / vllm-omni）输出 schema_version=2，携带 modality / engine_args / hf_auth_required，
+      且严禁包含任何明文 HF_TOKEN。
+    """
     gpu = GPU_BY_ID.get(gpu_id)
     if not gpu:
         raise ValueError(f"未知机型：{gpu_id}")
@@ -1486,7 +2681,8 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
     if not match["valid"]:
         raise ValueError("；".join(match["errors"]))
     drive_dir = sanitize_drive_models_dir((cfg or {}).get("driveModelsDir")) or _drive_models_dir()
-    return {
+
+    spec = {
         "schema_version": 1,
         "gpu_id": gpu_id,
         "gpu_label": gpu["label"],
@@ -1503,3 +2699,22 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
         "assets": model["assets"],
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }
+
+    if model.get("hf_auth_required"):
+        spec["hf_auth_required"] = True
+
+    if model["engine"] in MEDIA_ENGINES:
+        engine_args = dict(model.get("engine_args") or {})
+        if model["engine"] == "vllm-omni":
+            # 低显存机型自动启用 offload 与 VAE tiling 降低峰值显存
+            if gpu["vram_gb"] <= 24:
+                engine_args.setdefault("cpu_offload", True)
+                engine_args.setdefault("vae_tiling", True)
+            elif model.get("modality") == "video":
+                engine_args.setdefault("vae_tiling", True)
+        spec["schema_version"] = 2
+        spec["modality"] = model.get("modality") or "image"
+        spec["engine_args"] = engine_args
+        spec["hf_auth_required"] = bool(model.get("hf_auth_required"))
+
+    return spec

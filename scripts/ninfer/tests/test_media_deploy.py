@@ -1,0 +1,911 @@
+"""双引擎（sd.cpp + vLLM-Omni）配置渲染、缓存恢复、磁盘水位与守护脱敏单元测试（覆盖 S7–S11）。"""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+NINFER_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(NINFER_DIR))
+
+import render_unified_config as render_cfg
+import restore_cache as cache
+import supervise
+
+
+class RenderUnifiedConfigMediaTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base_env = {
+            "API_TOKEN": "sk-test-api-token-123456",
+            "HF_TOKEN": "hf_SecretTokenShouldNeverBeWritten99999",
+        }
+
+    def _run_cli(self, spec: dict, extra_env=None):
+        spec_path = self.root / "deploy-spec.json"
+        out_dir = self.root / "out"
+        spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("VPS_HOST", None)
+        env.pop("FRP_TOKEN", None)
+        env.update(self.base_env)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(
+            [sys.executable, str(NINFER_DIR / "render_unified_config.py"), str(spec_path), str(out_dir)],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        return proc, out_dir
+
+    def test_s7_render_sd_cpp_multi_role_and_permissions(self):
+        spec = {
+            "schema_version": 2,
+            "engine": "sd.cpp",
+            "modality": "image",
+            "model_id": "flux1-dev-q4",
+            "hf_auth_required": True,
+            "engine_args": {
+                "quantization": "Q4_K_S",
+                "cpu_offload": True,
+                "vae_tiling": True,
+                "diffusion_fa": True,
+                "steps": 20,
+            },
+            "assets": [
+                {"role": "diffusion_model", "name": "flux1-dev-Q4_K_S.gguf", "size": 6800000000},
+                {"role": "clip", "name": "clip_l.safetensors", "size": 246000000},
+                {"role": "t5", "name": "t5xxl_fp8_e4m3fn.safetensors", "size": 4890000000},
+                {"role": "vae", "name": "ae.safetensors", "size": 335000000},
+            ],
+        }
+        proc, out_dir = self._run_cli(spec)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sd_file = out_dir / "sd-server.json"
+        self.assertTrue(sd_file.is_file())
+        self.assertEqual(stat.S_IMODE(sd_file.stat().st_mode), 0o600)
+
+        raw_text = sd_file.read_text(encoding="utf-8")
+        self.assertNotIn("hf_SecretTokenShouldNeverBeWritten99999", raw_text)
+        self.assertNotIn("hf_token", raw_text.lower())
+
+        cfg = json.loads(raw_text)
+        self.assertEqual(cfg["diffusion_model_path"], "/content/models/flux1-dev-Q4_K_S.gguf")
+        self.assertEqual(cfg["clip_path"], "/content/models/clip_l.safetensors")
+        self.assertEqual(cfg["t5_path"], "/content/models/t5xxl_fp8_e4m3fn.safetensors")
+        self.assertEqual(cfg["vae_path"], "/content/models/ae.safetensors")
+        self.assertEqual(cfg["model_id"], "flux1-dev-q4")
+        self.assertEqual(cfg["modality"], "image")
+        self.assertEqual(cfg["host"], "127.0.0.1")
+        self.assertEqual(cfg["port"], 18080)
+        self.assertEqual(cfg["api_key"], "sk-test-api-token-123456")
+        self.assertTrue(cfg["engine_args"]["vae_tiling"])
+        self.assertTrue(cfg["engine_args"]["cpu_offload"])
+
+    def test_s7_render_sd_cpp_single_safetensors_model(self):
+        spec = {
+            "schema_version": 2,
+            "engine": "sd.cpp",
+            "modality": "image",
+            "model_id": "sdxl-turbo",
+            "assets": [
+                {"role": "model", "name": "sd_xl_turbo_1.0_fp16.safetensors", "size": 6900000000},
+            ],
+        }
+        proc, out_dir = self._run_cli(spec)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cfg = json.loads((out_dir / "sd-server.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["model_path"], "/content/models/sd_xl_turbo_1.0_fp16.safetensors")
+        self.assertEqual(cfg["diffusion_model_path"], "")
+
+    def test_s7_render_vllm_omni_and_permissions(self):
+        spec = {
+            "schema_version": 2,
+            "engine": "vllm-omni",
+            "modality": "video",
+            "model_id": "wan2-2-t2v-a14b",
+            "repo": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+            "hf_auth_required": True,
+            "engine_args": {
+                "precision_variant": "fp8",
+                "cpu_offload": True,
+                "vae_tiling": True,
+                "dtype": "bfloat16",
+                "gpu_memory_utilization": 0.9,
+            },
+            "assets": [
+                {
+                    "role": "diffusers_repo",
+                    "name": "wan2-2-t2v-a14b-fp8",
+                    "repo": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                    "size": 28000000000,
+                    "allow_patterns": ["model_index.json", "*.json", "*fp8*.safetensors"],
+                }
+            ],
+        }
+        proc, out_dir = self._run_cli(spec)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        omni_file = out_dir / "vllm-omni.json"
+        self.assertTrue(omni_file.is_file())
+        self.assertEqual(stat.S_IMODE(omni_file.stat().st_mode), 0o600)
+
+        raw_text = omni_file.read_text(encoding="utf-8")
+        self.assertNotIn("hf_SecretTokenShouldNeverBeWritten99999", raw_text)
+        self.assertNotIn("hf_token", raw_text.lower())
+
+        cfg = json.loads(raw_text)
+        self.assertEqual(cfg["model_dir"], "/content/models/wan2-2-t2v-a14b-fp8")
+        self.assertEqual(cfg["repo"], "Wan-AI/Wan2.2-T2V-A14B-Diffusers")
+        self.assertEqual(cfg["model_id"], "wan2-2-t2v-a14b")
+        self.assertEqual(cfg["modality"], "video")
+        self.assertEqual(cfg["host"], "127.0.0.1")
+        self.assertEqual(cfg["port"], 18080)
+        self.assertEqual(cfg["precision_variant"], "fp8")
+        self.assertTrue(cfg["cpu_offload"])
+        self.assertTrue(cfg["vae_tiling"])
+        self.assertEqual(cfg["allow_patterns"], ["model_index.json", "*.json", "*fp8*.safetensors"])
+
+    def test_s7_rejects_path_traversal_newlines_and_unknown_engine_args(self):
+        bad_cases = [
+            # sd.cpp 路径穿越
+            {
+                "engine": "sd.cpp",
+                "model_id": "bad-path",
+                "assets": [{"role": "model", "name": "../etc/passwd.safetensors"}],
+            },
+            # sd.cpp 非法扩展名
+            {
+                "engine": "sd.cpp",
+                "model_id": "bad-ext",
+                "assets": [{"role": "model", "name": "evil.sh"}],
+            },
+            # sd.cpp 未知 engine_args（含尝试塞入 hf_token）
+            {
+                "engine": "sd.cpp",
+                "model_id": "bad-arg",
+                "engine_args": {"hf_token": "hf_abc1234567890"},
+                "assets": [{"role": "model", "name": "ok.safetensors"}],
+            },
+            # sd.cpp 未知参数
+            {
+                "engine": "sd.cpp",
+                "model_id": "unknown-arg",
+                "engine_args": {"shell_exec": "id"},
+                "assets": [{"role": "model", "name": "ok.gguf"}],
+            },
+            # 换行注入 model_id
+            {
+                "engine": "sd.cpp",
+                "model_id": "bad\nmodel",
+                "assets": [{"role": "model", "name": "ok.gguf"}],
+            },
+            # 控制字符注入
+            {
+                "engine": "vllm-omni",
+                "model_id": "bad\x07omni",
+                "repo": "Wan-AI/Wan2.1",
+                "assets": [{"role": "diffusers_repo", "name": "wan21", "repo": "Wan-AI/Wan2.1"}],
+            },
+            # vllm-omni 路径穿越目录名
+            {
+                "engine": "vllm-omni",
+                "model_id": "bad-dir",
+                "assets": [{"role": "diffusers_repo", "name": "../escape", "repo": "Wan-AI/Wan2.1"}],
+            },
+            # vllm-omni 非法 allow_patterns
+            {
+                "engine": "vllm-omni",
+                "model_id": "bad-pat",
+                "assets": [
+                    {
+                        "role": "diffusers_repo",
+                        "name": "wan21",
+                        "repo": "Wan-AI/Wan2.1",
+                        "allow_patterns": ["../secret*.safetensors"],
+                    }
+                ],
+            },
+            # vllm-omni 未知 engine_args
+            {
+                "engine": "vllm-omni",
+                "model_id": "bad-omni-arg",
+                "engine_args": {"unknown_knob": True},
+                "assets": [{"role": "diffusers_repo", "name": "wan21", "repo": "Wan-AI/Wan2.1"}],
+            },
+            # 非法 modality
+            {
+                "engine": "vllm-omni",
+                "modality": "audio;rm -rf /",
+                "model_id": "bad-mod",
+                "assets": [{"role": "diffusers_repo", "name": "wan21", "repo": "Wan-AI/Wan2.1"}],
+            },
+        ]
+        for idx, spec in enumerate(bad_cases):
+            with self.subTest(case=idx, spec=spec):
+                proc, _ = self._run_cli(spec)
+                self.assertNotEqual(proc.returncode, 0, f"应拦截非法配置 case={idx}")
+
+    def test_v1_llm_specs_backward_compatible(self):
+        # 1. llama.cpp v1
+        llama_spec = {
+            "schema_version": 1,
+            "engine": "llama.cpp",
+            "model_id": "qwen3-14b-q4",
+            "max_context": 32768,
+            "assets": [{"role": "model", "name": "Qwen3-14B-Q4_K_M.gguf", "size": 9000000000}],
+        }
+        proc, out_dir = self._run_cli(llama_spec)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cfg = json.loads((out_dir / "llama-server.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["model_path"], "/content/models/Qwen3-14B-Q4_K_M.gguf")
+        self.assertEqual(cfg["ctx_size"], 32768)
+        self.assertEqual(stat.S_IMODE((out_dir / "llama-server.json").stat().st_mode), 0o600)
+
+        # 2. ninfer v1 + frpc
+        ninfer_spec = {
+            "schema_version": 1,
+            "engine": "ninfer",
+            "model_id": "qwen4-35b",
+            "max_context": 262144,
+            "assets": [{"role": "model", "name": "qwen4_allowA4.ninfer", "size": 34000000000}],
+        }
+        proc, out_dir = self._run_cli(
+            ninfer_spec,
+            extra_env={"VPS_HOST": "1.2.3.4", "FRP_TOKEN": "frp-secret", "NINFER_SESSION": "g4-ninfer"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        toml_text = (out_dir / "ninfer.local.toml").read_text(encoding="utf-8")
+        self.assertIn('path = "/content/models/qwen4_allowA4.ninfer"', toml_text)
+        self.assertIn('api_key = "sk-test-api-token-123456"', toml_text)
+        self.assertTrue((out_dir / "frpc.toml").is_file())
+
+        # 3. ninfer-all v1
+        a100_spec = {
+            "schema_version": 1,
+            "engine": "ninfer-all",
+            "model_id": "qwen4-a100",
+            "max_context": 131072,
+            "assets": [
+                {"role": "model", "name": "qwen4_iq3.ninfer", "size": 17000000000},
+                {"role": "ngram", "name": "qwen4_ngram.ninfer", "size": 40000000000},
+            ],
+        }
+        proc, out_dir = self._run_cli(a100_spec)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ini_text = (out_dir / "ninfer-a100.ini").read_text(encoding="utf-8")
+        self.assertIn("model = /content/models/qwen4_iq3.ninfer", ini_text)
+        self.assertIn("ngram-table = /content/models/qwen4_ngram.ninfer", ini_text)
+
+
+class DiskCheckAndHfTokenCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_s10_check_disk_space_for_spec_fail_fast_and_local_skip(self):
+        models_dir = self.root / "models"
+        models_dir.mkdir()
+        # 已存在于本地的资产不计入 missing_bytes
+        existing = models_dir / "ae.safetensors"
+        existing.write_bytes(b"12345")
+
+        spec = {
+            "schema_version": 2,
+            "engine": "sd.cpp",
+            "assets": [
+                {"role": "diffusion_model", "name": "flux1.gguf", "size": 10 * 1024**3},
+                {"role": "vae", "name": "ae.safetensors", "size": 5},
+            ],
+        }
+        # 默认 8 GiB 余量：需 10 + 8 = 18 GiB，给 15 GiB 应判定不足
+        res_fail = cache.check_disk_space_for_spec(spec, models_dir, free_bytes_override=15 * 1024**3)
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual(res_fail["missing_bytes"], 10 * 1024**3)
+        self.assertEqual(res_fail["headroom_bytes"], 8 * 1024**3)
+        self.assertEqual(res_fail["shortfall_bytes"], 3 * 1024**3)
+
+        # 给 18 GiB 刚好通过
+        res_ok = cache.check_disk_space_for_spec(spec, models_dir, free_bytes_override=18 * 1024**3)
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["shortfall_bytes"], 0)
+
+        # 环境变量 DEPLOY_DISK_HEADROOM_BYTES 覆写余量
+        with patch.dict(os.environ, {"DEPLOY_DISK_HEADROOM_BYTES": str(2 * 1024**3)}):
+            res_env = cache.check_disk_space_for_spec(spec, models_dir, free_bytes_override=12 * 1024**3)
+            self.assertTrue(res_env["ok"])
+            self.assertEqual(res_env["headroom_bytes"], 2 * 1024**3)
+
+    def test_s10_remote_script_fail_fast_and_destroys_hf_token(self):
+        content_root = self.root / "content"
+        hf_dir = self.root / "colab-hf"
+        drv_dir = self.root / "colab-drive"
+        (content_root / "models").mkdir(parents=True)
+        (content_root / "logs").mkdir(parents=True)
+
+        # 放入真实 restore_cache.py 与测试 spec（需 20 GiB + 8 GiB = 28 GiB）
+        (content_root / "restore_cache.py").write_text(
+            (NINFER_DIR / "restore_cache.py").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        spec = {
+            "schema_version": 2,
+            "engine": "vllm-omni",
+            "modality": "video",
+            "model_id": "wan2-2",
+            "hf_auth_required": True,
+            "assets": [
+                {
+                    "role": "diffusers_repo",
+                    "name": "wan2-2-fp8",
+                    "repo": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                    "size": 20 * 1024**3,
+                    "allow_patterns": ["model_index.json", "*fp8*.safetensors"],
+                }
+            ],
+        }
+        (content_root / "deploy-spec.json").write_text(json.dumps(spec), encoding="utf-8")
+
+        # 模拟传入临时 /content/.hf-token
+        hf_tmp = content_root / ".hf-token"
+        hf_tmp.write_text("hf_TempSecretTokenForFailFastTest12345\n", encoding="utf-8")
+        os.chmod(hf_tmp, 0o600)
+
+        env = dict(os.environ)
+        env.update({
+            "COLAB_CONTENT_ROOT": str(content_root),
+            "COLAB_HF_TOKEN_DIR": str(hf_dir),
+            "COLAB_DRIVE_API_DIR": str(drv_dir),
+            "NINFER_DEPLOY_ID": "deploy-disk-test-1",
+            "DEPLOY_DISK_FREE_BYTES_OVERRIDE": str(10 * 1024**3),  # 仅 10 GiB，远小于 28 GiB
+        })
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified-remote.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        state = (content_root / "logs" / "deploy-unified.state").read_text(encoding="utf-8").strip()
+        self.assertEqual(state, "FAILED:deploy-disk-test-1:insufficient-disk")
+
+        # on_exit 必须彻底销毁临时 HF_TOKEN，且日志无明文泄露
+        self.assertFalse(hf_tmp.exists())
+        self.assertFalse((hf_dir / "token").exists())
+        log_text = (content_root / "logs" / "deploy-unified.log").read_text(encoding="utf-8")
+        self.assertNotIn("hf_TempSecretTokenForFailFastTest12345", log_text)
+
+    def test_hf_token_header_and_curl_zero_cli_leak(self):
+        tok_file = self.root / "token"
+        tok_file.write_text("hf_ValidSecretToken1234567890\n", encoding="utf-8")
+        os.chmod(tok_file, 0o600)
+
+        self.assertEqual(cache.load_hf_token(tok_file), "hf_ValidSecretToken1234567890")
+        self.assertEqual(
+            cache.build_hf_auth_header(token_path=tok_file),
+            {"Authorization": "Bearer hf_ValidSecretToken1234567890"},
+        )
+        self.assertEqual(cache.build_hf_auth_header(token_path=self.root / "missing"), {})
+
+        # 伪造 curl 检查参数中不出现明文 HF_TOKEN，仅通过 0600 header 文件传递
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        record_file = self.root / "curl_record.txt"
+        fake_curl = bin_dir / "curl"
+        fake_curl.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/sh
+                printf '%s\\n' "$@" > "{record_file}"
+                hdr=""
+                out=""
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    -H) hdr="$2"; shift 2 ;;
+                    -o) out="$2"; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                case "$hdr" in
+                  @*)
+                    hf="${{hdr#@}}"
+                    cat "$hf" >> "{record_file}.hdr"
+                    ;;
+                esac
+                printf 'SAFE_WEIGHT' > "$out"
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_curl.chmod(0o755)
+
+        asset = cache.Asset(
+            name="vae_fp16.safetensors",
+            size=len(b"SAFE_WEIGHT"),
+            sha256="",
+            repo="black-forest-labs/FLUX.1-dev",
+            remote_path="ae.safetensors",
+            role="vae",
+        )
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}:/bin:/usr/bin"}):
+            target, src = cache.fetch_with_source(
+                asset,
+                self.root / "models",
+                drive=None,
+                api_cfg={},
+                hf_token_path=tok_file,
+            )
+        self.assertEqual(src, "hf")
+        self.assertEqual(target.read_bytes(), b"SAFE_WEIGHT")
+        recorded_args = record_file.read_text(encoding="utf-8")
+        self.assertNotIn("hf_ValidSecretToken1234567890", recorded_args)
+        self.assertIn("-H\n@", recorded_args)
+        hdr_content = (self.root / "curl_record.txt.hdr").read_text(encoding="utf-8")
+        self.assertIn("Authorization: Bearer hf_ValidSecretToken1234567890", hdr_content)
+
+    def test_s9_diffusers_repo_fetch_with_allow_patterns_and_env_token(self):
+        tok_file = self.root / "hf_tok"
+        tok_file.write_text("hf_DiffusersGateToken9876543210\n", encoding="utf-8")
+        os.chmod(tok_file, 0o600)
+
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        args_log = self.root / "hf_args.txt"
+        env_log = self.root / "hf_env.txt"
+        fake_hf = bin_dir / "hf"
+        fake_hf.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/sh
+                printf '%s\\n' "$@" > "{args_log}"
+                printf '%s' "$HF_TOKEN" > "{env_log}"
+                local_dir=""
+                while [ $# -gt 0 ]; do
+                  if [ "$1" = "--local-dir" ]; then
+                    local_dir="$2"; shift 2
+                  else
+                    shift
+                  fi
+                done
+                mkdir -p "$local_dir"
+                printf '{{"_class_name":"WanPipeline"}}' > "$local_dir/model_index.json"
+                printf 'fp8weights' > "$local_dir/transformer_fp8.safetensors"
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_hf.chmod(0o755)
+
+        asset = cache.Asset(
+            name="wan2-2-t2v-fp8",
+            size=1024,
+            sha256="",
+            repo="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+            role="diffusers_repo",
+            allow_patterns=("model_index.json", "*fp8*.safetensors"),
+        )
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}:/bin:/usr/bin"}):
+            target_dir, src = cache.fetch_with_source(
+                asset,
+                self.root / "models",
+                drive=None,
+                api_cfg={},
+                hf_token_path=tok_file,
+            )
+        self.assertEqual(src, "hf")
+        self.assertTrue((target_dir / "model_index.json").is_file())
+        self.assertEqual((target_dir / "transformer_fp8.safetensors").read_bytes(), b"fp8weights")
+        recorded = args_log.read_text(encoding="utf-8")
+        self.assertNotIn("hf_DiffusersGateToken9876543210", recorded)
+        self.assertIn("--include\nmodel_index.json", recorded)
+        self.assertIn("--include\n*fp8*.safetensors", recorded)
+        self.assertEqual(env_log.read_text(encoding="utf-8"), "hf_DiffusersGateToken9876543210")
+
+        # 二次命中本地缓存
+        target_dir2, src2 = cache.fetch_with_source(asset, self.root / "models", drive=None, api_cfg={})
+        self.assertEqual(src2, "local")
+        self.assertEqual(target_dir2, target_dir)
+
+    def test_unsafe_safetensors_and_patterns_rejected(self):
+        with self.assertRaises(ValueError) as ctx1:
+            cache.assert_safe_asset(cache.Asset("../evil.safetensors", 10, "", "owner/repo"))
+        self.assertIn("unsafe asset name", str(ctx1.exception))
+        with self.assertRaises(ValueError) as ctx2:
+            cache.assert_safe_asset(
+                cache.Asset("ok-dir", 10, "", "owner/repo", role="diffusers_repo", allow_patterns=("../escape*",))
+            )
+        self.assertIn("unsafe allow_pattern", str(ctx2.exception))
+        with self.assertRaises(ValueError) as ctx3:
+            cache.assert_safe_asset(
+                cache.Asset("ok-dir", 10, "", "owner/repo", role="diffusers_repo", allow_patterns=("-leading-dash*",))
+            )
+        self.assertIn("unsafe allow_pattern", str(ctx3.exception))
+
+
+class SuperviseAndDeployScriptTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_s8_supervise_resolve_sd_cpp_command(self):
+        (self.root / "deploy-spec.json").write_text(json.dumps({"engine": "sd.cpp"}), encoding="utf-8")
+        (self.root / "sd-server.json").write_text(
+            json.dumps({
+                "model_path": "",
+                "diffusion_model_path": "/content/models/flux1-dev-Q4_K_S.gguf",
+                "clip_l_path": "/content/models/clip_l.safetensors",
+                "clip_g_path": "/content/models/clip_g.safetensors",
+                "t5_path": "/content/models/t5xxl.safetensors",
+                "vae_path": "/content/models/ae.safetensors",
+                "model_id": "flux1-dev-q4",
+                "modality": "image",
+                "host": "127.0.0.1",
+                "port": 18080,
+                "api_key": "sk-sd-secret",
+                "engine_args": {"vae_tiling": True, "cpu_offload": True, "diffusion_fa": True},
+            }),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_MustBeStrippedFromChildEnv999"}):
+            cmd, env = supervise.resolve_serve_command(content_dir=str(self.root))
+        self.assertEqual(cmd[0], str(self.root / "sd.cpp" / "sd-server"))
+        self.assertIn("--diffusion-model", cmd)
+        self.assertIn("/content/models/flux1-dev-Q4_K_S.gguf", cmd)
+        self.assertIn("--clip_l", cmd)
+        self.assertIn("--clip_g", cmd)
+        self.assertIn("/content/models/clip_g.safetensors", cmd)
+        self.assertIn("--t5xxl", cmd)
+        self.assertIn("--vae", cmd)
+        self.assertIn("--listen-ip", cmd)
+        self.assertIn("127.0.0.1", cmd)
+        self.assertIn("--listen-port", cmd)
+        self.assertIn("18080", cmd)
+        # S24：严禁在 CLI 明文传 --api-key，必须改走 0600 --api-key-file
+        self.assertNotIn("--api-key", cmd)
+        self.assertNotIn("sk-sd-secret", cmd)
+        self.assertIn("--api-key-file", cmd)
+        key_file = self.root / ".sd-api-key"
+        self.assertTrue(key_file.is_file())
+        self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+        self.assertEqual(key_file.read_text(encoding="utf-8").strip(), "sk-sd-secret")
+        self.assertIn("--vae-tiling", cmd)
+        self.assertIn("--offload-to-cpu", cmd)
+        self.assertIn("--diffusion-fa", cmd)
+        self.assertNotIn("HF_TOKEN", env)
+        self.assertEqual(env.get("SD_API_KEY"), "sk-sd-secret")
+
+        # 单文件 -m 模式
+        (self.root / "sd-server.json").write_text(
+            json.dumps({
+                "model_path": "/content/models/sdxl_turbo.safetensors",
+                "diffusion_model_path": "",
+                "host": "127.0.0.1",
+                "port": 18080,
+            }),
+            encoding="utf-8",
+        )
+        cmd2, _ = supervise.resolve_serve_command(content_dir=str(self.root))
+        self.assertIn("-m", cmd2)
+        self.assertIn("/content/models/sdxl_turbo.safetensors", cmd2)
+
+    def test_s9_supervise_resolve_vllm_omni_command(self):
+        model_dir = self.root / "models" / "wan2-2-fp8"
+        model_dir.mkdir(parents=True)
+        (self.root / "deploy-spec.json").write_text(json.dumps({"engine": "vllm-omni"}), encoding="utf-8")
+        (self.root / "vllm-omni.json").write_text(
+            json.dumps({
+                "model_dir": str(model_dir),
+                "repo": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                "model_id": "wan2-2-t2v",
+                "modality": "video",
+                "host": "127.0.0.1",
+                "port": 18080,
+                "api_key": "sk-omni-secret",
+                "cpu_offload": True,
+                "vae_tiling": True,
+                "engine_args": {"dtype": "bfloat16", "quantization": "fp8"},
+            }),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_MustBeStrippedFromOmniEnv888"}):
+            cmd, env = supervise.resolve_serve_command(content_dir=str(self.root))
+        self.assertEqual(cmd[:4], [str(self.root / "vllm-omni-venv" / "bin" / "vllm"), "serve", str(model_dir), "--omni"])
+        self.assertIn("--host", cmd)
+        self.assertIn("127.0.0.1", cmd)
+        self.assertIn("--port", cmd)
+        self.assertIn("18080", cmd)
+        self.assertIn("--served-model-name", cmd)
+        self.assertIn("wan2-2-t2v", cmd)
+        # S24：vLLM-Omni 通过 VLLM_API_KEY 环境变量鉴权，绝不在 CLI 明文传 --api-key
+        self.assertNotIn("--api-key", cmd)
+        self.assertNotIn("sk-omni-secret", cmd)
+        self.assertEqual(env.get("VLLM_API_KEY"), "sk-omni-secret")
+        self.assertIn("--enable-cpu-offload", cmd)
+        self.assertIn("--vae-use-tiling", cmd)
+        self.assertIn("--quantization", cmd)
+        self.assertNotIn("HF_TOKEN", env)
+
+        # 本地目录不存在时自动回退 repo
+        model_dir.rmdir()
+        cmd_repo, _ = supervise.resolve_serve_command(content_dir=str(self.root))
+        self.assertEqual(cmd_repo[2], "Wan-AI/Wan2.2-T2V-A14B-Diffusers")
+
+    def test_supervise_existing_llm_engines_unchanged(self):
+        (self.root / "deploy-spec.json").write_text(json.dumps({"engine": "llama.cpp"}), encoding="utf-8")
+        (self.root / "llama-server.json").write_text(
+            json.dumps({
+                "model_path": "/content/models/qwen.gguf",
+                "model_id": "qwen",
+                "host": "127.0.0.1",
+                "port": 18080,
+                "api_key": "sk-llama",
+            }),
+            encoding="utf-8",
+        )
+        cmd, env = supervise.resolve_serve_command(content_dir=str(self.root))
+        self.assertTrue(cmd[0].endswith("/llama.cpp/llama-server"))
+        self.assertEqual(env.get("LLAMA_API_KEY"), "sk-llama")
+
+    def test_s11_redact_secrets_covers_hf_and_api_tokens(self):
+        raw = (
+            "header Bearer sk-live-999999 "
+            "Authorization: sk-auth-888888 "
+            "HF_TOKEN=hf_AbCdEfGhIjKlMnOpQrSt1234 "
+            "cmd --api-key mysecretkey123 "
+            "url=https://hf_ZzYyXxWwVvUuTtSs1122@huggingface.co"
+        )
+        safe = supervise.redact_secrets(raw)
+        self.assertNotIn("sk-live-999999", safe)
+        self.assertNotIn("sk-auth-888888", safe)
+        self.assertNotIn("hf_AbCdEfGhIjKlMnOpQrSt1234", safe)
+        self.assertNotIn("hf_ZzYyXxWwVvUuTtSs1122", safe)
+        self.assertNotIn("mysecretkey123", safe)
+        self.assertIn("hf_***", safe)
+        self.assertIn("Bearer ***", safe)
+
+        # 日志尾巴脱敏摘要
+        log_dir = self.root / "logs"
+        log_dir.mkdir()
+        (log_dir / "serve.log").write_text(
+            "booting vllm\nerror downloading with hf_LeakTokenInServeLog999999\nCUDA OOM\n",
+            encoding="utf-8",
+        )
+        tail = supervise.read_log_tail_summary("serve", logdir=str(log_dir))
+        self.assertNotIn("hf_LeakTokenInServeLog999999", tail)
+        self.assertIn("hf_***", tail)
+        self.assertIn("CUDA OOM", tail)
+
+    def test_s11_remote_hf_token_destroyed_right_after_fetch_before_supervise(self):
+        content_root = self.root / "content_ok"
+        hf_dir = self.root / "colab_hf_ok"
+        drv_dir = self.root / "colab_drv_ok"
+        (content_root / "models").mkdir(parents=True)
+        (content_root / "logs").mkdir(parents=True)
+        (content_root / "sd.cpp").mkdir(parents=True)
+
+        # 预置已校验权重与 stub sd-server / supervise.py，验证 HF_TOKEN 在进入 supervise 前已被销毁
+        weight_path = content_root / "models" / "sdxl_turbo.safetensors"
+        weight_path.write_bytes(b"okweights")
+        sd_bin = content_root / "sd.cpp" / "sd-server"
+        sd_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sd_bin.chmod(0o755)
+        (content_root / "restore_cache.py").write_text(
+            (NINFER_DIR / "restore_cache.py").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        marker_out = self.root / "supervise_saw_token.txt"
+        (content_root / "supervise.py").write_text(
+            textwrap.dedent(
+                f"""\
+                import os
+                from pathlib import Path
+                Path({str(marker_out)!r}).write_text(
+                    "hf_exists=" + str(Path({str(hf_dir / "token")!r}).exists())
+                    + ";dot_exists=" + str(Path({str(content_root / ".hf-token")!r}).exists()),
+                    encoding="utf-8",
+                )
+                """
+            ),
+            encoding="utf-8",
+        )
+        spec = {
+            "schema_version": 2,
+            "engine": "sd.cpp",
+            "modality": "image",
+            "model_id": "sdxl-turbo",
+            "auto_cache_drive": False,
+            "hf_auth_required": True,
+            "assets": [
+                {"role": "model", "name": "sdxl_turbo.safetensors", "size": len(b"okweights")},
+            ],
+        }
+        (content_root / "deploy-spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        dot_tok = content_root / ".hf-token"
+        dot_tok.write_text("hf_BurnAfterFetchToken12345678\n", encoding="utf-8")
+        os.chmod(dot_tok, 0o600)
+
+        env = dict(os.environ)
+        env.update({
+            "COLAB_CONTENT_ROOT": str(content_root),
+            "COLAB_HF_TOKEN_DIR": str(hf_dir),
+            "COLAB_DRIVE_API_DIR": str(drv_dir),
+            "NINFER_DEPLOY_ID": "deploy-burn-test-1",
+            "DEPLOY_DISK_HEADROOM_BYTES": "0",
+            "DEPLOY_DISK_FREE_BYTES_OVERRIDE": str(10 * 1024**3),
+        })
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified-remote.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, (content_root / "logs" / "deploy-unified.log").read_text(encoding="utf-8"))
+        self.assertEqual(marker_out.read_text(encoding="utf-8"), "hf_exists=False;dot_exists=False")
+        self.assertFalse((hf_dir / "token").exists())
+        self.assertFalse(dot_tok.exists())
+
+    def test_deploy_scripts_static_contracts(self):
+        deploy_sh = (NINFER_DIR / "deploy-unified.sh").read_text(encoding="utf-8")
+        remote_sh = (NINFER_DIR / "deploy-unified-remote.sh").read_text(encoding="utf-8")
+
+        # deploy-unified.sh 关键契约
+        self.assertIn("sd-server.json", deploy_sh)
+        self.assertIn("vllm-omni.json", deploy_sh)
+        self.assertIn("hf_auth_required", deploy_sh)
+        self.assertIn("/content/.hf-token", deploy_sh)
+        self.assertIn("hf_[A-Za-z0-9]{10,}", deploy_sh)
+        self.assertIn("pkill -x sd-server", deploy_sh)
+        self.assertIn("pkill -x vllm", deploy_sh)
+
+        # deploy-unified-remote.sh 关键契约
+        self.assertIn("install_sd_server", remote_sh)
+        self.assertIn("sd-server-ubuntu-x64-cuda12.tar.gz", remote_sh)
+        self.assertIn("https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest", remote_sh)
+        self.assertIn("https://github.com/leejet/stable-diffusion.cpp/releases/download/", remote_sh)
+        self.assertIn("install_vllm_omni", remote_sh)
+        self.assertIn("vllm-omni-runtime-cu12.tar.zst", remote_sh)
+        self.assertIn("python3 -m venv", remote_sh)
+        self.assertIn("insufficient-disk", remote_sh)
+        self.assertIn("/root/.config/colab-hf", remote_sh)
+
+    def test_colab_state_multi_allocate_allows_untracked_external_assignment(self):
+        import colab_state
+
+        untracked_sessions = "[?] gpu-g4-s-ext0001 | Hardware: G4 | Shape: STANDARD | Variant: GPU"
+        usage_one = "Active assignments: 1\nCurrent balance: 2075.00 compute units"
+
+        def _fake_query(*args):
+            if args == ("sessions",):
+                return untracked_sessions
+            if args == ("usage",):
+                return usage_one
+            return "UNKNOWN"
+
+        with patch.object(colab_state, "query", side_effect=_fake_query):
+            # multi_allocate 允许并存外部 [?] 未纳管实例并返回 OFFLINE 允许新槽位申请
+            st_multi = colab_state.session("g4-ninfer", exclusive=False, allocating=True, allow_untracked=True)
+            self.assertEqual(st_multi, "OFFLINE")
+            # 单机独占 allocate/exclusive 必须仍返回 UNKNOWN 保护不冲突
+            st_excl = colab_state.session("g4-ninfer", exclusive=True, allocating=True, allow_untracked=False)
+            self.assertEqual(st_excl, "UNKNOWN")
+            # Active assignments 总数与会话行数不一致时即使 multi_allocate 也必须返回 UNKNOWN
+            with patch.object(
+                colab_state,
+                "query",
+                side_effect=lambda *a: untracked_sessions if a == ("sessions",) else "Active assignments: 0\nCurrent balance: 2075.00 compute units",
+            ):
+                self.assertEqual(
+                    colab_state.session("g4-ninfer", exclusive=False, allocating=True, allow_untracked=True),
+                    "UNKNOWN",
+                )
+
+    def test_slot_worker_probe_session_captures_stderr_reason(self):
+        import slot_worker
+
+        plan_file = self.root / "slot-1.plan.json"
+        plan_file.write_text(json.dumps({"gpuPool": ["g4"], "keepaliveOnly": True}), encoding="utf-8")
+        worker = slot_worker.IndependentSlotWorker(1, plan_file)
+        with patch.object(
+            worker,
+            "_run_cancellable",
+            return_value=(0, "[colab-state] untracked assignment (gpu-g4-s-ext0001)\nUNKNOWN\n"),
+        ):
+            st = worker.probe_session("g4-ninfer", mode="multi_allocate")
+        self.assertEqual(st, "UNKNOWN")
+        self.assertIn("untracked assignment", worker._last_probe_reason)
+
+        with patch.object(worker, "_run_cancellable", return_value=(0, "OFFLINE\n")):
+            st2 = worker.probe_session("g4-ninfer", mode="multi_allocate")
+        self.assertEqual(st2, "OFFLINE")
+        self.assertEqual(worker._last_probe_reason, "")
+
+    def test_s24_s26_security_traps_diffusers_validity_and_clip_g_split(self):
+        # 1) deploy-unified.sh 与 deploy-unified-remote.sh 必须捕获 TERM/INT 并避免宽通配符清理
+        deploy_sh = (NINFER_DIR / "deploy-unified.sh").read_text(encoding="utf-8")
+        remote_sh = (NINFER_DIR / "deploy-unified-remote.sh").read_text(encoding="utf-8")
+        self.assertIn("trap 'exit 143' TERM", deploy_sh)
+        self.assertIn("trap 'exit 143' TERM", remote_sh)
+        self.assertIn("--drive-api \"$DRIVE_API_FILE\"", remote_sh)
+        self.assertNotIn("/tmp/vllm-omni-backfill-*.tar.zst", remote_sh)
+        self.assertIn("mktemp /tmp/vllm-omni-backfill.XXXXXX", remote_sh)
+
+        # 2) render_unified_config 拆分 clip_l 与 clip_g，不互相覆盖
+        out_dir = self.root / "sd_split"
+        spec = {
+            "engine": "sd.cpp",
+            "modality": "image",
+            "model_id": "sdxl-dual-clip",
+            "assets": [
+                {"role": "diffusion_model", "name": "sdxl_unet.safetensors"},
+                {"role": "clip_l", "name": "clip_l.safetensors"},
+                {"role": "clip_g", "name": "clip_g.safetensors"},
+                {"role": "vae", "name": "sdxl_vae.safetensors"},
+            ],
+        }
+        render_cfg.render_config(spec, out_dir, env={"API_TOKEN": "sk-split-test"})
+        sd_cfg = json.loads((out_dir / "sd-server.json").read_text(encoding="utf-8"))
+        self.assertEqual(sd_cfg["clip_l_path"], "/content/models/clip_l.safetensors")
+        self.assertEqual(sd_cfg["clip_g_path"], "/content/models/clip_g.safetensors")
+
+        # 3) valid_diffusers_dir 拒绝仅含 model_index.json 或 0 字节权重或缺少 .complete 的半截目录
+        half_dir = self.root / "half.diffusers"
+        half_dir.mkdir()
+        (half_dir / "model_index.json").write_text("{}", encoding="utf-8")
+        self.assertFalse(cache.valid_diffusers_dir(half_dir, require_complete=False))
+        (half_dir / "empty.safetensors").write_bytes(b"")
+        self.assertFalse(cache.valid_diffusers_dir(half_dir, require_complete=False))
+        (half_dir / "real.safetensors").write_bytes(b"weights")
+        self.assertTrue(cache.valid_diffusers_dir(half_dir, require_complete=False))
+        self.assertFalse(cache.valid_diffusers_dir(half_dir, require_complete=True))
+        (half_dir / ".complete").write_text("ok\n", encoding="utf-8")
+        self.assertTrue(cache.valid_diffusers_dir(half_dir, require_complete=True))
+
+        # 4) slot_orchestrator.probe_session_with_reason 直接返回 (state, reason) 元组无共享属性竞态
+        import slot_orchestrator
+
+        orch = slot_orchestrator.ClusterOrchestrator.__new__(slot_orchestrator.ClusterOrchestrator)
+        with patch.object(orch, "_run_cancellable", return_value=(0, "[colab-state] diag-a\nUNKNOWN\n")):
+            st, reason = orch.probe_session_with_reason("g4-ninfer", mode="multi_allocate")
+        self.assertEqual(st, "UNKNOWN")
+        self.assertEqual(reason, "[colab-state] diag-a")
+
+        # 5) R2 回归：restore_from_spec 不传 drive_api_path 不得报 NameError(DRIVE_API_FILE)；zstd -f 覆盖 mktemp；ACTIVE_DRV_HDR 纳入 on_exit
+        self.assertIn("zstd -f -T0 -3 -q -o \"$BACKFILL_ARC\"", remote_sh)
+        self.assertIn("ACTIVE_DRV_HDR", remote_sh)
+        fake_root = self.root / "spec_default_api"
+        (fake_root / "models").mkdir(parents=True)
+        (fake_root / "models" / "ok.safetensors").write_bytes(b"weights-ok")
+        sp = fake_root / "deploy-spec.json"
+        sp.write_text(json.dumps({
+            "engine": "sd.cpp",
+            "assets": [{"role": "model", "name": "ok.safetensors", "size": len(b"weights-ok")}],
+        }), encoding="utf-8")
+        # 确认默认 drive_api_path=None 不会抛出 NameError
+        self.assertTrue(cache.restore_from_spec(fake_root, sp, drive=None))
+
+        # 6) 新版 Colab API 的 TOO_MANY_ACTIVE_RUNTIMES / maximum concurrent assignments 必须被识别为 quota_cap
+        import slot_worker
+
+        api_cap_msg = (
+            "[colab-api] TOO_MANY_ACTIVE_RUNTIMES (allocating A100, code=9): "
+            "CreateAssignment: attempted assignment that exceeded maximum concurrent assignments"
+        )
+        self.assertTrue(slot_worker.is_quota_cap_error(api_cap_msg))
+        self.assertTrue(slot_orchestrator.is_quota_cap_error(api_cap_msg))
+        self.assertFalse(slot_worker.is_quota_cap_error("[colab-api] NO_RUNTIMES (allocating H100, code=8)"))
+        self.assertFalse(slot_orchestrator.is_quota_cap_error("[colab-api] RESOURCE_EXHAUSTED"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,25 +19,26 @@ set -uo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-STATUS="$ROOT/private/daily-window.status"
-PIDFILE="$ROOT/private/daily-window.pid"
-METAFILE="$ROOT/private/daily-window.meta"
-LOG="$ROOT/private/logs/daily-window.log"
-WINNER="$ROOT/private/acquire-gpu.winner"
-LOCKDIR="$ROOT/private/.ninfer-selfheal.lock"
-EXPLICIT_STOP_FILE="$ROOT/private/.explicit-stop-release"
-RESUME_FILE="$ROOT/private/.resume-on-boot"
-PAUSEFILE="$ROOT/private/daily-window.paused"
+PRIVATE_DIR="${COLAB_PRIVATE_DIR:-$ROOT/private}"
+STATUS="$PRIVATE_DIR/daily-window.status"
+PIDFILE="$PRIVATE_DIR/daily-window.pid"
+METAFILE="$PRIVATE_DIR/daily-window.meta"
+LOG="$PRIVATE_DIR/logs/daily-window.log"
+WINNER="$PRIVATE_DIR/acquire-gpu.winner"
+LOCKDIR="$PRIVATE_DIR/.ninfer-selfheal.lock"
+EXPLICIT_STOP_FILE="$PRIVATE_DIR/.explicit-stop-release"
+RESUME_FILE="$PRIVATE_DIR/.resume-on-boot"
+PAUSEFILE="$PRIVATE_DIR/daily-window.paused"
 SELF="${BASH_SOURCE[0]}"
 workers=""
 deploy_pid=""
 keep_pid=""
 
 export PATH="${PATH:+${PATH}:}$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
-mkdir -p "$ROOT/private/logs"
+mkdir -p "$PRIVATE_DIR/logs"
 
-DOMAIN="$(grep -E '^LLM_SUBDOMAIN=' "$ROOT/private/credentials/ninfer.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'[:space:]")"
-LOCAL_PORT="$(grep -E '^LOCAL_FORWARD_PORT=' "$ROOT/private/credentials/ninfer.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'[:space:]")"
+DOMAIN="$(grep -E '^LLM_SUBDOMAIN=' "$PRIVATE_DIR/credentials/ninfer.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'[:space:]")"
+LOCAL_PORT="$(grep -E '^LOCAL_FORWARD_PORT=' "$PRIVATE_DIR/credentials/ninfer.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'[:space:]")"
 LOCAL_PORT="${LOCAL_PORT:-${COLAB_LOCAL_LLM_PORT:-18080}}"
 
 stamp() { date '+%F %T'; }
@@ -241,7 +242,7 @@ window_open() {
 
 stop_keepalive_procs() {
   local pf kp
-  for pf in "$ROOT"/private/keepalive-*.pid; do
+  for pf in "$PRIVATE_DIR"/keepalive-*.pid; do
     [ -f "$pf" ] || continue
     kp="$(cat "$pf" 2>/dev/null || true)"
     if [[ "$kp" =~ ^[1-9][0-9]*$ ]]; then
@@ -262,7 +263,7 @@ stop_children() {
   workers=""; deploy_pid=""; keep_pid=""
   stop_keepalive_procs
   local fpf fwd_pid
-  for fpf in "$ROOT"/private/local-forward.pid "$ROOT"/private/local-forward-*.pid; do
+  for fpf in "$PRIVATE_DIR"/local-forward.pid "$PRIVATE_DIR"/local-forward-*.pid; do
     [ -f "$fpf" ] || continue
     fwd_pid="$(cat "$fpf" 2>/dev/null || true)"
     [ -n "$fwd_pid" ] && kill "$fwd_pid" 2>/dev/null || true
@@ -365,11 +366,11 @@ preflight() {
     echo "colab 命令不可用（可能是沙箱拦截），请在沙箱外重试" >&2
     exit 3
   fi
-  if ! : >"$ROOT/private/.write-probe" 2>/dev/null; then
+  if ! : >"$PRIVATE_DIR/.write-probe" 2>/dev/null; then
     echo "项目目录不可写（可能是沙箱拦截），请在沙箱外重试" >&2
     exit 3
   fi
-  rm -f "$ROOT/private/.write-probe"
+  rm -f "$PRIVATE_DIR/.write-probe"
 }
 
 cmd_start() {
@@ -406,9 +407,9 @@ cmd_start() {
   rm -f "$WINNER" \
     "$EXPLICIT_STOP_FILE" \
     "$RESUME_FILE" \
-    "$ROOT"/private/acquire-*.status \
-    "$ROOT"/private/keepalive-*-ninfer*.status \
-    "$ROOT/private/cluster-slots.json"
+    "$PRIVATE_DIR"/acquire-*.status \
+    "$PRIVATE_DIR"/keepalive-*-ninfer*.status \
+    "$PRIVATE_DIR/cluster-slots.json"
   rmdir "$LOCKDIR" 2>/dev/null || true
 
   local target_machines="${TARGET_MACHINES:-1}"
@@ -599,7 +600,7 @@ cmd_run() {
       write_meta
       report PHASE "抢卡 $(date '+%H:%M')"
       stop_children
-      rm -f "$WINNER" "$ROOT"/private/acquire-*.status
+      rm -f "$WINNER" "$PRIVATE_DIR"/acquire-*.status
       deployed=0
       attempt=0
       unhealthy=0
@@ -641,7 +642,7 @@ cmd_run() {
         if [ "$workers_alive" -eq 0 ]; then
           local all_circuit_open=1 st_file
           for slug in "${pool_arr[@]}"; do
-            st_file="$ROOT/private/acquire-${slug}.status"
+            st_file="$PRIVATE_DIR/acquire-${slug}.status"
             if ! grep -q '^CIRCUIT_OPEN ' "$st_file" 2>/dev/null; then
               all_circuit_open=0
               break
@@ -739,7 +740,7 @@ cmd_run() {
       window_open || break
       attempt=$((attempt + 1))
       local win_slug="${sess%-ninfer}"
-      if [ -f "$ROOT/scripts/ninfer/deploy-unified.sh" ] && { [ -f "$ROOT/private/active-deploy-plan.json" ] || [ ! -f "$ROOT/scripts/ninfer/deploy-${win_slug}.sh" ]; }; then
+      if [ -f "$ROOT/scripts/ninfer/deploy-unified.sh" ] && { [ -f "$PRIVATE_DIR/active-deploy-plan.json" ] || [ ! -f "$ROOT/scripts/ninfer/deploy-${win_slug}.sh" ]; }; then
         NINFER_SESSION="$sess" NINFER_GPU_ID="$win_slug" \
           bash "$ROOT/scripts/ninfer/deploy-unified.sh" >>"$LOG" 2>&1 &
       else
@@ -765,7 +766,7 @@ cmd_run() {
           note "部署途中会话 $sess 已被平台回收（deploy_rc=${deploy_rc}）"
           flush_usage_segment
           stop_children
-          rm -f "$WINNER" "$ROOT"/private/acquire-*.status
+          rm -f "$WINNER" "$PRIVATE_DIR"/acquire-*.status
           rmdir "$LOCKDIR" 2>/dev/null || true
           deployed=0
           attempt=0
@@ -847,10 +848,79 @@ for raw in sys.stdin:
 '
 }
 
+stop_independent_slot_workers() {
+  local spf spid scmd i
+  for spf in "$PRIVATE_DIR"/slot-*.pid; do
+    [ -f "$spf" ] || continue
+    spid="$(cat "$spf" 2>/dev/null || true)"
+    if [[ "$spid" =~ ^[1-9][0-9]*$ ]]; then
+      scmd="$(ps -p "$spid" -o command= 2>/dev/null || true)"
+      if [[ "$scmd" == *"slot_worker.py"* ]]; then
+        note "收到手动收盘，停止独立槽位进程 pid=$spid"
+        kill -TERM -- "-$spid" 2>/dev/null || kill -TERM "$spid" 2>/dev/null || true
+        for i in $(seq 1 15); do
+          kill -0 "$spid" 2>/dev/null || break
+          sleep 0.3
+        done
+      fi
+    fi
+    rm -f "$spf" "${spf%.pid}.paused"
+  done
+}
+
+stop_extra_account_sessions() {
+  # 遍历 accounts.json 中全部已登记的非默认 Colab 账号，分别在其隔离 HOME 沙箱中释放活跃云端会话
+  [ -f "$PRIVATE_DIR/accounts/accounts.json" ] || return 0
+  python3 -B - "$ROOT" "$PRIVATE_DIR" <<'PY' >>"$LOG" 2>&1
+import re, subprocess, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+priv = Path(sys.argv[2])
+sys.path.insert(0, str(root))
+from app import account_pool
+
+failed = 0
+for acct in account_pool.list_accounts(priv):
+    aid = acct["id"]
+    if aid == account_pool.DEFAULT_ACCOUNT_ID:
+        continue
+    if not account_pool.has_account_token(priv, aid):
+        continue
+    rc, out, err = account_pool.run_colab_cli_for_account(priv, aid, ["sessions"], timeout=20)
+    if rc != 0:
+        print(f"[multi-stop] 账号 {aid} 查询会话失败 rc={rc}: {(err or out).strip()[:160]}")
+        failed = 1
+        continue
+    targets = []
+    for line in (out or "").splitlines():
+        m = re.match(r"^\s*\[([^\]]+)\]\s+", line)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        if name == "?":
+            ep_m = re.search(r"\b((?:gpu|tpu|cpu|m)-[a-z0-9-]+)\b", line, re.I)
+            if ep_m:
+                targets.append(ep_m.group(1))
+        elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            targets.append(name)
+    for tgt in dict.fromkeys(targets):
+        rc_s, out_s, err_s = account_pool.run_colab_cli_for_account(priv, aid, ["stop", "-s", tgt], timeout=35)
+        comb = ((out_s or "") + " " + (err_s or "")).lower()
+        if rc_s == 0 or "not found" in comb:
+            print(f"[multi-stop] 已释放非默认账号 {aid} 云端会话：{tgt}")
+        else:
+            print(f"[multi-stop] 释放非默认账号 {aid} 会话失败：{tgt} rc={rc_s}")
+            failed = 1
+sys.exit(failed)
+PY
+}
+
 cmd_stop() {
   # 仅用户显式调用 stop 时写入带时间戳的显式释放标记（120s TTL），允许常驻进程执行 colab stop 释放显卡
   date +%s >"$EXPLICIT_STOP_FILE"
   rm -f "$RESUME_FILE"
+  stop_independent_slot_workers
   local pid pgid
   pid="$(running_pid)"
   if [ -n "$pid" ]; then
@@ -875,7 +945,7 @@ cmd_stop() {
   fi
   stop_keepalive_procs
   local fpf fwd_pid
-  for fpf in "$ROOT"/private/local-forward.pid "$ROOT"/private/local-forward-*.pid; do
+  for fpf in "$PRIVATE_DIR"/local-forward.pid "$PRIVATE_DIR"/local-forward-*.pid; do
     [ -f "$fpf" ] || continue
     fwd_pid="$(cat "$fpf" 2>/dev/null || true)"
     [ -n "$fwd_pid" ] && kill "$fwd_pid" 2>/dev/null || true
@@ -924,6 +994,12 @@ cmd_stop() {
       report STOPPED "手动收盘"
     fi
   fi
+  stop_extra_account_sessions || {
+    report STOP_PENDING "部分非默认 Colab 账号云端会话释放未确认，请核对各账号用量与日志"
+    rm -f "$EXPLICIT_STOP_FILE"
+    echo "部分非默认账号停止结果待核对，请查看日志"
+    return 1
+  }
   rm -f "$EXPLICIT_STOP_FILE" "$RESUME_FILE"
   echo "已停止。若申请时中断，请用 colab usage 核对云端分配。"
 }

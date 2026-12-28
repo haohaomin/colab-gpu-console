@@ -23,8 +23,18 @@ from typing import Optional
 API_BASE = "https://colaboratory.googleapis.com/v1beta"
 SERVICE_NAME = "colaboratory.googleapis.com"
 ROOT = Path(__file__).resolve().parent.parent.parent
-PRIVATE_DIR = ROOT / "private"
-PROJECT_CACHE_FILE = PRIVATE_DIR / "colab-api-project.txt"
+PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
+ACCOUNT_ID = (os.environ.get("COLAB_ACCOUNT_ID") or "default").strip().lower() or "default"
+if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", ACCOUNT_ID):
+    ACCOUNT_ID = "default"
+_DEFAULT_PROJ_CACHE = (
+    PRIVATE_DIR / "colab-api-project.txt"
+    if ACCOUNT_ID == "default"
+    else PRIVATE_DIR / "accounts" / ACCOUNT_ID / "home" / "colab-api-project.txt"
+)
+PROJECT_CACHE_FILE = Path(
+    os.environ.get("COLAB_API_PROJECT_CACHE") or _DEFAULT_PROJ_CACHE
+).expanduser().resolve()
 ENV_FILE = PRIVATE_DIR / "credentials" / "ninfer.env"
 
 VALID_GPUS = {"T4", "L4", "G4", "A100", "H100"}
@@ -43,7 +53,8 @@ def _read_env_project() -> str:
     env_proj = (os.environ.get("COLAB_API_PROJECT") or "").strip()
     if env_proj:
         return env_proj
-    if ENV_FILE.is_file():
+    # 仅主账号读取全局 ninfer.env 中的 COLAB_API_PROJECT，避免非默认账号误用主账号 GCP 项目触发 403
+    if ACCOUNT_ID == "default" and ENV_FILE.is_file():
         try:
             for raw in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = raw.strip()
@@ -65,7 +76,7 @@ def _read_env_project() -> str:
 
 def _save_project_cache(project_id: str) -> None:
     try:
-        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        PROJECT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         PROJECT_CACHE_FILE.write_text(project_id.strip() + "\n", encoding="utf-8")
     except OSError:
         pass
@@ -324,9 +335,14 @@ def allocate_via_colab_api(
                 op_r = sess.get(f"{API_BASE}/{op_name}", headers=hdrs, timeout=15)
                 if op_r.ok:
                     data = op_r.json()
+                    rt_new = ((data.get("metadata") or {}).get("runtime") or "") if isinstance(data, dict) else ""
+                    if rt_new:
+                        runtime_name = rt_new
             except Exception as exc:
-                # 短暂网络抖动继续在超时内重试轮询
+                # 短暂网络抖动继续在超时内重试轮询；超时退出时同步清理在途运行时防止孤儿扣费
                 if time.monotonic() >= deadline:
+                    if runtime_name:
+                        delete_runtime_safe(sess, hdrs, runtime_name)
                     print(f"[colab-api] POLL_ERROR while allocating {accel}: {type(exc).__name__}", file=sys.stderr)
                     return 1
 
@@ -346,7 +362,14 @@ def allocate_via_colab_api(
         print("[colab-api] INTERRUPTED: 分配完成瞬间收到停止信号，已立即释放运行时", file=sys.stderr)
         return 130
 
-    endpoint = register_session_state(session_name, runtime_obj, gpu=gpu, tpu=tpu, high_mem=high_mem)
+    try:
+        endpoint = register_session_state(session_name, runtime_obj, gpu=gpu, tpu=tpu, high_mem=high_mem)
+    except Exception as exc:
+        rname = (runtime_obj.get("name") if isinstance(runtime_obj, dict) else "") or runtime_name
+        if rname:
+            delete_runtime_safe(sess, hdrs, rname)
+        print(f"[colab-api] REGISTER_STATE_ERROR: {type(exc).__name__}: {exc}（已释放云端运行时）", file=sys.stderr)
+        return 1
     elapsed = round(time.monotonic() - t0, 1)
     print(f"[colab-api] Assigned endpoint={endpoint} in {elapsed}s", flush=True)
     print("[colab] Session READY.", flush=True)

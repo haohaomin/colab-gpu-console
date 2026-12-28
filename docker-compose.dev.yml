@@ -1,0 +1,42 @@
+name: colab-gpu-console-dev
+
+services:
+  colab-gpu-console-dev:
+    build:
+      context: .
+    image: colab-gpu-console:dev-local
+    container_name: colab-gpu-console-dev
+    restart: "no"
+    ports:
+      # 仅绑定本地回环并使用隔离测试端口，避免与正式版 18888/18080 冲突
+      - "127.0.0.1:${COLAB_DEV_CONSOLE_PORT:-18889}:18888"
+      - "127.0.0.1:${COLAB_DEV_LLM_PORT:-18081}:${COLAB_DEV_LLM_PORT:-18081}"
+    environment:
+      COLAB_CONSOLE_HOST: 0.0.0.0
+      COLAB_CONSOLE_PORT: 18888
+      COLAB_LOCAL_LLM_PORT: "${COLAB_DEV_LLM_PORT:-18081}"
+      LOCAL_FORWARD_BIND: 0.0.0.0
+      COLAB_PRIVATE_DIR: "/app/private"
+      COLAB_DEV_TEST_MODE: "1"
+      COLAB_UPDATE_CHECK_DISABLED: "1"
+      COLAB_AUTO_UPDATE: "0"
+      COLAB_CONSOLE_AUTH_TOKEN: "${COLAB_DEV_CONSOLE_AUTH_TOKEN:-}"
+      COLAB_TRUST_PROXY_HEADERS: "${COLAB_TRUST_PROXY_HEADERS:-}"
+      DRIVE_MODELS_DIR: "${DRIVE_MODELS_DIR:-LLM_Models}"
+      COLAB_API_PROJECT: "${COLAB_API_PROJECT:-}"
+      VISION_MEMORY_BUDGET: "${VISION_MEMORY_BUDGET:-}"
+      TZ: "${TZ:-UTC}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./private-dev:/app/private
+      - colab-cli-config-dev:/home/colab/.config/colab-cli
+      - colab-cli-keyring-dev:/home/colab/.local/share/python_keyring
+      - colab-ssh-dev:/home/colab/.ssh
+
+volumes:
+  colab-cli-config-dev:
+  colab-cli-keyring-dev:
+  colab-ssh-dev:

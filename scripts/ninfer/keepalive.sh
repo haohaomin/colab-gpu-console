@@ -30,13 +30,21 @@ TORCH_MIN_FREE_MB="${KEEPALIVE_TORCH_MIN_FREE_MB:-1536}"
 [[ "$TORCH_MIN_FREE_MB" =~ ^[1-9][0-9]*$ ]] || TORCH_MIN_FREE_MB=1536
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-STATUS="$ROOT/private/keepalive-${SESSION}.status"
-LOG="$ROOT/private/logs/keepalive-${SESSION}.log"
-PIDFILE="$ROOT/private/keepalive-${SESSION}.pid"
+PRIVATE_DIR="${COLAB_PRIVATE_DIR:-$ROOT/private}"
+ACCT_ID="${COLAB_ACCOUNT_ID:-default}"
+[[ "$ACCT_ID" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || ACCT_ID="default"
+if [ "$ACCT_ID" = "default" ]; then
+  KA_KEY="$SESSION"
+else
+  KA_KEY="${ACCT_ID}--${SESSION}"
+fi
+STATUS="$PRIVATE_DIR/keepalive-${KA_KEY}.status"
+LOG="$PRIVATE_DIR/logs/keepalive-${KA_KEY}.log"
+PIDFILE="$PRIVATE_DIR/keepalive-${KA_KEY}.pid"
 export PATH="${PATH:+${PATH}:}$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 export COLAB_CLI_REQUEST_TIMEOUT=45
 
-mkdir -p "$ROOT/private/logs" || exit 1
+mkdir -p "$PRIVATE_DIR/logs" || exit 1
 echo "$$" >"$PIDFILE"
 spid=""
 active_cmd_pid=""
@@ -56,7 +64,7 @@ run_capture_interruptible() {
   local rc_var="$2"
   shift 2
   local tmp_file
-  tmp_file="$(mktemp "${ROOT}/private/.ka-out.XXXXXX")" || return 1
+  tmp_file="$(mktemp "${PRIVATE_DIR}/.ka-out.XXXXXX")" || return 1
   active_tmp_out="$tmp_file"
   "$@" >"$tmp_file" &
   active_cmd_pid=$!

@@ -18,7 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_RCLONE_CONF = ROOT / "private" / "credentials" / "rclone.conf"
+PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
+DEFAULT_RCLONE_CONF = PRIVATE_DIR / "credentials" / "rclone.conf"
 MIN_TTL_SECONDS = 1500  # 剩余不足 25 分钟则主动强制刷新为完整 60 分钟
 
 
@@ -71,7 +72,7 @@ def prepare_drive_api_manifest(
     if not rclone_conf.is_file():
         raise RuntimeError(f"缺少本地 rclone 配置：{rclone_conf}")
 
-    cp = configparser.ConfigParser()
+    cp = configparser.ConfigParser(interpolation=None)
     cp.read(rclone_conf, encoding="utf-8")
     if "gdrive" not in cp:
         raise RuntimeError("rclone.conf 中缺少 [gdrive] 配置段")
@@ -89,7 +90,8 @@ def prepare_drive_api_manifest(
         shutil.copyfile(rclone_conf, tmp_conf)
         os.chmod(tmp_conf, 0o600)
 
-        if _needs_force_refresh(tok_obj) and tok_obj.get("refresh_token"):
+        need_refresh = _needs_force_refresh(tok_obj) and bool(tok_obj.get("refresh_token"))
+        if need_refresh:
             # 仅改临时副本的 expiry，迫使本地 rclone 换取完整 60 分钟新 access_token，不污染主配置
             tok_copy = dict(tok_obj)
             tok_copy["expiry"] = "2000-01-01T00:00:00Z"
@@ -170,14 +172,20 @@ def prepare_drive_api_manifest(
             except Exception:
                 files_map = {}
 
+        if about_proc.returncode != 0 and dir_proc.returncode != 0 and ls_proc.returncode != 0:
+            err_hint = (about_proc.stderr or dir_proc.stderr or ls_proc.stderr or "").strip().splitlines()
+            raise RuntimeError(f"rclone 刷新与目录探测全部失败：{err_hint[-1][:160] if err_hint else '请检查网络与 rclone 授权'}")
+
         # 4. 读取刷新后的短效 access_token（严禁导出 refresh_token / client_secret）
-        cp_refreshed = configparser.ConfigParser()
+        cp_refreshed = configparser.ConfigParser(interpolation=None)
         cp_refreshed.read(tmp_conf, encoding="utf-8")
         refreshed_tok = json.loads(cp_refreshed["gdrive"]["token"])
         access_token = str(refreshed_tok.get("access_token") or "").strip()
         expires_at = str(refreshed_tok.get("expiry") or "").strip()
         if not access_token:
             raise RuntimeError("刷新后未能读取到有效的 access_token")
+        if need_refresh and (expires_at.startswith("2000-01-01") or _needs_force_refresh(refreshed_tok)):
+            raise RuntimeError("rclone 令牌刷新未生效（refresh_token 可能已失效），请重新授权 Google Drive")
 
     manifest = {
         "schema_version": 1,

@@ -1,17 +1,31 @@
 #!/bin/bash
-# 在 Colab 容器内部执行的统一部署脚本（支持 NInfer / NInfer-all / llama.cpp）
-# 推理服务健康上线后，如开启 auto_cache_drive 则低优先级后台原子回传新模型到 Google Drive。
+# 在 Colab 容器内部执行的统一部署脚本（支持 NInfer / NInfer-all / llama.cpp / sd.cpp / vLLM-Omni）
+# 推理服务健康上线后，如开启 auto_cache_drive 则低优先级后台原子回传新模型与新运行时到 Google Drive。
 set -euo pipefail
 umask 077
 
 export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
-LOG="/content/logs/deploy-unified.log"
-STATE_FILE="/content/logs/deploy-unified.state"
+CONTENT_ROOT="${COLAB_CONTENT_ROOT:-/content}"
+DRIVE_API_DIR="${COLAB_DRIVE_API_DIR:-/root/.config/colab-drive}"
+HF_TOKEN_DIR="${COLAB_HF_TOKEN_DIR:-/root/.config/colab-hf}"
+DRIVE_API_FILE="/root/.config/colab-drive/api.json"
+[ -n "${COLAB_DRIVE_API_DIR:-}" ] && DRIVE_API_FILE="${DRIVE_API_DIR}/api.json"
+HF_TOKEN_FILE="${HF_TOKEN_DIR}/token"
+SPEC_FILE="${CONTENT_ROOT}/deploy-spec.json"
+RESTORE_PY="${CONTENT_ROOT}/restore_cache.py"
+SUPERVISE_PY="${CONTENT_ROOT}/supervise.py"
+
+LOG="${CONTENT_ROOT}/logs/deploy-unified.log"
+STATE_FILE="${CONTENT_ROOT}/logs/deploy-unified.state"
 DEPLOY_ID="${NINFER_DEPLOY_ID:-deploy-manual}"
 HANDOFF_SUPERVISE=0
 FAILED_WRITTEN=0
-mkdir -p /content/logs /content/models
+SD_SERVER_FRESH_INSTALL=0
+VLLM_OMNI_FRESH_INSTALL=0
+ACTIVE_DRV_HDR=""
+ACTIVE_DRV_DEST=""
+mkdir -p "${CONTENT_ROOT}/logs" "${CONTENT_ROOT}/models"
 exec >>"$LOG" 2>&1
 
 stamp() { date '+%F %T'; }
@@ -20,44 +34,86 @@ write_state() { printf '%s\n' "$1" > "$STATE_FILE"; }
 fail() { FAILED_WRITTEN=1; write_state "FAILED:${DEPLOY_ID}:$*"; log "DEPLOY_FAILED(${DEPLOY_ID}): $*"; exit 1; }
 on_exit() {
   local rc=$?
-  rm -f /content/.drive-api.json /content/.rclone.conf /root/.config/colab-drive/api.json /root/.config/rclone/rclone.conf 2>/dev/null || true
+  rm -f "${CONTENT_ROOT}/.drive-api.json" "${CONTENT_ROOT}/.hf-token" "${CONTENT_ROOT}/.rclone.conf" \
+    "$DRIVE_API_FILE" "$HF_TOKEN_FILE" /root/.config/rclone/rclone.conf \
+    "${ACTIVE_DRV_HDR:-}" "${ACTIVE_DRV_DEST:-}" 2>/dev/null || true
   if [ "$HANDOFF_SUPERVISE" -eq 0 ] && [ "$FAILED_WRITTEN" -eq 0 ]; then
     write_state "FAILED:${DEPLOY_ID}:unexpected-exit(rc=${rc})"
     log "DEPLOY_FAILED(${DEPLOY_ID}): unexpected-exit(rc=${rc})"
   fi
 }
+trap 'exit 143' TERM
+trap 'exit 130' INT
 trap on_exit EXIT
 
 write_state "RUNNING:${DEPLOY_ID}"
-[ -f /content/deploy-spec.json ] || fail "缺少 /content/deploy-spec.json"
+[ -f "$SPEC_FILE" ] || fail "缺少 ${SPEC_FILE}"
 
 # 彻底清理任何旧版 rclone 凭据残留（严禁在 Colab 容器内安装或运行 rclone，否则会触发平台 18~60s 秒杀回收）
-rm -f /content/.rclone.conf /root/.config/rclone/rclone.conf 2>/dev/null || true
+rm -f "${CONTENT_ROOT}/.rclone.conf" /root/.config/rclone/rclone.conf 2>/dev/null || true
 
 # 若部署脚本直传了短效 Google Drive API v3 清单 /content/.drive-api.json，立即原子移入 700/600 受限目录
-DRIVE_API_FILE="/root/.config/colab-drive/api.json"
-if [ -f /content/.drive-api.json ]; then
-  mkdir -p /root/.config/colab-drive && chmod 700 /root/.config/colab-drive
-  mv -f /content/.drive-api.json "$DRIVE_API_FILE"
+if [ -f "${CONTENT_ROOT}/.drive-api.json" ]; then
+  mkdir -p "$DRIVE_API_DIR" && chmod 700 "$DRIVE_API_DIR"
+  if [ "$CONTENT_ROOT" = "/content" ]; then
+    mv -f /content/.drive-api.json "$DRIVE_API_FILE"
+  else
+    mv -f "${CONTENT_ROOT}/.drive-api.json" "$DRIVE_API_FILE"
+  fi
   chmod 600 "$DRIVE_API_FILE"
   log "已安全安装短效云盘直连凭据到 ${DRIVE_API_FILE}（权限 600，零 rclone 原生 HTTPS 秒启）"
 fi
 
-ENGINE="$(python3 -c 'import json; print(json.load(open("/content/deploy-spec.json")).get("engine","ninfer"))')"
-AUTO_CACHE="$(python3 -c 'import json; print("true" if json.load(open("/content/deploy-spec.json")).get("auto_cache_drive", True) else "false")')"
-DRIVE_MODELS_DIR="$(python3 -c 'import json; d = str(json.load(open("/content/deploy-spec.json")).get("drive_models_dir") or "").strip(); print(d if (d and "/" not in d and "\\" not in d and ".." not in d) else "LLM_Models")')"
+# 若部署脚本直传了临时 HF_TOKEN /content/.hf-token，立即原子移入 700/600 受限目录，权重拉取完即刻销毁
+if [ -f "${CONTENT_ROOT}/.hf-token" ]; then
+  mkdir -p "$HF_TOKEN_DIR" && chmod 700 "$HF_TOKEN_DIR"
+  mv -f "${CONTENT_ROOT}/.hf-token" "$HF_TOKEN_FILE"
+  chmod 600 "$HF_TOKEN_FILE"
+  log "已安全安装临时 HF 访问凭据到 ${HF_TOKEN_FILE}（权限 600，权重拉取后立即销毁）"
+fi
+
+ENGINE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("engine","ninfer"))' "$SPEC_FILE")"
+AUTO_CACHE="$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1])).get("auto_cache_drive", True) else "false")' "$SPEC_FILE")"
+DRIVE_MODELS_DIR="$(python3 -c 'import json, sys; d = str(json.load(open(sys.argv[1])).get("drive_models_dir") or "").strip(); print(d if (d and "/" not in d and "\\" not in d and ".." not in d) else "LLM_Models")' "$SPEC_FILE")"
 export DRIVE_MODELS_DIR
 log "开始远端统一部署流程（批次：${DEPLOY_ID}，引擎：${ENGINE}，自动回传 Drive：${AUTO_CACHE}，云盘目录：${DRIVE_MODELS_DIR}）"
 
-# 1. 基础依赖（curl / git / unzip / zstd；严禁在 Colab 容器内安装 rclone）
-# NInfer 预编译包动态链接 liburing.so.2（及可选 libhwloc），命中云盘预编译缓存时跳过源码编译也必须补齐运行时库
-(command -v zstd >/dev/null && command -v curl >/dev/null && command -v unzip >/dev/null && ldconfig -p 2>/dev/null | grep -q 'liburing\.so\.2') || {
-  log "安装 zstd、unzip、liburing2 与必要系统运行库"
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    curl git unzip zstd liburing2 >/dev/null 2>&1 || fail "安装基础系统依赖"
+# 0. 磁盘水位前置 Fail-Fast 检查（S10）：拉取权重前核验可用空间 >= 缺失资产总大小 + 安全余量（默认 8 GiB）
+check_disk_headroom() {
+  local avail_bytes=""
+  if [ -n "${DEPLOY_DISK_FREE_BYTES_OVERRIDE:-}" ]; then
+    avail_bytes="${DEPLOY_DISK_FREE_BYTES_OVERRIDE}"
+  else
+    avail_bytes="$(df -PB1 "$CONTENT_ROOT" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  fi
+  local check_cmd=(python3 "$RESTORE_PY" --check-disk "$SPEC_FILE" --target-dir "${CONTENT_ROOT}/models")
+  if [[ "$avail_bytes" =~ ^[0-9]+$ ]]; then
+    check_cmd+=(--free-bytes "$avail_bytes")
+  fi
+  if ! "${check_cmd[@]}"; then
+    fail "insufficient-disk"
+  fi
 }
 
-if [ -f /content/frpc.toml ]; then
+check_disk_headroom
+
+# 1. 基础依赖（curl / git / unzip / zstd；严禁在 Colab 容器内安装 rclone）
+# NInfer 预编译包动态链接 liburing.so.2（及可选 libhwloc），命中云盘预编译缓存时跳过源码编译也必须补齐运行时库
+if [ "$ENGINE" = "ninfer" ] || [ "$ENGINE" = "ninfer-all" ]; then
+  (command -v zstd >/dev/null && command -v curl >/dev/null && command -v unzip >/dev/null && ldconfig -p 2>/dev/null | grep -q 'liburing\.so\.2') || {
+    log "安装 zstd、unzip、liburing2 与必要系统运行库"
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      curl git unzip zstd liburing2 >/dev/null 2>&1 || fail "安装基础系统依赖"
+  }
+else
+  (command -v zstd >/dev/null && command -v curl >/dev/null && command -v unzip >/dev/null) || {
+    log "安装 curl、unzip 与 zstd 基础工具"
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      curl git unzip zstd >/dev/null 2>&1 || fail "安装基础系统依赖"
+  }
+fi
+
+if [ -f "${CONTENT_ROOT}/frpc.toml" ]; then
   command -v frpc >/dev/null || {
     FRP_VER="${FRP_VERSION:-0.72.1}"
     FRP_SHA="${FRP_SHA256:-2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394}"
@@ -72,45 +128,64 @@ if [ -f /content/frpc.toml ]; then
       rm -rf /tmp/frpc.tgz "/tmp/frp_${FRP_VER}_linux_amd64" || fail "安装 frpc"
   }
 else
-  log "未检测到 /content/frpc.toml，跳过 frpc 安装（本机 SSH 端口转发模式）"
+  log "未检测到 ${CONTENT_ROOT}/frpc.toml，跳过 frpc 安装（本机 SSH 端口转发模式）"
 fi
 
-install_llama_server() {
-  if [ -x /content/llama.cpp/llama-server ]; then
-    log "检测到本地已有 llama-server"
-    return 0
+# 辅助：从 Drive 挂载或 Drive API v3 拉取命名归档文件到目标路径
+fetch_drive_named_archive() {
+  local archive_name="$1"
+  local dest_file="$2"
+  local mounted_src="${CONTENT_ROOT}/drive/MyDrive/${DRIVE_MODELS_DIR}/${archive_name}"
+  if [ -f "$mounted_src" ]; then
+    cp -f "$mounted_src" "$dest_file" 2>/dev/null && return 0
   fi
-  mkdir -p /content/llama.cpp
-  log "准备下载 llama-server 预编译 CUDA 版本"
   if [ -f "$DRIVE_API_FILE" ]; then
-    local llama_fid=""
-    llama_fid="$(python3 - "$DRIVE_API_FILE" <<'PY' 2>/dev/null || true
+    local fid=""
+    fid="$(python3 - "$DRIVE_API_FILE" "$archive_name" <<'PY' 2>/dev/null || true
 import json, sys
 d = json.load(open(sys.argv[1]))
-it = (d.get("files") or {}).get("llama-server-ubuntu-x64-cuda.tar.gz")
+it = (d.get("files") or {}).get(sys.argv[2])
 if isinstance(it, dict) and it.get("id"):
     print(it["id"])
 PY
 )"
-    if [ -n "$llama_fid" ]; then
+    if [ -n "$fid" ]; then
       local hdr_tmp
-      hdr_tmp="$(mktemp /tmp/.llama-drv.XXXXXX)"
+      hdr_tmp="$(mktemp /tmp/.drv-hdr.XXXXXX)"
+      ACTIVE_DRV_HDR="$hdr_tmp"
+      ACTIVE_DRV_DEST="$dest_file"
       chmod 600 "$hdr_tmp"
       python3 - "$DRIVE_API_FILE" "$hdr_tmp" <<'PY' 2>/dev/null || true
 import json, sys
 d = json.load(open(sys.argv[1]))
 open(sys.argv[2], "w").write("Authorization: Bearer " + str(d.get("access_token", "")) + "\n")
 PY
-      if curl -fsSL --connect-timeout 20 -H "@${hdr_tmp}" -o /tmp/llama-cuda.tar.gz \
-        "https://www.googleapis.com/drive/v3/files/${llama_fid}?alt=media&acknowledgeAbuse=true" 2>/dev/null; then
+      if curl -fsSL --connect-timeout 20 -H "@${hdr_tmp}" -o "$dest_file" \
+        "https://www.googleapis.com/drive/v3/files/${fid}?alt=media&acknowledgeAbuse=true" 2>/dev/null; then
         rm -f "$hdr_tmp"
-        tar -xzf /tmp/llama-cuda.tar.gz -C /content/llama.cpp && rm -f /tmp/llama-cuda.tar.gz && chmod +x /content/llama.cpp/llama-server 2>/dev/null &&
-          LD_LIBRARY_PATH="/content/llama.cpp:${LD_LIBRARY_PATH:-}" /content/llama.cpp/llama-server --version >/dev/null 2>&1 && return 0
-        rm -f /tmp/llama-cuda.tar.gz
-      else
-        rm -f "$hdr_tmp"
+        ACTIVE_DRV_HDR=""
+        ACTIVE_DRV_DEST=""
+        return 0
       fi
+      rm -f "$hdr_tmp" "$dest_file"
+      ACTIVE_DRV_HDR=""
+      ACTIVE_DRV_DEST=""
     fi
+  fi
+  return 1
+}
+
+install_llama_server() {
+  if [ -x "${CONTENT_ROOT}/llama.cpp/llama-server" ]; then
+    log "检测到本地已有 llama-server"
+    return 0
+  fi
+  mkdir -p "${CONTENT_ROOT}/llama.cpp"
+  log "准备下载 llama-server 预编译 CUDA 版本"
+  if fetch_drive_named_archive "llama-server-ubuntu-x64-cuda.tar.gz" /tmp/llama-cuda.tar.gz; then
+    tar -xzf /tmp/llama-cuda.tar.gz -C "${CONTENT_ROOT}/llama.cpp" && rm -f /tmp/llama-cuda.tar.gz && chmod +x "${CONTENT_ROOT}/llama.cpp/llama-server" 2>/dev/null &&
+      LD_LIBRARY_PATH="${CONTENT_ROOT}/llama.cpp:${LD_LIBRARY_PATH:-}" "${CONTENT_ROOT}/llama.cpp/llama-server" --version >/dev/null 2>&1 && return 0
+    rm -f /tmp/llama-cuda.tar.gz
   fi
 
   local dl_url=""
@@ -150,10 +225,10 @@ PY
     if [ -n "$found_bin" ]; then
       local found_dir
       found_dir="$(dirname "$found_bin")"
-      cp -a "$found_dir"/. /content/llama.cpp/
-      chmod +x /content/llama.cpp/llama-server
+      cp -a "$found_dir"/. "${CONTENT_ROOT}/llama.cpp/"
+      chmod +x "${CONTENT_ROOT}/llama.cpp/llama-server"
       rm -rf /tmp/llama-extract /tmp/llama-bin.zip /tmp/llama-bin.tgz
-      if LD_LIBRARY_PATH="/content/llama.cpp:${LD_LIBRARY_PATH:-}" /content/llama.cpp/llama-server --version >/dev/null 2>&1; then
+      if LD_LIBRARY_PATH="${CONTENT_ROOT}/llama.cpp:${LD_LIBRARY_PATH:-}" "${CONTENT_ROOT}/llama.cpp/llama-server" --version >/dev/null 2>&1; then
         log "预编译 llama-server 就绪"
         return 0
       fi
@@ -171,19 +246,149 @@ PY
   cmake -S /tmp/llama-src -B /tmp/llama-src/build -G Ninja \
     -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON || fail "llama.cpp CMake 配置"
   cmake --build /tmp/llama-src/build --target llama-server -j"$(nproc)" || fail "编译 llama-server"
-  cp -a /tmp/llama-src/build/bin/. /content/llama.cpp/
-  chmod +x /content/llama.cpp/llama-server
-  [ -x /content/llama.cpp/llama-server ] || fail "缺少 llama-server 可执行文件"
+  cp -a /tmp/llama-src/build/bin/. "${CONTENT_ROOT}/llama.cpp/"
+  chmod +x "${CONTENT_ROOT}/llama.cpp/llama-server"
+  [ -x "${CONTENT_ROOT}/llama.cpp/llama-server" ] || fail "缺少 llama-server 可执行文件"
+}
+
+install_sd_server() {
+  if [ -x "${CONTENT_ROOT}/sd.cpp/sd-server" ]; then
+    log "检测到本地已有 sd-server"
+    return 0
+  fi
+  mkdir -p "${CONTENT_ROOT}/sd.cpp"
+  log "准备恢复或下载 sd-server 预编译 CUDA12 版本"
+  if fetch_drive_named_archive "sd-server-ubuntu-x64-cuda12.tar.gz" /tmp/sd-cuda12.tar.gz; then
+    if tar -xzf /tmp/sd-cuda12.tar.gz -C "${CONTENT_ROOT}/sd.cpp" 2>/dev/null; then
+      chmod +x "${CONTENT_ROOT}/sd.cpp/sd-server" 2>/dev/null || true
+    fi
+    rm -f /tmp/sd-cuda12.tar.gz
+    if [ -x "${CONTENT_ROOT}/sd.cpp/sd-server" ] && \
+       LD_LIBRARY_PATH="${CONTENT_ROOT}/sd.cpp:${LD_LIBRARY_PATH:-}" "${CONTENT_ROOT}/sd.cpp/sd-server" --help >/dev/null 2>&1; then
+      log "已从 Drive 缓存恢复 sd-server"
+      return 0
+    fi
+  fi
+
+  local dl_url=""
+  dl_url="$(python3 - <<'PY'
+import json, urllib.request
+try:
+    req = urllib.request.Request(
+        "https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest",
+        headers={"User-Agent": "colab-console/6.2"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read().decode("utf-8", errors="ignore"))
+    assets = data.get("assets") or []
+    prefix = "https://github.com/leejet/stable-diffusion.cpp/releases/download/"
+    search_orders = (
+        ["ubuntu", "x64", "cuda12"],
+        ["ubuntu", "x86_64", "cuda12"],
+        ["linux", "x64", "cuda12"],
+        ["linux", "x86_64", "cuda12"],
+        ["ubuntu", "x64", "cuda"],
+        ["linux", "x64", "cuda"],
+        ["linux", "cuda"],
+    )
+    for kw_list in search_orders:
+        for a in assets:
+            name = (a.get("name") or "").lower()
+            url = a.get("browser_download_url") or ""
+            if url.startswith(prefix) and name.endswith((".zip", ".tar.gz")) and all(k in name for k in kw_list):
+                print(url)
+                raise SystemExit(0)
+except Exception:
+    pass
+PY
+)"
+  if [[ "$dl_url" == https://github.com/leejet/stable-diffusion.cpp/releases/download/* ]]; then
+    log "下载 sd-server 预编译包：$dl_url"
+    rm -rf /tmp/sd-extract /tmp/sd-bin.zip /tmp/sd-bin.tgz
+    mkdir -p /tmp/sd-extract
+    if [[ "$dl_url" == *.zip ]]; then
+      curl -fL --retry 3 -o /tmp/sd-bin.zip "$dl_url" && unzip -qo /tmp/sd-bin.zip -d /tmp/sd-extract || true
+    else
+      curl -fL --retry 3 -o /tmp/sd-bin.tgz "$dl_url" && tar -xzf /tmp/sd-bin.tgz -C /tmp/sd-extract || true
+    fi
+    local found_bin=""
+    found_bin="$(find /tmp/sd-extract -type f -name 'sd-server' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found_bin" ]; then
+      local found_dir
+      found_dir="$(dirname "$found_bin")"
+      cp -a "$found_dir"/. "${CONTENT_ROOT}/sd.cpp/"
+      chmod +x "${CONTENT_ROOT}/sd.cpp/sd-server"
+      rm -rf /tmp/sd-extract /tmp/sd-bin.zip /tmp/sd-bin.tgz
+      if LD_LIBRARY_PATH="${CONTENT_ROOT}/sd.cpp:${LD_LIBRARY_PATH:-}" "${CONTENT_ROOT}/sd.cpp/sd-server" --help >/dev/null 2>&1; then
+        SD_SERVER_FRESH_INSTALL=1
+        log "预编译 sd-server CUDA12 就绪"
+        return 0
+      fi
+    fi
+    rm -rf /tmp/sd-extract /tmp/sd-bin.zip /tmp/sd-bin.tgz
+  fi
+
+  fail "缺少可用的 sd-server 预编译 CUDA12 程序"
+}
+
+install_vllm_omni() {
+  local venv_dir="${CONTENT_ROOT}/vllm-omni-venv"
+  if [ -x "${venv_dir}/bin/vllm" ]; then
+    log "检测到本地已有 vLLM-Omni 独立虚拟环境"
+    return 0
+  fi
+  log "准备恢复或安装 vLLM-Omni 独立虚拟环境（绝不污染系统 Python）"
+  if fetch_drive_named_archive "vllm-omni-runtime-cu12.tar.zst" /tmp/vllm-omni-runtime-cu12.tar.zst; then
+    rm -rf "${venv_dir}.staging"
+    mkdir -p "${venv_dir}.staging"
+    if zstd -dc /tmp/vllm-omni-runtime-cu12.tar.zst | tar -xf - -C "${venv_dir}.staging" 2>/dev/null && \
+       [ -x "${venv_dir}.staging/vllm-omni-venv/bin/vllm" ]; then
+      rm -rf "$venv_dir"
+      mv "${venv_dir}.staging/vllm-omni-venv" "$venv_dir"
+      rm -rf /tmp/vllm-omni-runtime-cu12.tar.zst "${venv_dir}.staging"
+      if "${venv_dir}/bin/python" -c "import vllm, vllm_omni" >/dev/null 2>&1; then
+        log "已从 Drive 缓存秒启恢复 vLLM-Omni 虚拟环境"
+        return 0
+      fi
+      log "Drive 恢复的 vLLM-Omni 虚拟环境自检未通过（Python 版本或依赖不匹配），回退重建"
+      rm -rf "$venv_dir"
+    else
+      rm -rf /tmp/vllm-omni-runtime-cu12.tar.zst "${venv_dir}.staging"
+    fi
+  fi
+
+  local vllm_ver="${VLLM_VERSION:-0.11.0}"
+  local omni_ver="${VLLM_OMNI_VERSION:-0.1.0}"
+  log "未命中 Drive 运行时缓存，创建独立 venv 并安装锁定版本 vllm==${vllm_ver}、vllm-omni==${omni_ver}"
+  rm -rf "$venv_dir"
+  python3 -m venv "$venv_dir" || fail "创建 vllm-omni 独立虚拟环境失败"
+  "${venv_dir}/bin/pip" install --no-cache-dir --upgrade pip >/dev/null 2>&1 || true
+  "${venv_dir}/bin/pip" install --no-cache-dir "vllm==${vllm_ver}" "vllm-omni==${omni_ver}" || fail "安装锁定版本 vllm/vllm-omni 失败"
+  [ -x "${venv_dir}/bin/vllm" ] || fail "缺少 ${venv_dir}/bin/vllm 可执行文件"
+  VLLM_OMNI_FRESH_INSTALL=1
+  log "vLLM-Omni 独立虚拟环境安装就绪"
 }
 
 # 2. 按引擎恢复运行时与模型权重
-log "开始恢复运行时与模型权重（Drive 优先，未命中自动走 Hugging Face 公开下载）"
+log "开始恢复运行时与模型权重（Drive 优先，未命中自动走 Hugging Face 下载）"
 rc=0
-python3 /content/restore_cache.py --spec /content/deploy-spec.json || rc=$?
+COLAB_HF_TOKEN_FILE="$HF_TOKEN_FILE" python3 "$RESTORE_PY" --spec "$SPEC_FILE" --root "$CONTENT_ROOT" --drive-api "$DRIVE_API_FILE" || rc=$?
+
+# 权重拉取完毕后立即销毁临时 HF_TOKEN（严禁残留到推理运行阶段）
+if [ -f "$HF_TOKEN_FILE" ] || [ -f "${CONTENT_ROOT}/.hf-token" ]; then
+  rm -f "$HF_TOKEN_FILE" "${CONTENT_ROOT}/.hf-token" 2>/dev/null || true
+  log "权重拉取阶段结束，已立即销毁临时 HF 访问凭据"
+fi
 
 if [ "$ENGINE" = "llama.cpp" ]; then
   [ "$rc" -eq 0 ] || fail "GGUF 权重恢复失败 rc=$rc"
   install_llama_server
+elif [ "$ENGINE" = "sd.cpp" ]; then
+  [ "$rc" -eq 0 ] || fail "sd.cpp 模型权重恢复失败 rc=$rc"
+  install_sd_server
+elif [ "$ENGINE" = "vllm-omni" ]; then
+  [ "$rc" -eq 0 ] || fail "vLLM-Omni 模型权重恢复失败 rc=$rc"
+  install_vllm_omni
 elif [ "$ENGINE" = "ninfer" ]; then
   if [ "$rc" -eq 10 ]; then
     log "未找到预编译 NInfer 二进制，回退源码编译"
@@ -191,14 +396,14 @@ elif [ "$ENGINE" = "ninfer" ]; then
       build-essential cmake ninja-build pkg-config libjpeg-dev libavformat-dev \
       libavcodec-dev libavutil-dev libswscale-dev libhwloc-dev liburing-dev \
       libcurl4-openssl-dev ffmpeg >/dev/null 2>&1 || fail "安装 NInfer 编译依赖"
-    [ -d /content/ninfer/.git ] || git clone --depth 1 https://github.com/Neroued/ninfer.git /content/ninfer || fail "克隆 ninfer"
-    cd /content/ninfer
+    [ -d "${CONTENT_ROOT}/ninfer/.git" ] || git clone --depth 1 https://github.com/Neroued/ninfer.git "${CONTENT_ROOT}/ninfer" || fail "克隆 ninfer"
+    cd "${CONTENT_ROOT}/ninfer"
     cmake --preset rtx5090-release || fail "CMake 配置"
     cmake --build build/rtx5090-release -j"$(nproc)" || fail "编译 ninfer"
   elif [ "$rc" -ne 0 ]; then
     fail "NInfer 缓存恢复失败 rc=$rc"
   fi
-  [ -x /content/ninfer/build/rtx5090-release/apps/ninfer-serve ] || fail "缺少 ninfer-serve"
+  [ -x "${CONTENT_ROOT}/ninfer/build/rtx5090-release/apps/ninfer-serve" ] || fail "缺少 ninfer-serve"
 elif [ "$ENGINE" = "ninfer-all" ]; then
   if [ "$rc" -eq 10 ]; then
     log "未找到预编译 NInfer-all 二进制，回退源码编译"
@@ -206,19 +411,20 @@ elif [ "$ENGINE" = "ninfer-all" ]; then
       build-essential cmake ninja-build pkg-config libjpeg-dev libavformat-dev \
       libavcodec-dev libavutil-dev libswscale-dev libhwloc-dev liburing-dev \
       libcurl4-openssl-dev ffmpeg >/dev/null 2>&1 || fail "安装 NInfer-all 编译依赖"
-    [ -d /content/ninfer-all/.git ] || git clone --depth 1 https://github.com/Neroued/ninfer-all.git /content/ninfer-all || fail "克隆 ninfer-all"
-    cd /content/ninfer-all
+    [ -d "${CONTENT_ROOT}/ninfer-all/.git" ] || git clone --depth 1 https://github.com/Neroued/ninfer-all.git "${CONTENT_ROOT}/ninfer-all" || fail "克隆 ninfer-all"
+    cd "${CONTENT_ROOT}/ninfer-all"
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release || fail "CMake 配置"
     cmake --build build -j"$(nproc)" || fail "编译 ninfer-all"
   elif [ "$rc" -ne 0 ]; then
     fail "NInfer-all 缓存恢复失败 rc=$rc"
   fi
-  [ -x /content/ninfer-all/build/apps/ninfer-serve ] || fail "缺少 ninfer-all ninfer-serve"
+  [ -x "${CONTENT_ROOT}/ninfer-all/build/apps/ninfer-serve" ] || fail "缺少 ninfer-all ninfer-serve"
 else
   fail "未知引擎：$ENGINE"
 fi
 
-chmod 600 /content/frpc.toml /content/ninfer.local.toml /content/ninfer-a100.ini /content/llama-server.json "$DRIVE_API_FILE" 2>/dev/null || true
+chmod 600 "${CONTENT_ROOT}/frpc.toml" "${CONTENT_ROOT}/ninfer.local.toml" "${CONTENT_ROOT}/ninfer-a100.ini" \
+  "${CONTENT_ROOT}/llama-server.json" "${CONTENT_ROOT}/sd-server.json" "${CONTENT_ROOT}/vllm-omni.json" "$DRIVE_API_FILE" 2>/dev/null || true
 
 # 3. 如启用自动回传 Drive，先拷贝本次快照并在 /health 200 后低优先级后台原子回传（绝不阻塞上线），随后立即销毁主凭据
 if [ "$AUTO_CACHE" = "true" ]; then
@@ -226,18 +432,42 @@ if [ "$AUTO_CACHE" = "true" ]; then
   SNAP_REPORT="$(mktemp /tmp/upload-report.XXXXXX.json)"
   SNAP_API="$(mktemp /tmp/upload-drive-api.XXXXXX.json)"
   chmod 600 "$SNAP_SPEC" "$SNAP_REPORT" "$SNAP_API" 2>/dev/null || true
-  cp -f /content/deploy-spec.json "$SNAP_SPEC" 2>/dev/null || true
-  [ -f /content/cache-fetch-report.json ] && cp -f /content/cache-fetch-report.json "$SNAP_REPORT" 2>/dev/null || true
+  cp -f "$SPEC_FILE" "$SNAP_SPEC" 2>/dev/null || true
+  [ -f "${CONTENT_ROOT}/cache-fetch-report.json" ] && cp -f "${CONTENT_ROOT}/cache-fetch-report.json" "$SNAP_REPORT" 2>/dev/null || true
   if [ -f "$DRIVE_API_FILE" ]; then
     cp -f "$DRIVE_API_FILE" "$SNAP_API" 2>/dev/null && chmod 600 "$SNAP_API" 2>/dev/null || true
   fi
   rm -f "$DRIVE_API_FILE" 2>/dev/null || true
   (
-    trap 'rm -f "$SNAP_SPEC" "$SNAP_REPORT" "$SNAP_API"' EXIT
+    BACKFILL_ARC=""
+    cleanup_backfill() {
+      rm -f "$SNAP_SPEC" "$SNAP_REPORT" "$SNAP_API" "${BACKFILL_ARC:-}" 2>/dev/null || true
+    }
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap cleanup_backfill EXIT
     for _ in $(seq 1 60); do
       if curl -sf -m 5 http://127.0.0.1:18080/health >/dev/null 2>&1; then
         log "服务健康 200，启动低优先级后台回传 Drive 任务（原生 Drive API v3，零 rclone）"
-        nice -n 15 python3 /content/restore_cache.py --upload-missing "$SNAP_SPEC" --report "$SNAP_REPORT" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
+        nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-missing "$SNAP_SPEC" --report "$SNAP_REPORT" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
+        if [ "$VLLM_OMNI_FRESH_INSTALL" -eq 1 ] && [ -x "${CONTENT_ROOT}/vllm-omni-venv/bin/vllm" ]; then
+          BACKFILL_ARC="$(mktemp /tmp/vllm-omni-backfill.XXXXXX)"
+          log "后台低优先级打包并回传 vllm-omni-runtime-cu12.tar.zst 至 Drive"
+          if nice -n 15 tar -cf - -C "$CONTENT_ROOT" vllm-omni-venv | nice -n 15 zstd -f -T0 -3 -q -o "$BACKFILL_ARC"; then
+            nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-archive "$BACKFILL_ARC" --remote-name "vllm-omni-runtime-cu12.tar.zst" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
+          fi
+          rm -f "$BACKFILL_ARC"
+          BACKFILL_ARC=""
+        fi
+        if [ "$SD_SERVER_FRESH_INSTALL" -eq 1 ] && [ -x "${CONTENT_ROOT}/sd.cpp/sd-server" ]; then
+          BACKFILL_ARC="$(mktemp /tmp/sd-server-backfill.XXXXXX)"
+          log "后台低优先级打包并回传 sd-server-ubuntu-x64-cuda12.tar.gz 至 Drive"
+          if nice -n 15 tar -czf "$BACKFILL_ARC" -C "${CONTENT_ROOT}/sd.cpp" .; then
+            nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-archive "$BACKFILL_ARC" --remote-name "sd-server-ubuntu-x64-cuda12.tar.gz" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
+          fi
+          rm -f "$BACKFILL_ARC"
+          BACKFILL_ARC=""
+        fi
         break
       fi
       sleep 10
@@ -251,15 +481,18 @@ fi
 pkill -f '[p]ython3 /content/supervise\.py' 2>/dev/null || true
 pkill -x ninfer-serve 2>/dev/null || true
 pkill -x llama-server 2>/dev/null || true
+pkill -x sd-server 2>/dev/null || true
+pkill -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true
+pkill -x vllm 2>/dev/null || true
 pkill -x frpc 2>/dev/null || true
 for _i in 1 2 3 4 5 6 7 8 9 10; do
-  if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
+  if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x sd-server >/dev/null 2>&1 && ! pgrep -f '/content/vllm-omni-venv/bin/[v]llm' >/dev/null 2>&1 && ! pgrep -x vllm >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
     break
   fi
-  [ "$_i" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
+  [ "$_i" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
   sleep 1
 done
 log "启动 supervise.py 守护服务（批次：${DEPLOY_ID}，引擎：${ENGINE}）"
 HANDOFF_SUPERVISE=1
 export NINFER_DEPLOY_ID="$DEPLOY_ID"
-exec python3 /content/supervise.py
+exec python3 "$SUPERVISE_PY"

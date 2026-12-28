@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-PRIVATE_DIR = ROOT / "private"
+PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
 LOG_DIR = PRIVATE_DIR / "logs"
 WINDOW_LOG = LOG_DIR / "daily-window.log"
 ACQUIRE_LOG = LOG_DIR / "acquire-gpu.log"
@@ -55,6 +55,44 @@ def stamp():
 
 def short_hm():
     return datetime.now().strftime("%H:%M")
+
+
+def _pid_cmdline_matches(pid: int, keywords) -> bool:
+    if pid <= 1:
+        return False
+    cmd = ""
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            cmd = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except OSError:
+            cmd = ""
+    if not cmd:
+        try:
+            p = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2)
+            cmd = (p.stdout or "").strip()
+        except Exception:
+            return False
+    low = cmd.lower()
+    return any(k.lower() in low for k in keywords)
+
+
+QUOTA_CAP_KEYWORDS = (
+    "toomanyassignments",
+    "too_many_assignments",
+    "too many assignments",
+    "too many sessions",
+    "max concurrent",
+    "maximum concurrent assignments",
+    "exceeded maximum concurrent",
+    "too_many_active_runtimes",
+    "too many active runtimes",
+)
+
+
+def is_quota_cap_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(k in low for k in QUOTA_CAP_KEYWORDS)
 
 
 def env_int(name, default, low=0, high=10**9):
@@ -210,6 +248,8 @@ class ClusterOrchestrator:
                 "preferred_gpu": pref_slug,
                 "model_id": "" if s_ka_only else str((s_model or {}).get("model_id") or (s_model or {}).get("id") or ""),
                 "model_name": "仅保活（不部署模型）" if s_ka_only else str((s_model or {}).get("name") or ""),
+                "modality": "" if s_ka_only else str((s_model or {}).get("modality") or ""),
+                "engine": "" if s_ka_only else str((s_model or {}).get("engine") or ""),
                 "keepalive_only": s_ka_only,
                 "internal_port": s_port,
                 "round": 1,
@@ -369,15 +409,18 @@ class ClusterOrchestrator:
                 pass
 
     def _run_cancellable(self, cmd, env=None, timeout=120, log_file=None):
-        stdout_target = subprocess.PIPE
-        stderr_target = subprocess.STDOUT
+        import tempfile as _tf
         fh = None
+        tmp_cap = None
         proc = None
         if log_file is not None:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             fh = open(log_file, "a", encoding="utf-8")
             stdout_target = fh
-            stderr_target = subprocess.STDOUT
+        else:
+            tmp_cap = _tf.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+            stdout_target = tmp_cap
+        stderr_target = subprocess.STDOUT
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -396,8 +439,12 @@ class ClusterOrchestrator:
             while True:
                 rc = proc.poll()
                 if rc is not None:
-                    if fh is None and proc.stdout:
-                        out = proc.stdout.read() or ""
+                    if tmp_cap is not None:
+                        try:
+                            tmp_cap.seek(0)
+                            out = tmp_cap.read() or ""
+                        except Exception:
+                            out = ""
                     return rc, out
                 if self.stop_event.is_set() or time.monotonic() >= deadline:
                     try:
@@ -418,9 +465,10 @@ class ClusterOrchestrator:
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             pass
-                    if fh is None and proc.stdout:
+                    if tmp_cap is not None:
                         try:
-                            out = proc.stdout.read() or ""
+                            tmp_cap.seek(0)
+                            out = tmp_cap.read() or ""
                         except Exception:
                             out = ""
                     return (130 if self.stop_event.is_set() else 124), out
@@ -429,21 +477,30 @@ class ClusterOrchestrator:
             if proc is not None:
                 with self.lock:
                     self.active_procs.discard(proc)
-                if fh is None and proc.stdout:
-                    try:
-                        proc.stdout.close()
-                    except Exception:
-                        pass
             if fh is not None:
                 fh.close()
+            if tmp_cap is not None:
+                try:
+                    tmp_cap.close()
+                except OSError:
+                    pass
 
-    def probe_session(self, sess_name, mode="session"):
+    def probe_session_with_reason(self, sess_name, mode="session"):
+        """线程安全探测云端会话状态，直接返回 (state, reason) 元组避免多线程共享属性竞态。"""
         rc, out = self._run_cancellable(
             ["python3", str(ROOT / "scripts" / "ninfer" / "colab_state.py"), mode, sess_name],
             timeout=30,
         )
-        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip() in ("ONLINE", "OFFLINE", "UNKNOWN")]
-        return lines[-1] if (rc == 0 and lines) else "UNKNOWN"
+        raw_lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+        status_lines = [ln for ln in raw_lines if ln in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        diag_lines = [ln for ln in raw_lines if ln not in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        reason = diag_lines[-1][:140] if diag_lines else (f"rc={rc}" if rc != 0 else "")
+        state = status_lines[-1] if (rc == 0 and status_lines) else "UNKNOWN"
+        return state, reason
+
+    def probe_session(self, sess_name, mode="session"):
+        state, _ = self.probe_session_with_reason(sess_name, mode=mode)
+        return state
 
     def start_keepalive(self, sess_name):
         with self.lock:
@@ -504,10 +561,11 @@ class ClusterOrchestrator:
         if pid_file.is_file():
             try:
                 kp = int(pid_file.read_text(encoding="utf-8").strip())
-                try:
-                    os.killpg(os.getpgid(kp), signal.SIGTERM)
-                except OSError:
-                    os.kill(kp, signal.SIGTERM)
+                if _pid_cmdline_matches(kp, ("keepalive.sh", "bash")):
+                    try:
+                        os.killpg(os.getpgid(kp), signal.SIGTERM)
+                    except OSError:
+                        os.kill(kp, signal.SIGTERM)
             except Exception:
                 pass
             pid_file.unlink(missing_ok=True)
@@ -520,7 +578,7 @@ class ClusterOrchestrator:
             return
         try:
             fp = int(fwd_pid_file.read_text(encoding="utf-8").strip())
-            if fp > 1:
+            if fp > 1 and _pid_cmdline_matches(fp, ("ssh", "colab")):
                 try:
                     os.kill(fp, signal.SIGTERM)
                 except OSError:
@@ -651,7 +709,7 @@ class ClusterOrchestrator:
                 api_gpu, high_mem = GPU_SPECS[slug]
                 sess_name = session_name_for_slot(slug, slot_id)
 
-                st = self.probe_session(sess_name, mode="multi_allocate")
+                st, probe_reason = self.probe_session_with_reason(sess_name, mode="multi_allocate")
                 if st == "ONLINE":
                     acquired_slug, acquired_sess = slug, sess_name
                     with self.lock:
@@ -659,9 +717,11 @@ class ClusterOrchestrator:
                     self.log_acquire(slug, slot_id, f"READY session={sess_name}（已存在直接认领）")
                     break
                 if st != "OFFLINE":
+                    reason = probe_reason or "状态未明"
                     with self.lock:
-                        self.slots[slot_id]["last_error"] = "云端会话状态未确认（可能存在未登记孤儿机或网络波动），15s 后复探"
+                        self.slots[slot_id]["last_error"] = f"云端会话状态未确认（{reason}），15s 后复探"
                         self.slots[slot_id]["updated_at"] = stamp()
+                    self.log_acquire(slug, slot_id, f"PROBE state={st} reason={reason}（15s 后复探）")
                     self.write_snapshot()
                     self.stop_event.wait(15)
                     continue
@@ -707,19 +767,14 @@ class ClusterOrchestrator:
                     return
 
                 one_line = re.sub(r"\s+", " ", (out or "").strip())[:500] or f"分配失败 rc={rc}"
-                low_err = one_line.lower()
-                is_quota_cap = any(k in low_err for k in ("toomanyassignments", "too many assignments", "too many sessions", "max concurrent"))
+                is_quota_cap = is_quota_cap_error(one_line)
 
                 with self.lock:
-                    other_active = any(
-                        oid != slot_id and os_s["state"] in ("online", "deploying")
-                        for oid, os_s in self.slots.items()
-                    )
                     s = self.slots[slot_id]
-                    if is_quota_cap and other_active:
+                    if is_quota_cap:
                         s["state"] = "quota_cap"
                         s["quota_cap"] = True
-                        s["last_error"] = "Google 单账号并发上限，低频每 5 分钟复探（不影响已在线节点）"
+                        s["last_error"] = "Google 单账号并发上限（账号下已有在线实例占满名额），降频每 5 分钟复探"
                         s["next_retry_at"] = int(time.time()) + 300
                         s["updated_at"] = stamp()
                         wait_s = 300
@@ -734,7 +789,8 @@ class ClusterOrchestrator:
                         streak_now = s["fail_streak"]
                 self.write_snapshot()
 
-                if is_quota_cap and other_active:
+                if is_quota_cap:
+                    self.log_acquire(slug, slot_id, f"QUOTA_CAP Google 单账号并发上限，降频每 5 分钟复探（{one_line}）")
                     self.log_window(f"槽位 {slot_id} 触发 Google 单账号并发上限，降频每 5 分钟复探，不影响在线槽位")
                     self.stop_event.wait(300)
                     with self.lock:

@@ -1,13 +1,16 @@
-"""Restore NInfer/llama.cpp runtimes and weights on a Colab VM, with optional async Drive backfill.
+"""Restore NInfer/llama.cpp/sd.cpp/vLLM-Omni runtimes and weights on a Colab VM, with optional async Drive backfill.
 
-Anti-abuse architecture (v6.1):
+Anti-abuse architecture (v6.1+):
 - NEVER invokes the `rclone` binary inside Colab runtimes (Google Colab terminates runtimes
   within 18-60s when `rclone` runs inside a VM).
 - Instead, uses native `curl` and Python `urllib.request` directly against Google Drive API v3
   using a short-lived OAuth access_token and file manifest prepared locally by `prepare_drive_token.py`.
+- Optional HF_TOKEN is read strictly from a 0600 file (/root/.config/colab-hf/token) and passed
+  via temporary 0600 header file or child env, never placed in CLI arguments or plaintext logs.
 """
 import argparse
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -15,6 +18,7 @@ import random
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -32,11 +36,19 @@ class Asset:
     sha256: str
     repo: str = ''
     remote_path: str = ''
+    role: str = 'model'
+    allow_patterns: tuple = ()
 
 
 SAFE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$')
 HF_REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 DRIVE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{8,128}$')
+SAFE_PATTERN_RE = re.compile(r'^[A-Za-z0-9._*/?+\[\]-]{1,160}$')
+HF_SECRET_RE = re.compile(r'hf_[A-Za-z0-9]{10,}')
+BEARER_SECRET_RE = re.compile(r'\b(Bearer)\s+[^\s"\',}]+', re.I)
+
+DEFAULT_DISK_HEADROOM_BYTES = 8 * 1024 ** 3  # 8 GiB 安全水位余量
+HF_TOKEN_FILE = Path('/root/.config/colab-hf/token')
 
 # Drive metadata, 2026-12-14. Refresh explicitly when changing model or build.
 RUNTIME = {
@@ -70,9 +82,61 @@ DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3'
 DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3'
 
 
+def redact_secrets(text: str) -> str:
+    if not text:
+        return ''
+    s = BEARER_SECRET_RE.sub(r'\1 ***', str(text))
+    return HF_SECRET_RE.sub('hf_***', s)
+
+
 def log(stage, name, started, result):
-    print(f'CACHE stage={stage} asset={name} result={result} seconds={time.monotonic()-started:.2f}',
+    print(f'CACHE stage={stage} asset={name} result={redact_secrets(str(result))} seconds={time.monotonic()-started:.2f}',
           flush=True)
+
+
+def load_hf_token(token_path=None) -> str:
+    """从受限 0600 临时文件读取可选 HF_TOKEN（支持参数或 COLAB_HF_TOKEN_FILE 覆写）。"""
+    env_override = (os.environ.get('COLAB_HF_TOKEN_FILE') or '').strip()
+    path = Path(token_path) if token_path else (Path(env_override) if env_override else HF_TOKEN_FILE)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return ''
+        raw = path.read_text(encoding='utf-8').strip()
+        if not raw or '\r' in raw or '\n' in raw or '\x00' in raw:
+            return ''
+        return raw
+    except OSError:
+        return ''
+
+
+def build_hf_auth_header(token_path=None, token=None) -> dict:
+    """构造 Hugging Face HTTP 认证头字典；无有效 Token 时返回空字典。"""
+    tok = (token if token is not None else load_hf_token(token_path)).strip()
+    if not tok or '\r' in tok or '\n' in tok or '\x00' in tok:
+        return {}
+    return {'Authorization': f'Bearer {tok}'}
+
+
+def assert_safe_patterns(patterns):
+    cleaned = []
+    for pat in (patterns or ()):
+        if not isinstance(pat, str):
+            raise ValueError(f'unsafe allow_pattern type: {type(pat).__name__}')
+        s = pat.strip()
+        if (
+            not s
+            or '\r' in s
+            or '\n' in s
+            or '\x00' in s
+            or s.startswith('-')
+            or s.startswith('/')
+            or '\\' in s
+            or '..' in s
+            or not SAFE_PATTERN_RE.fullmatch(s)
+        ):
+            raise ValueError(f'unsafe allow_pattern: {pat!r}')
+        cleaned.append(s)
+    return tuple(cleaned)
 
 
 def assert_safe_asset(asset):
@@ -80,10 +144,17 @@ def assert_safe_asset(asset):
         raise ValueError(f'unsafe asset name: {asset.name!r}')
     if asset.repo and not HF_REPO_RE.fullmatch(asset.repo):
         raise ValueError(f'unsafe HF repo: {asset.repo!r}')
+    if asset.role == 'diffusers_repo':
+        if not asset.repo:
+            raise ValueError(f'diffusers_repo asset missing repo: {asset.name!r}')
+        assert_safe_patterns(asset.allow_patterns)
+        return
     rel = (asset.remote_path or asset.name).lstrip('/')
     parts = rel.split('/')
     if not parts or len(parts) > 8 or any(not p or p in ('.', '..') or not SAFE_NAME_RE.fullmatch(p) for p in parts):
         raise ValueError(f'unsafe remote_path: {asset.remote_path!r}')
+    if asset.allow_patterns:
+        assert_safe_patterns(asset.allow_patterns)
 
 
 def safe_child(base: Path, rel: str) -> Path:
@@ -94,7 +165,28 @@ def safe_child(base: Path, rel: str) -> Path:
     return target
 
 
+def _has_nonempty_weight_file(path: Path) -> bool:
+    try:
+        for p in path.rglob('*'):
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() in ('.safetensors', '.bin', '.gguf'):
+                if p.stat().st_size > 0:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def valid_diffusers_dir(path: Path, require_complete: bool = True) -> bool:
+    if not path.is_dir() or path.is_symlink():
+        return False
+    if require_complete and not (path / '.complete').is_file():
+        return False
+    return _has_nonempty_weight_file(path)
+
+
 def valid(path, asset):
+    if getattr(asset, 'role', 'model') == 'diffusers_repo':
+        return valid_diffusers_dir(path)
     if not path.is_file() or path.is_symlink():
         return False
     actual_size = path.stat().st_size
@@ -112,6 +204,70 @@ def valid(path, asset):
     ok = digest.hexdigest() == asset.sha256
     log('sha256', asset.name, start, 'ok' if ok else 'mismatch')
     return ok
+
+
+def _asset_from_spec_dict(raw: dict) -> Asset:
+    patterns = raw.get('allow_patterns') or ()
+    if isinstance(patterns, list):
+        patterns = tuple(patterns)
+    elif not isinstance(patterns, tuple):
+        patterns = ()
+    return Asset(
+        name=str(raw.get('name') or ''),
+        size=int(raw.get('size') or 0),
+        sha256=str(raw.get('sha256') or ''),
+        repo=str(raw.get('repo') or ''),
+        remote_path=str(raw.get('remote_path') or raw.get('name') or ''),
+        role=str(raw.get('role') or 'model'),
+        allow_patterns=patterns,
+    )
+
+
+def check_disk_space_for_spec(spec: dict, target_dir, headroom_bytes=None, free_bytes_override=None) -> dict:
+    """拉取权重前核验磁盘可用空间：需满足 尚未在本地存在的资产总字节数 + 安全余量（默认 8 GiB）。"""
+    if headroom_bytes is None:
+        env_hr = (os.environ.get('DEPLOY_DISK_HEADROOM_BYTES') or '').strip()
+        if env_hr:
+            try:
+                headroom = max(0, int(env_hr))
+            except ValueError:
+                headroom = DEFAULT_DISK_HEADROOM_BYTES
+        else:
+            headroom = DEFAULT_DISK_HEADROOM_BYTES
+    else:
+        headroom = max(0, int(headroom_bytes))
+
+    models_dir = Path(target_dir)
+    missing_bytes = 0
+    for raw in (spec.get('assets') or []):
+        if not isinstance(raw, dict) or not raw.get('name'):
+            continue
+        asset = _asset_from_spec_dict(raw)
+        assert_safe_asset(asset)
+        if models_dir.exists():
+            local_target = safe_child(models_dir, asset.name)
+            if valid(local_target, asset):
+                continue
+        missing_bytes += max(0, int(asset.size or 0))
+
+    if free_bytes_override is not None:
+        free_bytes = max(0, int(free_bytes_override))
+    else:
+        probe = models_dir
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free_bytes = shutil.disk_usage(probe).free
+
+    required_bytes = missing_bytes + headroom
+    shortfall = max(0, required_bytes - free_bytes)
+    return {
+        'ok': free_bytes >= required_bytes,
+        'missing_bytes': missing_bytes,
+        'headroom_bytes': headroom,
+        'required_bytes': required_bytes,
+        'free_bytes': free_bytes,
+        'shortfall_bytes': shortfall,
+    }
 
 
 def load_drive_api_config(conf_path=None):
@@ -142,8 +298,8 @@ def _drive_api_request_json(token: str, url: str, method: str = 'GET', payload=N
         return json.loads(raw) if raw.strip() else {}
 
 
-def _write_auth_header_file(tmp_dir: Path, token: str) -> Path:
-    hdr = tmp_dir / '.auth.hdr'
+def _write_auth_header_file(tmp_dir: Path, token: str, filename: str = '.auth.hdr') -> Path:
+    hdr = tmp_dir / filename
     fd = os.open(str(hdr), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as fh:
         fh.write(f'Authorization: Bearer {token}\n')
@@ -289,18 +445,159 @@ def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str
         raise
 
 
-def _hf_download_cmd(asset, tmp_dir, candidate):
+def _hf_download_cmd(asset, tmp_dir, candidate, hf_token: str = ''):
     remote_rel = (asset.remote_path or asset.name).lstrip('/')
     out_file = safe_child(Path(tmp_dir), remote_rel)
     if shutil.which('hf'):
         return ['hf', 'download', '--local-dir', tmp_dir, '--', asset.repo, remote_rel], out_file
     encoded_path = '/'.join(urllib.parse.quote(p, safe='') for p in remote_rel.split('/'))
     url = f'https://huggingface.co/{asset.repo}/resolve/main/{encoded_path}'
-    return ['curl', '-fL', '--retry', '3', '--retry-delay', '5', '-o', str(candidate), '--', url], candidate
+    cmd = ['curl', '-fL', '--retry', '3', '--retry-delay', '5']
+    if hf_token:
+        hdr_file = _write_auth_header_file(Path(tmp_dir), hf_token, filename='.hf-auth.hdr')
+        cmd += ['-H', f'@{hdr_file}']
+    cmd += ['-o', str(candidate), '--', url]
+    return cmd, candidate
 
 
-def fetch_with_source(asset, folder, drive, api_cfg=None):
+def _safe_extract_tar(archive: Path, dest_dir: Path, is_zst: bool = False):
+    dest_resolved = dest_dir.resolve()
+    if is_zst:
+        with subprocess.Popen(['zstd', '-dc', str(archive)], stdout=subprocess.PIPE) as zstd:
+            with tarfile.open(fileobj=zstd.stdout, mode='r|*') as tar:
+                for member in tar:
+                    target = (dest_resolved / member.name).resolve()
+                    if not target.is_relative_to(dest_resolved):
+                        raise ValueError(f'tar path escape blocked: {member.name!r}')
+                    if member.issym() or member.islnk():
+                        raise ValueError(f'tar symlink blocked: {member.name!r}')
+                    tar.extract(member, dest_resolved)
+            if zstd.wait():
+                raise ValueError('invalid zstd archive')
+    else:
+        with tarfile.open(archive, 'r:*') as tar:
+            for member in tar.getmembers():
+                target = (dest_resolved / member.name).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise ValueError(f'tar path escape blocked: {member.name!r}')
+                if member.issym() or member.islnk():
+                    raise ValueError(f'tar symlink blocked: {member.name!r}')
+            tar.extractall(dest_resolved)
+
+
+def _match_allow_patterns(rel_path: str, allow_patterns: tuple) -> bool:
+    if not allow_patterns:
+        return True
+    for pat in allow_patterns:
+        if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(Path(rel_path).name, pat):
+            return True
+    return False
+
+
+def fetch_diffusers_repo(asset, folder, drive, api_cfg=None, hf_token_path=None):
+    """拉取 Diffusers 目录仓（支持 allow_patterns 单精度白名单、Drive 打包缓存优先、可选 HF_TOKEN 安全认证）。"""
     assert_safe_asset(asset)
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    target_dir = safe_child(folder, asset.name)
+    start = time.monotonic()
+    if valid_diffusers_dir(target_dir):
+        log('local', asset.name, start, 'hit')
+        return target_dir, 'local'
+
+    cfg = api_cfg if api_cfg is not None else load_drive_api_config()
+    hf_token = load_hf_token(hf_token_path)
+
+    # 1. 优先尝试 Drive 中已缓存的目录归档（<name>.tar.zst 或 <name>.tar.gz）
+    if drive or (cfg and shutil.which('curl')):
+        for ext, is_zst in (('.tar.zst', True), ('.tar.gz', False)):
+            arc_name = f'{asset.name}{ext}'
+            arc_asset = Asset(name=arc_name, size=0, sha256='')
+            try:
+                with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                    tmp_path = Path(tmp)
+                    arc_file, arc_src = fetch_with_source(arc_asset, tmp_path, drive, api_cfg=cfg)
+                    stage_dir = tmp_path / 'extracted'
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    _safe_extract_tar(arc_file, stage_dir, is_zst=is_zst)
+                    extracted_root = stage_dir / asset.name if (stage_dir / asset.name).is_dir() else stage_dir
+                    if valid_diffusers_dir(extracted_root, require_complete=False):
+                        (extracted_root / '.complete').write_text('ok\n', encoding='utf-8')
+                        if target_dir.exists():
+                            shutil.rmtree(target_dir)
+                        shutil.move(str(extracted_root), str(target_dir))
+                        log(arc_src, asset.name, start, 'unpacked')
+                        return target_dir, arc_src
+            except Exception:
+                continue
+
+    # 2. Hugging Face 拉取（按 allow_patterns 过滤，Token 仅通过子进程 env 或 0600 header 文件传递）
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        tmp_path = Path(tmp)
+        stage_dir = tmp_path / 'repo'
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        child_env = os.environ.copy()
+        if hf_token:
+            child_env['HF_TOKEN'] = hf_token
+
+        hf_bin = shutil.which('hf') or shutil.which('huggingface-cli')
+        if hf_bin:
+            cmd = [hf_bin, 'download', '--local-dir', str(stage_dir)]
+            for pat in asset.allow_patterns:
+                cmd += ['--include', pat]
+            cmd += ['--', asset.repo]
+            subprocess.run(cmd, check=True, env=child_env, timeout=3600)
+        else:
+            headers = {'User-Agent': 'colab-console/6.2'}
+            headers.update(build_hf_auth_header(token=hf_token))
+            tree_url = f'https://huggingface.co/api/models/{asset.repo}/tree/main?recursive=true'
+            req = urllib.request.Request(tree_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                tree = json.loads(resp.read().decode('utf-8', errors='replace'))
+            files = [
+                str(item.get('path') or '')
+                for item in (tree if isinstance(tree, list) else [])
+                if isinstance(item, dict) and item.get('type') == 'file' and item.get('path')
+            ]
+            # 跳过 HF 仓库元数据隐藏文件（如 .gitattributes / .huggingface/*），避免被安全路径正则误拦截导致下载中断
+            visible_files = [
+                rel for rel in files
+                if not any(part.startswith('.') for part in rel.lstrip('/').split('/') if part)
+            ]
+            selected = [rel for rel in visible_files if _match_allow_patterns(rel, asset.allow_patterns)]
+            if not selected:
+                raise RuntimeError(f'no matching files in HF repo {asset.repo} for {asset.allow_patterns}')
+            hdr_file = _write_auth_header_file(tmp_path, hf_token, filename='.hf-auth.hdr') if hf_token else None
+            for rel in selected:
+                parts = rel.lstrip('/').split('/')
+                if any(not p or p in ('.', '..') or not SAFE_NAME_RE.fullmatch(p) for p in parts):
+                    raise ValueError(f'unsafe HF tree file path: {rel!r}')
+                dst = safe_child(stage_dir, rel.lstrip('/'))
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                encoded = '/'.join(urllib.parse.quote(p, safe='') for p in parts)
+                dl_url = f'https://huggingface.co/{asset.repo}/resolve/main/{encoded}'
+                cmd = ['curl', '-fL', '--retry', '3', '--retry-delay', '5']
+                if hdr_file is not None:
+                    cmd += ['-H', f'@{hdr_file}']
+                cmd += ['-o', str(dst), '--', dl_url]
+                subprocess.run(cmd, check=True, timeout=3600)
+
+        if not valid_diffusers_dir(stage_dir, require_complete=False):
+            raise RuntimeError(f'diffusers repo download incomplete: {asset.name}')
+        (stage_dir / '.complete').write_text('ok\n', encoding='utf-8')
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        shutil.move(str(stage_dir), str(target_dir))
+        log('hf', asset.name, start, 'downloaded')
+        return target_dir, 'hf'
+
+
+def fetch_with_source(asset, folder, drive, api_cfg=None, hf_token_path=None):
+    assert_safe_asset(asset)
+    folder = Path(folder)
+    if getattr(asset, 'role', 'model') == 'diffusers_repo':
+        return fetch_diffusers_repo(asset, folder, drive, api_cfg=api_cfg, hf_token_path=hf_token_path)
+
     folder.mkdir(parents=True, exist_ok=True)
     target = safe_child(folder, asset.name)
     start = time.monotonic()
@@ -310,6 +607,7 @@ def fetch_with_source(asset, folder, drive, api_cfg=None):
 
     cfg = api_cfg if api_cfg is not None else load_drive_api_config()
     drive_api_ready = bool(cfg and shutil.which('curl'))
+    hf_token = load_hf_token(hf_token_path)
     print(
         f'CACHE source_plan asset={asset.name} drive={"yes" if drive else "no"} '
         f'drive_api={"yes" if drive_api_ready else "no"}',
@@ -323,6 +621,7 @@ def fetch_with_source(asset, folder, drive, api_cfg=None):
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             tmp_path = Path(tmp)
             candidate = safe_child(tmp_path, asset.name)
+            child_env = None
             if source == 'drive':
                 src_path = safe_child(drive, asset.name)
                 if not src_path.is_file():
@@ -352,7 +651,10 @@ def fetch_with_source(asset, folder, drive, api_cfg=None):
                 ]
                 out_file = candidate
             else:
-                cmd, out_file = _hf_download_cmd(asset, tmp, candidate)
+                cmd, out_file = _hf_download_cmd(asset, tmp, candidate, hf_token=hf_token)
+                if hf_token and cmd and Path(cmd[0]).name in ('hf', 'huggingface-cli'):
+                    child_env = os.environ.copy()
+                    child_env['HF_TOKEN'] = hf_token
             start = time.monotonic()
             try:
                 if source == 'drive_api':
@@ -378,14 +680,13 @@ def fetch_with_source(asset, folder, drive, api_cfg=None):
                                     reason_tag = str((err_json.get('error') or {}).get('message') or '')[:80]
                             except Exception:
                                 reason_tag = ''
-                        err_stderr = ' '.join((proc.stderr or '').split())[:120]
-                        err_stderr = re.sub(r'Bearer\s+\S+', 'Bearer <REDACTED>', err_stderr, flags=re.I)
+                        err_stderr = redact_secrets(' '.join((proc.stderr or '').split())[:120])
                         last_err = f'http={http_code or "-"}:rc={proc.returncode}:{reason_tag or err_stderr or "error"}'
                         retryable = (
                             http_code in ('429', '500', '502', '503', '504')
                             or (http_code == '403' and any(
                                 k in (reason_tag or '').lower()
-                                for k in ('ratelimit', 'backend', 'quota', '')
+                                for k in ('ratelimit', 'backend', 'quota')
                             ) and 'downloadquotaexceeded' not in (reason_tag or '').lower())
                             or proc.returncode in (18, 28, 35, 52, 56)
                         )
@@ -399,7 +700,7 @@ def fetch_with_source(asset, folder, drive, api_cfg=None):
                         log(source, asset.name, start, last_err)
                         continue
                 else:
-                    subprocess.run(cmd, check=True, timeout=3600 if source == 'hf' else 600)
+                    subprocess.run(cmd, check=True, env=child_env, timeout=3600 if source == 'hf' else 600)
             except (OSError, subprocess.SubprocessError) as exc:
                 log(source, asset.name, start, type(exc).__name__)
                 continue
@@ -411,8 +712,8 @@ def fetch_with_source(asset, folder, drive, api_cfg=None):
     raise RuntimeError(f'no verified copy of {asset.name}')
 
 
-def fetch(asset, folder, drive, api_cfg=None):
-    target, _ = fetch_with_source(asset, folder, drive, api_cfg=api_cfg)
+def fetch(asset, folder, drive, api_cfg=None, hf_token_path=None):
+    target, _ = fetch_with_source(asset, folder, drive, api_cfg=api_cfg, hf_token_path=hf_token_path)
     return target
 
 
@@ -433,6 +734,64 @@ def publish(source, folder, asset):
         if target.exists():
             raise FileExistsError(target.name)
         staged.rename(target)
+
+
+def upload_runtime_archive_to_drive(local_archive, remote_name, drive, drive_api_path=None):
+    """低优先级后台原子回传单个已打包运行时归档（如 vllm-omni-runtime-cu12.tar.zst）至 Drive。"""
+    local_file = Path(local_archive)
+    if not local_file.is_file() or local_file.stat().st_size <= 0:
+        return 0
+    arc_asset = Asset(name=str(remote_name), size=local_file.stat().st_size, sha256='')
+    assert_safe_asset(arc_asset)
+
+    api_cfg = load_drive_api_config(drive_api_path)
+    drive_api_ready = bool(api_cfg and api_cfg.get('folder_id') and shutil.which('curl'))
+    if not drive and not drive_api_ready:
+        print(f'CACHE stage=upload-runtime asset={remote_name} result=skipped-no-drive seconds=0.00', flush=True)
+        return 0
+
+    with open(UPLOAD_LOCK, 'a+', encoding='utf-8') as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f'CACHE stage=upload-runtime asset={remote_name} result=skipped-locked seconds=0.00', flush=True)
+            return 0
+        try:
+            expected_size = local_file.stat().st_size
+            start = time.monotonic()
+            if drive_api_ready:
+                remote_sz = drive_api_remote_size(remote_name, api_cfg=api_cfg)
+                if remote_sz == -1:
+                    log('upload-runtime', remote_name, start, 'skipped-probe-error')
+                    return 0
+                if remote_sz is not None and remote_sz == expected_size:
+                    log('upload-runtime', remote_name, start, 'skipped-exists')
+                    return 0
+                free_bytes = drive_api_remote_free_bytes(api_cfg=api_cfg)
+                if free_bytes is not None and free_bytes < expected_size + 256 * 1024 * 1024:
+                    log('upload-runtime', remote_name, start, 'skipped-quota-full')
+                    return 0
+                try:
+                    _drive_api_resumable_upload(api_cfg, local_file, remote_name)
+                    log('upload-runtime', remote_name, start, 'ok')
+                except Exception as exc:
+                    log('upload-runtime', remote_name, start, f'warn-{type(exc).__name__}')
+            elif drive:
+                try:
+                    drive.mkdir(parents=True, exist_ok=True)
+                    target = safe_child(drive, remote_name)
+                    if target.exists() and target.stat().st_size == expected_size:
+                        log('upload-runtime', remote_name, start, 'skipped-exists')
+                        return 0
+                    if target.exists():
+                        target.unlink()
+                    publish(local_file, drive, arc_asset)
+                    log('upload-runtime', remote_name, start, 'ok')
+                except Exception as exc:
+                    log('upload-runtime', remote_name, start, f'warn-{type(exc).__name__}')
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return 0
 
 
 def upload_missing_to_drive(root, spec_path, drive, report_path=None, drive_api_path=None):
@@ -466,18 +825,14 @@ def upload_missing_to_drive(root, spec_path, drive, report_path=None, drive_api_
                 name = str(raw.get('name') or '')
                 if not name:
                     continue
+                if str(raw.get('role') or 'model') == 'diffusers_repo':
+                    continue
                 src_kind = report.get(name, '')
                 if src_kind in ('drive', 'drive_api', 'rclone'):
                     continue
-                asset = Asset(
-                    name=name,
-                    size=int(raw.get('size') or 0),
-                    sha256=str(raw.get('sha256') or ''),
-                    repo=str(raw.get('repo') or ''),
-                    remote_path=str(raw.get('remote_path') or name),
-                )
+                asset = _asset_from_spec_dict(raw)
                 assert_safe_asset(asset)
-                local_file = safe_child(root / 'models', name)
+                local_file = safe_child(Path(root) / 'models', name)
                 if not valid(local_file, asset):
                     continue
                 expected_size = asset.size or local_file.stat().st_size
@@ -603,22 +958,20 @@ def restore(root, gpu, drive):
     return ready
 
 
-def restore_from_spec(root, spec_path, drive):
+def restore_from_spec(root, spec_path, drive, hf_token_path=None, drive_api_path=None):
     """按 deploy-spec.json 动态恢复运行时与指定模型权重，并记录每件资产来源。"""
+    root = Path(root)
     spec = json.loads(Path(spec_path).read_text(encoding='utf-8'))
     engine = spec.get('engine') or 'ninfer'
     assets = [
-        Asset(
-            name=str(a['name']),
-            size=int(a.get('size') or 0),
-            sha256=str(a.get('sha256') or ''),
-            repo=str(a.get('repo') or ''),
-            remote_path=str(a.get('remote_path') or a['name']),
-        )
+        _asset_from_spec_dict(a)
         for a in (spec.get('assets') or [])
-        if a.get('name')
+        if isinstance(a, dict) and a.get('name')
     ]
     if not assets:
+        if engine == 'vllm-omni' and spec.get('repo'):
+            log('total', engine, time.monotonic(), 'ready')
+            return True
         raise RuntimeError('deploy-spec.json 缺少模型资产定义')
     for a in assets:
         assert_safe_asset(a)
@@ -626,7 +979,7 @@ def restore_from_spec(root, spec_path, drive):
     start = time.monotonic()
     sources = {}
     runtime_ready = True
-    api_cfg = load_drive_api_config()
+    api_cfg = load_drive_api_config(Path(drive_api_path) if drive_api_path else DRIVE_API_CONF)
     with ThreadPoolExecutor(max_workers=2) as pool:
         build_future = None
         if engine == 'ninfer':
@@ -635,7 +988,7 @@ def restore_from_spec(root, spec_path, drive):
             build_future = pool.submit(runtime, root, 'a100', drive, api_cfg)
 
         weight_futures = [
-            (asset.name, pool.submit(fetch_with_source, asset, root / 'models', drive, api_cfg))
+            (asset.name, pool.submit(fetch_with_source, asset, root / 'models', drive, api_cfg, hf_token_path))
             for asset in assets
         ]
         for aname, fut in weight_futures:
@@ -645,7 +998,8 @@ def restore_from_spec(root, spec_path, drive):
             runtime_ready = build_future.result()
 
     try:
-        FETCH_REPORT.write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding='utf-8')
+        report_file = root / 'cache-fetch-report.json' if root != Path('/content') else FETCH_REPORT
+        report_file.write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding='utf-8')
     except OSError:
         pass
     log('total', engine, start, 'ready' if runtime_ready else 'compile-required')
@@ -656,29 +1010,71 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('gpu', nargs='?', choices=RUNTIME)
     parser.add_argument('--backup', action='store_true')
+    parser.add_argument('--root', default='/content')
     parser.add_argument('--spec', default='')
+    parser.add_argument('--check-disk', dest='check_disk', default='')
+    parser.add_argument('--target-dir', dest='target_dir', default='')
+    parser.add_argument('--headroom-bytes', dest='headroom_bytes', type=int, default=None)
+    parser.add_argument('--free-bytes', dest='free_bytes', type=int, default=None)
+    parser.add_argument('--hf-token-file', dest='hf_token_file', default='')
     parser.add_argument('--upload-missing', dest='upload_missing', default='')
+    parser.add_argument('--upload-archive', dest='upload_archive', default='')
+    parser.add_argument('--remote-name', dest='remote_name', default='')
     parser.add_argument('--report', default='')
     parser.add_argument('--drive-api', dest='drive_api', default='')
     args = parser.parse_args()
+    content_root = Path(args.root)
     drive = DRIVE if MOUNT.is_mount() and DRIVE.parent.is_dir() else None
 
+    if args.check_disk:
+        spec_data = json.loads(Path(args.check_disk).read_text(encoding='utf-8'))
+        tdir = Path(args.target_dir) if args.target_dir else (content_root / 'models')
+        res = check_disk_space_for_spec(
+            spec_data,
+            tdir,
+            headroom_bytes=args.headroom_bytes,
+            free_bytes_override=args.free_bytes,
+        )
+        print(
+            f"DISK_CHECK ok={res['ok']} missing={res['missing_bytes']} "
+            f"headroom={res['headroom_bytes']} required={res['required_bytes']} "
+            f"free={res['free_bytes']} shortfall={res['shortfall_bytes']}",
+            flush=True,
+        )
+        raise SystemExit(0 if res['ok'] else 28)
+    if args.upload_archive:
+        if not args.remote_name:
+            parser.error('--upload-archive 需要指定 --remote-name')
+        raise SystemExit(upload_runtime_archive_to_drive(
+            args.upload_archive,
+            args.remote_name,
+            drive,
+            drive_api_path=args.drive_api or None,
+        ))
     if args.upload_missing:
         raise SystemExit(upload_missing_to_drive(
-            Path('/content'),
+            content_root,
             args.upload_missing,
             drive,
             report_path=args.report or None,
             drive_api_path=args.drive_api or None,
         ))
     if args.spec:
-        raise SystemExit(0 if restore_from_spec(Path('/content'), args.spec, drive) else 10)
+        raise SystemExit(
+            0 if restore_from_spec(
+                content_root,
+                args.spec,
+                drive,
+                hf_token_path=args.hf_token_file or None,
+                drive_api_path=args.drive_api or None,
+            ) else 10
+        )
     if not args.gpu:
-        parser.error('请指定 gpu (g4/a100) 或 --spec / --upload-missing')
+        parser.error('请指定 gpu (g4/a100) 或 --spec / --check-disk / --upload-missing / --upload-archive')
     if args.backup:
         if args.gpu != 'a100':
             parser.error('only a100 supports backup')
-        backup_a100(Path('/content'), drive)
+        backup_a100(content_root, drive)
         print('A100 backup verified', flush=True)
         raise SystemExit(0)
-    raise SystemExit(0 if restore(Path('/content'), args.gpu, drive) else 10)
+    raise SystemExit(0 if restore(content_root, args.gpu, drive) else 10)

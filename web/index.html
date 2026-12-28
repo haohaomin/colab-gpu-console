@@ -884,6 +884,45 @@ body.log-expanded .terminal-body {
 }
 .quick-chip:hover { color: var(--fg); border-color: var(--accent-border); background: var(--accent-bg); }
 
+.modality-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.modality-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+.modality-chip:hover { color: var(--fg); border-color: var(--accent-border); background: var(--accent-bg); }
+.modality-chip.active {
+  color: var(--accent-text);
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+.pill.mod-image { color: #b45309; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
+.pill.mod-video { color: #7c3aed; background: rgba(139, 92, 246, 0.14); border-color: rgba(139, 92, 246, 0.35); }
+.pill.mod-vision { color: #0f766e; background: rgba(20, 184, 166, 0.14); border-color: rgba(20, 184, 166, 0.35); }
+.pill.mod-text { color: var(--accent-text); background: var(--accent-bg); border-color: var(--accent-border); }
+[data-theme="dark"] .pill.mod-image { color: #fbbf24; }
+[data-theme="dark"] .pill.mod-video { color: #c4b5fd; }
+[data-theme="dark"] .pill.mod-vision { color: #5eead4; }
+.dev-test-pill { display: none; font-weight: 700; letter-spacing: 0.01em; flex-shrink: 0; }
+.dev-test-pill.is-dev-mode { display: inline-flex; }
+.inst-row.is-deferred { opacity: 0.72; border-style: dashed; background: var(--surface-subtle); }
+.instances-card.is-all-deferred { padding-top: 10px; padding-bottom: 10px; gap: 0; }
+
 .model-scroll {
   display: flex;
   flex-direction: column;
@@ -3079,11 +3118,23 @@ body.config-drawer-open {
     min-height: 48px;
     gap: 8px;
   }
+  .brand {
+    min-width: 0;
+    overflow: hidden;
+  }
   .brand-title {
     font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .brand-title .pill {
-    display: none;
+    display: none !important;
+  }
+  @media (max-width: 440px) {
+    #mobTopBalancePill, #btnTopGithubRepo {
+      display: none !important;
+    }
   }
   .top-status-pills {
     display: none;
@@ -3843,7 +3894,8 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.4</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.0</button>
+            <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版">🧪 本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
         </div>
@@ -3910,6 +3962,7 @@ body.config-drawer-open {
 
     <!-- 手机端专属：紧贴顶栏的横向可滑动状态药丸条（零折行） -->
     <div class="mobile-status-ribbon" id="mobileStatusRibbon" aria-label="手机状态速览">
+      <span class="pill warn dev-test-pill" id="mobDevTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版">🧪 测试版</span>
       <button type="button" class="top-pill" id="mobPillColab">Colab: --</button>
       <button type="button" class="top-pill" id="mobPillDrive">Drive: --</button>
       <button type="button" class="top-pill mono" id="mobPillGateway">:18080/v1</button>
@@ -4177,7 +4230,10 @@ body.config-drawer-open {
           <span class="pill ok mono" id="cloudInstancesCountPill">0 台计费中</span>
           <span class="inst-head-sub" id="cloudInstancesSub">每台机器可独立选择「仅保活不重装」「复用部署新模型」或「单独释放止损」。</span>
         </div>
-        <button type="button" class="btn btn-sm" id="btnRefreshInstances">刷新实例状态</button>
+        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-ghost" id="btnToggleDeferredOrphans" style="display:none;" title="展开或收起已标记「暂不处理」的外部未纳管实例">已暂不处理 (0)</button>
+          <button type="button" class="btn btn-sm" id="btnRefreshInstances">刷新实例状态</button>
+        </div>
       </div>
       <div class="inst-list" id="cloudInstancesList"></div>
     </section>
@@ -4256,25 +4312,38 @@ body.config-drawer-open {
         <!-- 子视图 B：Hugging Face 公开搜索 -->
         <div class="panel-body" id="paneSrcHf" style="display:none;">
           <div class="search-row">
-            <input type="text" class="form-control" id="hfSearchInput" placeholder="搜仓库或关键词，如 Qwen2.5-7B GGUF / DeepSeek / ninfer">
-            <select class="form-select" id="hfFormatSelect" style="width:104px; flex-shrink:0;">
+            <input type="text" class="form-control" id="hfSearchInput" placeholder="搜仓库或关键词，如 Qwen3 / FLUX / Wan2.2 / Z-Image / GGUF">
+            <select class="form-select" id="hfFormatSelect" style="width:112px; flex-shrink:0;">
               <option value="all">全部格式</option>
               <option value="gguf">仅 .gguf</option>
               <option value="ninfer">仅 .ninfer</option>
+              <option value="diffusers">Diffusers</option>
+              <option value="safetensors">safetensors</option>
             </select>
             <button type="button" class="btn btn-primary" style="min-height:35px;" id="btnHfSearch">搜索</button>
           </div>
 
-          <div class="quick-tags">
-            <span style="font-size:11.5px; color:var(--dim);">热门直达：</span>
-            <button type="button" class="quick-chip" data-hf-q="Qwen2.5-7B-Instruct GGUF">Qwen2.5-7B GGUF</button>
-            <button type="button" class="quick-chip" data-hf-q="Qwen3-14B GGUF">Qwen3-14B GGUF</button>
-            <button type="button" class="quick-chip" data-hf-q="DeepSeek-R1-Distill GGUF">DeepSeek-R1 GGUF</button>
-            <button type="button" class="quick-chip" data-hf-q="Qwen4 ninfer">Qwen4 ninfer</button>
-            <button type="button" class="quick-chip" data-hf-q="ninfer">NInfer 权重</button>
+          <div class="modality-filter-bar" id="hfModalityFilterBar" role="group" aria-label="按模型模态筛选">
+            <button type="button" class="modality-chip active" data-hf-mod="all" aria-pressed="true">✨ 全部</button>
+            <button type="button" class="modality-chip" data-hf-mod="text" aria-pressed="false">💬 文本</button>
+            <button type="button" class="modality-chip" data-hf-mod="vision" aria-pressed="false">👁️ 视觉</button>
+            <button type="button" class="modality-chip" data-hf-mod="image" aria-pressed="false">🎨 图片</button>
+            <button type="button" class="modality-chip" data-hf-mod="video" aria-pressed="false">🎬 视频</button>
           </div>
 
-          <div class="drive-bar" id="hfStatusBar">仅支持 Hugging Face 公开免登录模型；若云盘里已有同文件且大小一致，将自动标绿秒启。</div>
+          <div class="quick-tags">
+            <span style="font-size:11.5px; color:var(--dim);">热门直达：</span>
+            <button type="button" class="quick-chip" data-hf-q="Qwen2.5-7B-Instruct GGUF" data-hf-q-mod="text">💬 Qwen2.5-7B</button>
+            <button type="button" class="quick-chip" data-hf-q="DeepSeek-R1-Distill GGUF" data-hf-q-mod="text">💬 DeepSeek-R1</button>
+            <button type="button" class="quick-chip" data-hf-q="Qwen4 ninfer" data-hf-q-mod="text">💬 Qwen4 ninfer</button>
+            <button type="button" class="quick-chip" data-hf-q="Z-Image-Turbo" data-hf-q-mod="image">🎨 Z-Image-Turbo</button>
+            <button type="button" class="quick-chip" data-hf-q="FLUX.2-klein-4B" data-hf-q-mod="image">🎨 FLUX.2-klein</button>
+            <button type="button" class="quick-chip" data-hf-q="Qwen-Image" data-hf-q-mod="image">🎨 Qwen-Image</button>
+            <button type="button" class="quick-chip" data-hf-q="Wan2.2-TI2V-5B" data-hf-q-mod="video">🎬 Wan2.2-5B</button>
+            <button type="button" class="quick-chip" data-hf-q="LTX-2" data-hf-q-mod="video">🎬 LTX-2</button>
+          </div>
+
+          <div class="drive-bar" id="hfStatusBar">自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿秒启。</div>
           <div class="model-scroll" id="hfRepoList"></div>
         </div>
 
@@ -4317,6 +4386,8 @@ body.config-drawer-open {
               <button type="button" class="target-count-btn active" data-target-n="1">1 台</button>
               <button type="button" class="target-count-btn" data-target-n="2">2 台</button>
               <button type="button" class="target-count-btn" data-target-n="3">3 台</button>
+              <button type="button" class="target-count-btn" data-target-n="4">4 台</button>
+              <button type="button" class="target-count-btn" data-target-n="5">5 台</button>
             </div>
           </div>
           <div class="gpu-grid" id="gpuGrid"></div>
@@ -4801,6 +4872,13 @@ body.config-drawer-open {
           这里是给 Cursor / Cherry Studio / ChatBox 等 AI 客户端填写的 OpenAI 兼容地址；未配置 VPS 域名时，将按你当前访问控制台的地址自动展示本机直连转发入口。
         </div>
         <div class="note-box">后端使用本机凭据校验 <code>GET /v1/models</code> 并发起一次短对话请求，密钥永不下发到浏览器。</div>
+        <div class="setup-step-box" id="selftestCurlBox" style="padding:10px 12px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span class="setup-step-title" id="selftestCurlTitle">当前模型调用示例（OpenAI 兼容接口）</span>
+            <button type="button" class="btn btn-sm" id="btnCopySelftestCurl">复制命令</button>
+          </div>
+          <pre class="mono" id="selftestCurlCode" style="margin:6px 0 0; font-size:11.5px; line-height:1.45; white-space:pre-wrap; word-break:break-all; color:var(--muted);"></pre>
+        </div>
         <div class="result-box" id="selftestResultBox">点击下方按钮立即发起真实推理测试。</div>
       </div>
       <div class="modal-footer">
@@ -4998,14 +5076,25 @@ body.config-drawer-open {
 
       <div class="modal-body">
 
-        <!-- 向导第 1 步: Colab OAuth 网页直连 -->
+        <!-- 向导第 1 步: Colab OAuth 网页直连（多账号池 · 硬限制 1 账号 1 机器，最多 5 个） -->
         <div class="tab-pane active" id="setupPaneColab">
+          <div class="setup-step-box" id="setupColabAccountsSection" style="margin-bottom:10px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <div>
+                <div class="setup-step-title" style="margin:0;">Colab 账号池（1 账号 1 台机器 · 最多 5 个账号）</div>
+                <div class="setup-step-desc" style="margin:2px 0 0;">Google 个人版单号并发通常为 1 台；想同时开多台机器，在这里新增并登录多个 Google 账号，所有账号的 GPU 仍统一汇聚到同一个 /v1 网关入口。</div>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btnSetupAddAccount">＋ 新增 Colab 账号</button>
+            </div>
+            <div id="setupColabAccountsList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+
           <div class="setup-bound-card" id="setupColabBoundCard">
             <div class="setup-bound-head">
-              <div class="setup-bound-title" id="setupColabBoundTitle">✓ 第 1 步已完成：Colab 账号已绑定</div>
+              <div class="setup-bound-title" id="setupColabBoundTitle">✓ 第 1 步已完成：主账号已绑定</div>
               <span class="pill ok mono" id="setupColabBoundBalance">- CU</span>
             </div>
-            <div class="setup-bound-meta" id="setupColabBoundMeta">授权有效，点右下角「下一步」继续配置 Google Drive 或直接完成；如需换号点下方按钮。</div>
+            <div class="setup-bound-meta" id="setupColabBoundMeta">授权有效，点右下角「下一步」继续配置 Google Drive 或直接完成；如需换号或加号点上方按钮。</div>
             <div class="setup-bound-actions">
               <button type="button" class="btn btn-sm" id="btnSetupColabToggleRebind">重新授权 / 换号</button>
               <button type="button" class="btn btn-danger btn-sm" id="btnSetupColabLogout">退出登录</button>
@@ -5016,8 +5105,8 @@ body.config-drawer-open {
 
           <div id="setupColabBindForm" style="display:flex; flex-direction:column; gap:10px;">
             <div class="setup-step-box">
-              <div class="setup-step-title">① 生成并打开 Google 官方登录页</div>
-              <div class="setup-step-desc">点击下方按钮生成授权链接，在浏览器登录你的 Google Colab 账号并同意授权，页面会返回一串以 <code>4/0...</code> 开头的授权码。</div>
+              <div class="setup-step-title" id="setupColabTargetHeading">① 生成并打开 Google 官方登录页（目标账号：主账号）</div>
+              <div class="setup-step-desc">点击下方按钮生成授权链接，在浏览器选择对应的 Google Colab 账号并同意授权，页面会返回一串以 <code>4/0...</code> 开头的授权码。</div>
               <div style="display:flex; gap:8px; flex-wrap:wrap;">
                 <button type="button" class="btn btn-primary" id="btnSetupColabStart">生成 Google 授权链接</button>
                 <button type="button" class="btn btn-danger" id="btnSetupColabLogoutForm" style="display:none;">清除旧凭据</button>
@@ -5267,6 +5356,19 @@ body.config-drawer-open {
 
             <input type="password" class="form-control mono" id="setupApiToken" placeholder="可选：自定义推理 API Key（API_TOKEN；留空保持不变或自动生成）">
 
+            <div style="border-top:1px dashed var(--border); padding-top:8px; margin-top:4px; display:flex; flex-direction:column; gap:6px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                <label style="font-size:12.5px; font-weight:600;">可选：Hugging Face Access Token（解锁 FLUX.1/2-dev、SD3.5 等门控模型）</label>
+                <span class="pill" id="setupHfTokenBadge">未配置 · 仅公开模型</span>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <input type="password" class="form-control mono" id="setupHfToken" placeholder="留空则维持免登录公开模式；填入 hf_... 可解锁门控模型">
+                <button type="button" class="btn btn-sm" id="btnSetupHfSave" style="flex-shrink:0;">保存令牌</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="btnSetupHfClear" style="flex-shrink:0; display:none;">清空</button>
+              </div>
+              <div class="setup-step-desc" id="setupHfTokenHint">令牌以 0600 权限保存在本地凭据文件中，绝不回显明文；远端下载完成后自动销毁临时凭据。</div>
+            </div>
+
             <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
               <button type="button" class="btn btn-primary" id="btnSetupVpsSave">保存访问入口</button>
             </div>
@@ -5304,7 +5406,7 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.2.4</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.3.0</div>
           </div>
           <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
@@ -5440,7 +5542,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.2.4",
+  version: "6.3.0",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -5497,6 +5599,9 @@ const App = {
   managedMachineNames: [],
   hasOrphan: false,
   orphanItems: [],
+  rawOrphanItems: [],
+  deferredOrphans: new Set(),
+  showDeferredOrphans: false,
   cluster: null,
   matchPreview: null,
   driveData: null,
@@ -5586,6 +5691,10 @@ const App = {
   matchSeq: 0,
   saveSeq: 0,
   hfSearchSeq: 0,
+  hfModality: "all",
+  hfTokenConfigured: false,
+  devTestMode: false,
+  modalityMeta: null,
   remoteLogSeq: 0,
   prevNotify: { init: false, pos: 0, acquired: false, hasMachine: false, publicOk: false, circuitOpen: false },
 };
@@ -5813,8 +5922,10 @@ function resolveOrbModelBadgeState(opts = {}) {
 }
 
 function hasAnyCloudMachineForOrb() {
-  if (Array.isArray(App.machineItems) && App.machineItems.length > 0) return true;
-  if (Array.isArray(App.machineNames) && App.machineNames.length > 0) return true;
+  const activeItems = Array.isArray(App.activeMachineItems) ? App.activeMachineItems : App.machineItems;
+  const activeNames = Array.isArray(App.activeMachineNames) ? App.activeMachineNames : App.machineNames;
+  if (Array.isArray(activeItems) && activeItems.length > 0) return true;
+  if (Array.isArray(activeNames) && activeNames.length > 0) return true;
   return Boolean(App.hasMachine || App.hasOrphan);
 }
 
@@ -6014,7 +6125,8 @@ function updateStatusOrbContent() {
   const onlineN = App.cluster?.online_count != null
     ? Number(App.cluster.online_count)
     : (App.hasMachine && modelOk ? 1 : 0);
-  const gpuSlugGuess = (slots[0]?.gpu || App.machineItems?.[0]?.gpu_slug || "").toLowerCase();
+  const activeMachListForOrb = Array.isArray(App.activeMachineItems) ? App.activeMachineItems : (App.machineItems || []);
+  const gpuSlugGuess = (slots[0]?.gpu || activeMachListForOrb[0]?.gpu_slug || "").toLowerCase();
   const gpuTag = gpuSlugGuess ? gpuShort(gpuSlugGuess).split(" ")[0] : "GPU";
 
   card.classList.remove("is-deploying", "is-warn", "is-danger");
@@ -6043,9 +6155,10 @@ function updateStatusOrbContent() {
     shortTitle = `未纳管 · ${App.orphanItems.length} 台`;
     fullTitle = `检测到 ${App.orphanItems.length} 台未纳管实例 · 建议接管保活`;
   } else if (hasAnyMach && !App.running && !modelOk && kaOk) {
+    const activeCount = (Array.isArray(App.activeMachineItems) ? App.activeMachineItems : (App.machineItems || [])).length || 1;
     stateKind = "ok";
-    shortTitle = `${App.machineItems.length || 1} 台保活中`;
-    fullTitle = `云端已有 ${App.machineItems.length || 1} 台实例 · 防回收保活护航中`;
+    shortTitle = `${activeCount} 台保活中`;
+    fullTitle = `云端已有 ${activeCount} 台实例 · 防回收保活护航中`;
   } else if (!modelOk && !kaOk) {
     stateKind = "danger";
     card.classList.add("is-danger");
@@ -6214,7 +6327,7 @@ function updateStatusOrbContent() {
   // 多机集群 / 异构计划 / 云端已有实例节点明细
   const nodesEl = document.getElementById("orbNodesRow");
   if (nodesEl) {
-    const showFleetNodes = (targetN > 1 && (slots.length > 0 || plannedList.length > 1)) || (App.machineItems && App.machineItems.length > 0);
+    const showFleetNodes = (targetN > 1 && (slots.length > 0 || plannedList.length > 1)) || activeMachListForOrb.length > 0;
     if (showFleetNodes) {
       nodesEl.classList.add("show");
       const nowSec = Math.floor(Date.now() / 1000);
@@ -6245,10 +6358,11 @@ function updateStatusOrbContent() {
           const gpuTxt = s.gpu ? gpuShort(s.gpu) : ((s.gpu_pool || []).map(gpuShort).join("/") || "");
           return `<div class="orb-node-pill mono"><div class="orb-node-left"><span class="orb-node-id">#${sid}</span><span class="orb-node-sess" title="${escapeHtml(sessTxt)}">${escapeHtml(sessTxt)}</span><span class="orb-node-gpu">${escapeHtml(gpuTxt)}</span></div><span class="orb-node-right" style="color:${color}"><span class="pill-dot${pulsing ? " is-pulsing" : ""}" style="background:${dotColor}"></span>${escapeHtml(label)}</span></div>`;
         }).join("");
-      } else if (App.machineItems && App.machineItems.length) {
+      } else if ((Array.isArray(App.activeMachineItems) ? App.activeMachineItems : (App.machineItems || [])).length) {
+        const orbMachList = Array.isArray(App.activeMachineItems) ? App.activeMachineItems : (App.machineItems || []);
         headTitle = "云端活跃实例实时状态";
-        headStat = `${App.machineItems.length} 台计费中`;
-        rowsHtml = App.machineItems.map((it, idx) => {
+        headStat = `${orbMachList.length} 台计费中`;
+        rowsHtml = orbMachList.map((it, idx) => {
           const isOrp = Boolean(it.orphaned);
           const kaOn = Boolean(!isOrp && it.keepalive?.process_running);
           const color = isOrp ? "#fcd34d" : (kaOn ? "#6ee7b7" : "#fca5a5");
@@ -6978,8 +7092,11 @@ function computeClientPreflight() {
   const modelObj = App.draftModel || App.policy.selectedModel || null;
   const hasModel = Boolean(modelObj && (modelObj.id || modelObj.file || modelObj.name));
   const autoCache = Boolean(App.draftAutoCache);
+  const dd = App.driveData;
+  const driveConfigured = Boolean(App.driveConfigured || dd?.available);
   const isPureHf = hasModel && (modelObj.source === "hf" || Boolean(modelObj.repo)) && !modelObj.builtin && modelObj.drive_status !== "hit";
-  const needDrive = hasModel ? (autoCache || !isPureHf) : autoCache;
+  const autoSkipDrive = isPureHf && !driveConfigured;
+  const needDrive = autoSkipDrive ? false : (hasModel ? (autoCache || !isPureHf) : autoCache);
 
   // 1. Colab 账号与余额
   let colabOk = false;
@@ -6998,15 +7115,16 @@ function computeClientPreflight() {
   }
 
   // 2. Google Drive 连接 + 剩余容量
-  const dd = App.driveData;
-  const fit = computeDraftStorageFit(modelObj, autoCache);
+  const fit = computeDraftStorageFit(modelObj, autoSkipDrive ? false : autoCache);
   let driveOk = false;
   let driveLevel = "ok";
   let driveMsg = "云盘检测中…";
   if (!needDrive) {
     driveOk = true;
     driveLevel = dd?.available && !dd?.stale ? "ok" : "skip";
-    driveMsg = hasModel ? "纯 HF 且未开回传，免云盘放行" : "已关闭自动回传，免云盘放行";
+    driveMsg = autoSkipDrive
+      ? "未配置云盘，纯 HF 模型免云盘直接开抢（自动跳过回传）"
+      : (hasModel ? "纯 HF 且未开回传，免云盘放行" : "已关闭自动回传，免云盘放行");
   } else if (!dd) {
     driveOk = Boolean(App.preflight?.checks?.find(c => c.id === "drive")?.ok);
     driveLevel = driveOk ? "ok" : "warn";
@@ -7106,6 +7224,51 @@ function computeClientPreflight() {
   };
 }
 
+function getModalityInfo(modality, icon, label) {
+  const m = String(modality || "text").toLowerCase();
+  const fallback = {
+    text: { icon: "💬", label: "文本对话", cls: "mod-text" },
+    vision: { icon: "👁️", label: "图文理解", cls: "mod-vision" },
+    image: { icon: "🎨", label: "图片生成", cls: "mod-image" },
+    video: { icon: "🎬", label: "视频生成", cls: "mod-video" },
+    unknown: { icon: "📦", label: "通用/待识别", cls: "" },
+  };
+  const info = fallback[m] || fallback.unknown;
+  return {
+    id: m,
+    icon: icon || info.icon,
+    label: label || info.label,
+    cls: info.cls,
+  };
+}
+
+function modalityBadgeHtml(modality, icon, label) {
+  const info = getModalityInfo(modality, icon, label);
+  return `<span class="pill ${info.cls}">${escapeHtml(info.icon)} ${escapeHtml(info.label)}</span>`;
+}
+
+function renderSelftestCurlExample() {
+  const codeEl = document.getElementById("selftestCurlCode");
+  const titleEl = document.getElementById("selftestCurlTitle");
+  if (!codeEl) return;
+  const base = (App.endpoint?.base_url || `${window.location.protocol}//${window.location.hostname}:${App.endpoint?.local_port || 18080}`).replace(/\/$/, "");
+  const m = App.draftModel || App.matchPreview?.model || {};
+  const modelId = m.model_id || App.endpoint?.model_id || "MODEL_ID";
+  const mod = String(m.modality || "text").toLowerCase();
+  let cmd = "";
+  if (mod === "image") {
+    if (titleEl) titleEl.textContent = "🎨 图片生成调用示例（OpenAI /v1/images/generations）";
+    cmd = `curl -sS ${base}/v1/images/generations \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","prompt":"a cinematic sunrise over mountains","size":"1024x1024"}'`;
+  } else if (mod === "video") {
+    if (titleEl) titleEl.textContent = "🎬 异步视频生成调用示例（POST /v1/videos → GET 轮询）";
+    cmd = `# 1) 提交异步视频生成任务\ncurl -sS ${base}/v1/videos \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","prompt":"a drone flight over neon cyberpunk city at night"}'\n\n# 2) 按返回的 id 轮询进度并下载 MP4\ncurl -sS ${base}/v1/videos/<VIDEO_ID> -H "Authorization: Bearer <API_TOKEN>"\ncurl -sS ${base}/v1/videos/<VIDEO_ID>/content -H "Authorization: Bearer <API_TOKEN>" -o output.mp4`;
+  } else {
+    if (titleEl) titleEl.textContent = "💬 文本对话调用示例（OpenAI /v1/chat/completions）";
+    cmd = `curl -sS ${base}/v1/chat/completions \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","messages":[{"role":"user","content":"你好"}]}'`;
+  }
+  codeEl.textContent = cmd;
+}
+
 function renderDriveModels() {
   const metaEl = document.getElementById("driveMetaText");
   const listEl = document.getElementById("driveModelList");
@@ -7190,6 +7353,7 @@ function renderDriveModels() {
             </div>
             <div class="mc-note">${escapeHtml(m.note || `兼容显卡：${compatTxt}`)}</div>
             <div class="badge-row">
+              ${modalityBadgeHtml(m.modality, m.modality_icon, m.modality_label)}
               ${drivePillHtml(m.drive_status, m.drive_label)}
               <span class="pill mono">${escapeHtml(m.size_gb)} GiB · 需 ≥${escapeHtml(m.min_vram_gb)}G</span>
               <span class="pill mono">.${escapeHtml(m.format)} · ${escapeHtml(m.engine)}</span>
@@ -7220,7 +7384,10 @@ function renderHfRepos() {
   }
   const repos = App.hfRepos || [];
   if (!repos.length) {
-    listEl.innerHTML = '<div class="note-box">输入模型名称或点击上方「热门直达」标签，即可搜索公开模型并自动比对你的云盘缓存。</div>';
+    const modHint = App.hfModality && App.hfModality !== "all"
+      ? `当前「${getModalityInfo(App.hfModality).icon} ${getModalityInfo(App.hfModality).label}」筛选暂无匹配仓库，可换个关键词或点击上方「热门直达」。`
+      : "输入模型名称、点选上方模态图标胶囊或「热门直达」标签，即可搜索模型并自动比对你的云盘缓存。";
+    listEl.innerHTML = `<div class="note-box">${escapeHtml(modHint)}</div>`;
     return;
   }
   const curRepo = App.draftModel?.repo;
@@ -7232,16 +7399,26 @@ function renderHfRepos() {
     const repoReason = r.unusable_reason || r.blocked_reason || "暂不支持该仓库";
     const exp = App.hfExpandedRepo === r.repo;
     const fs = App.hfFilesByRepo[r.repo];
+    const modBadge = modalityBadgeHtml(r.modality, r.modality_icon, r.modality_label);
+    const engList = Array.isArray(r.engine_candidates) && r.engine_candidates.length
+      ? r.engine_candidates
+      : (r.engine ? [r.engine] : []);
+    const engTags = engList.map(e => `<span class="pill mono">${escapeHtml(e)}</span>`).join("");
     const fmtTags = (r.formats || []).map(f => `<span class="pill mono">.${escapeHtml(f)}</span>`).join("");
-    const hitTag = r.drive_hits > 0 ? `<span class="pill ok">⚡ 云盘已有 ${r.drive_hits} 个</span>` : "";
+    const driveHitsNum = Number(r.drive_hits || 0);
+    const hitTag = driveHitsNum > 0 ? `<span class="pill ok">⚡ 云盘已有 ${driveHitsNum} 个</span>` : "";
+    const needTokenBtn = (!repoUsable && r.requires_hf_token && !App.hfTokenConfigured)
+      ? '<button type="button" class="btn btn-sm btn-primary" data-hf-open-token="1">配置 HF_TOKEN</button>'
+      : "";
+    const availCountNum = Number(r.usable_file_count ?? r.file_count ?? 0);
     const availTag = repoUsable
-      ? `<span class="pill ok">✓ 可用</span><span class="pill">${r.usable_file_count ?? r.file_count} 个可用权重 · 下载 ${Number(r.downloads || 0).toLocaleString()}</span>`
+      ? `<span class="pill ok">✓ 可用</span><span class="pill">${availCountNum} 个可选项 · 下载 ${Number(r.downloads || 0).toLocaleString()}</span>`
       : `<span class="pill">✗ 不可用</span><span class="pill danger">${escapeHtml(repoReason)}</span>`;
 
     let filesHtml = "";
     if (exp && repoUsable) {
       if (!fs || fs.loading) {
-        filesHtml = '<div class="hf-files-box"><div class="note-box">正在加载量化文件体积、显卡兼容性与云盘比对…</div></div>';
+        filesHtml = '<div class="hf-files-box"><div class="note-box">正在加载权重变体体积、显卡兼容性与云盘比对…</div></div>';
       } else if (!fs.ok) {
         filesHtml = `<div class="hf-files-box"><div class="note-box err">${escapeHtml(fs.msg || "加载失败")}</div></div>`;
       } else if (!fs.files.length) {
@@ -7258,6 +7435,7 @@ function renderHfRepos() {
               <div style="min-width:0; flex:1;">
                 <div style="font-size:12.5px; font-weight:700; word-break:break-all;">${escapeHtml(f.file)}</div>
                 <div class="badge-row" style="margin-top:5px;">
+                  ${modalityBadgeHtml(f.modality || r.modality, f.modality_icon || r.modality_icon, f.modality_label || r.modality_label)}
                   ${canUse ? '<span class="pill ok">✓ 可用</span>' : `<span class="pill danger">✗ 不可用 · ${escapeHtml(whyNot)}</span>`}
                   ${canUse ? drivePillHtml(f.drive_status, f.drive_label) : ""}
                   <span class="pill mono">${escapeHtml(f.size_gb)} GiB · 需 ≥${escapeHtml(f.min_vram_gb)}G</span>
@@ -7278,14 +7456,25 @@ function renderHfRepos() {
       <div class="model-card ${repoUsable ? "" : "unusable"}">
         <div class="mc-top">
           <div class="mc-title">${escapeHtml(r.repo)}</div>
-          ${repoUsable
-            ? `<button type="button" class="btn btn-sm" data-hf-expand="${escapeHtml(r.repo)}">${exp ? "收起文件" : "查看量化文件"}</button>`
-            : '<button type="button" class="btn btn-sm" disabled>不可用</button>'}
+          <div style="display:flex; gap:6px; align-items:center;">
+            ${needTokenBtn}
+            ${repoUsable
+              ? `<button type="button" class="btn btn-sm" data-hf-expand="${escapeHtml(r.repo)}">${exp ? "收起变体" : "查看权重/变体"}</button>`
+              : '<button type="button" class="btn btn-sm" disabled>不可用</button>'}
+          </div>
         </div>
-        <div class="badge-row">${availTag}${fmtTags}${hitTag}</div>
+        <div class="badge-row">${modBadge}${availTag}${engTags}${fmtTags}${hitTag}</div>
         ${filesHtml}
       </div>`;
   }).join("");
+
+  listEl.querySelectorAll("[data-hf-open-token]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      openSetupModal("setupPaneVps");
+      setTimeout(() => document.getElementById("setupHfToken")?.focus(), 180);
+    };
+  });
 
   listEl.querySelectorAll("[data-hf-expand]").forEach(btn => {
     btn.onclick = async ev => {
@@ -7298,13 +7487,16 @@ function renderHfRepos() {
       }
       App.hfExpandedRepo = repo;
       if (!App.hfFilesByRepo[repo]) {
+        const reqEpoch = App.hfFilesEpoch || 0;
         App.hfFilesByRepo[repo] = { loading: true };
         renderHfRepos();
         try {
           const resp = await apiFetchRaw(`/api/hf/files?repo=${encodeURIComponent(repo)}`);
           const data = await resp.json();
+          if ((App.hfFilesEpoch || 0) !== reqEpoch) return;
           App.hfFilesByRepo[repo] = { ...data, loading: false };
         } catch (err) {
+          if ((App.hfFilesEpoch || 0) !== reqEpoch) return;
           App.hfFilesByRepo[repo] = { ok: false, files: [], msg: err.message, loading: false };
         }
       }
@@ -7585,23 +7777,39 @@ function renderGpuStage() {
   }
 }
 
+function getAccountsPool() {
+  if (Array.isArray(App.accounts) && App.accounts.length) return App.accounts;
+  return [{ id: "default", label: "主账号", email: "", is_default: true, authorized: Boolean(App.usage?.known), balance: App.usage?.balance }];
+}
+
+function getAccountById(aid) {
+  const id = String(aid || "default").trim().toLowerCase() || "default";
+  return getAccountsPool().find(a => a.id === id) || { id, label: id === "default" ? "主账号" : id, email: "" };
+}
+
 function ensureDraftMachinesFromPolicy(cfg) {
+  const maxM = Math.max(1, Number(App.maxMachines || 5));
   const rawList = Array.isArray(cfg?.machines) ? cfg.machines : [];
   if (rawList.length) {
-    App.draftMachines = rawList.slice(0, 3).map((m, idx) => ({
+    App.draftMachines = rawList.slice(0, maxM).map((m, idx) => ({
       slot_id: idx + 1,
       label: m.label || `机器 #${idx + 1}`,
+      accountId: String(m.accountId || "default").trim().toLowerCase() || "default",
       gpuPool: Array.isArray(m.gpuPool) && m.gpuPool.length ? [...m.gpuPool] : ["g4"],
       selectedModel: m.keepaliveOnly ? null : (m.selectedModel || null),
       keepaliveOnly: Boolean(m.keepaliveOnly),
       autoCacheDrive: m.autoCacheDrive !== false,
     }));
   } else {
-    const n = Math.max(1, Math.min(3, Number(cfg?.targetMachines || 1)));
+    const pool = getAccountsPool();
+    const rawN = Math.max(1, Math.min(maxM, Number(cfg?.targetMachines || 1)));
+    // 硬限制 1 账号 1 台机器：老配置升级回退时按可用账号数封顶，绝不为多台重复分配 default
+    const n = Math.max(1, Math.min(rawN, pool.length || 1));
     const basePool = [...getPoolOf(cfg || App.policy)];
     App.draftMachines = Array.from({ length: n }, (_, idx) => ({
       slot_id: idx + 1,
       label: `机器 #${idx + 1}`,
+      accountId: pool[idx]?.id || "default",
       gpuPool: [...basePool],
       selectedModel: cfg?.selectedModel || null,
       keepaliveOnly: false,
@@ -7616,6 +7824,7 @@ function syncCurrentDraftToActiveMachine() {
     App.draftMachines = [{
       slot_id: 1,
       label: "机器 #1",
+      accountId: "default",
       gpuPool: App.draftPool.length ? [...App.draftPool] : ["g4", "a100"],
       selectedModel: App.draftModel || null,
       keepaliveOnly: false,
@@ -7901,18 +8110,32 @@ function switchActiveMachine(idx) {
 }
 
 function getMachineSlotId(m, idx) {
+  const maxM = Math.max(1, Number(App.maxMachines || 5));
   const sid = Number(m?.slot_id);
-  return sid >= 1 && sid <= 3 ? sid : (idx + 1);
+  return sid >= 1 && sid <= maxM ? sid : (idx + 1);
 }
 
 function addMachineSlot(silent = false) {
   syncCurrentDraftToActiveMachine();
-  if (App.draftMachines.length >= 3) {
-    if (!silent) showToast("单账号最多支持同时配置 3 台机器（Google Colab 并发上限）");
+  const maxM = Math.max(1, Number(App.maxMachines || 5));
+  if (App.draftMachines.length >= maxM) {
+    if (!silent) showToast(`最多支持同时配置 ${maxM} 台机器（硬限制 1 账号 1 台机器）`);
+    return;
+  }
+  const usedAccounts = new Set(App.draftMachines.map(m => String(m.accountId || "default").trim().toLowerCase() || "default"));
+  const acctPoolAll = getAccountsPool();
+  const freeAcct = acctPoolAll.find(a => !usedAccounts.has(a.id) && !a.cloud_occupied && !(a.assignments > 0))
+    || acctPoolAll.find(a => !usedAccounts.has(a.id));
+  if (!freeAcct) {
+    if (!silent) {
+      showToast("当前所有 Colab 账号均已绑定机器（硬限制 1 账号 1 机器），请先新增并授权另一个 Google 账号");
+      openSetupModal("setupPaneColab");
+    }
     return;
   }
   const usedIds = new Set(App.draftMachines.map((m, i) => getMachineSlotId(m, i)));
-  const freeSlotId = [1, 2, 3].find(id => !usedIds.has(id)) || (App.draftMachines.length + 1);
+  const allIds = Array.from({ length: maxM }, (_, i) => i + 1);
+  const freeSlotId = allIds.find(id => !usedIds.has(id)) || (App.draftMachines.length + 1);
   const usedFirst = new Set(App.draftMachines.map(m => (m.gpuPool || [])[0]));
   const pickPool = !usedFirst.has("l4")
     ? ["l4", "t4"]
@@ -7921,6 +8144,7 @@ function addMachineSlot(silent = false) {
   App.draftMachines.push({
     slot_id: freeSlotId,
     label: `机器 #${freeSlotId}`,
+    accountId: freeAcct.id,
     gpuPool: pickPool,
     selectedModel: null,
     keepaliveOnly: false,
@@ -7930,7 +8154,7 @@ function addMachineSlot(silent = false) {
   App.draftDirty = true;
   if (!silent) {
     openConfigDrawer(nextIdx, "model");
-    showToast(`已添加「机器 #${freeSlotId}」，请在抽屉中为它选择专属模型与显卡`);
+    showToast(`已添加「机器 #${freeSlotId}」（自动绑定账号：${freeAcct.label}），请在抽屉中选模型与显卡`);
   }
 }
 
@@ -7993,6 +8217,7 @@ function buildDraftConfigPayload() {
     return {
       slot_id: sid,
       label: m.label || `机器 #${sid}`,
+      accountId: String(m.accountId || "default").trim().toLowerCase() || "default",
       gpuPool: Array.isArray(m.gpuPool) && m.gpuPool.length ? [...m.gpuPool] : ["g4"],
       selectedModel: m.keepaliveOnly ? null : (m.selectedModel || null),
       keepaliveOnly: Boolean(m.keepaliveOnly),
@@ -8000,7 +8225,7 @@ function buildDraftConfigPayload() {
     };
   });
   const first = list[0] || { selectedModel: App.draftModel, gpuPool: App.draftPool, autoCacheDrive: App.draftAutoCache };
-  const useHetero = list.length >= 2 || list.some(m => m.keepaliveOnly);
+  const useHetero = list.length >= 2 || list.some(m => m.keepaliveOnly || (m.accountId && m.accountId !== "default"));
   return {
     selectedModel: first.selectedModel,
     gpuPool: first.gpuPool,
@@ -8047,6 +8272,7 @@ async function startSingleMachineSlot(idx) {
     const slotCfg = {
       slot_id: slotId,
       label: m.label || `机器 #${slotId}`,
+      accountId: String(m.accountId || "default").trim().toLowerCase() || "default",
       gpuPool: [...m.gpuPool],
       selectedModel: m.keepaliveOnly ? null : m.selectedModel,
       keepaliveOnly: Boolean(m.keepaliveOnly),
@@ -8138,14 +8364,15 @@ function renderMachineFleet() {
     setTextIfChanged(gwPill, routeInfo.fleetLabel);
     gwPill.title = `点击一键复制推理入口：${routeInfo.baseUrlV1}（单入口按 model 自动路由分发）`;
   }
+  const maxM = Math.max(1, Number(App.maxMachines || 5));
   const mobAddBtn = document.getElementById("btnMobileAddMachine");
   if (addBtn) {
-    addBtn.disabled = list.length >= 3;
-    setTextIfChanged(addBtn, list.length >= 3 ? "已达上限 (3/3 台)" : `＋ 添加机器 (${list.length}/3)`);
+    addBtn.disabled = list.length >= maxM;
+    setTextIfChanged(addBtn, list.length >= maxM ? `已达上限 (${maxM}/${maxM} 台)` : `＋ 添加机器 (${list.length}/${maxM})`);
   }
   if (mobAddBtn) {
-    mobAddBtn.disabled = list.length >= 3;
-    setTextIfChanged(mobAddBtn, list.length >= 3 ? "已满 3 台" : "＋ 加机器");
+    mobAddBtn.disabled = list.length >= maxM;
+    setTextIfChanged(mobAddBtn, list.length >= maxM ? `已满 ${maxM} 台` : "＋ 加机器");
   }
   if (startAllBtn) {
     if (idleReadyCnt >= 2 || (runningCnt > 0 && idleReadyCnt >= 1)) {
@@ -8166,6 +8393,11 @@ function renderMachineFleet() {
   }
 
   const busyKey = [...App.busyButtons].filter(k => k.startsWith("fleet:")).sort().join(",");
+  const acctsSig = getAccountsPool().map(a => [
+    a.id, a.label, a.email || "", a.authorized ? 1 : 0,
+    a.balance == null ? "" : Math.round(Number(a.balance) * 10),
+    a.assignments || 0, a.cloud_occupied ? 1 : 0, a.cloud_occupied_reason || "",
+  ].join("~")).join(",");
   const sig = list.map((m, i) => {
     const sid = getMachineSlotId(m, i);
     const ls = getLiveSlotForId(sid) || {};
@@ -8173,6 +8405,7 @@ function renderMachineFleet() {
       sid,
       i === App.activeMachineIdx ? 1 : 0,
       m.label,
+      String(m.accountId || "default").trim().toLowerCase() || "default",
       (m.gpuPool || []).join(","),
       m.selectedModel?.id || m.selectedModel?.name || "",
       m.keepaliveOnly ? 1 : 0,
@@ -8185,7 +8418,7 @@ function renderMachineFleet() {
       ls.keepalive?.count || 0,
       ls.deploy_substage || "",
     ].join(":");
-  }).join("|") + `##${busyKey}##${App.configDrawerOpen ? 1 : 0}`;
+  }).join("|") + `##${busyKey}##${App.configDrawerOpen ? 1 : 0}##${acctsSig}`;
   if (sig === App.fleetRenderSig) return;
   App.fleetRenderSig = sig;
   updateConfigDrawerSummary();
@@ -8282,10 +8515,25 @@ function renderMachineFleet() {
         : "";
       const stopBtn = `<button type="button" class="btn btn-sm btn-danger" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他槽位">⏹ 仅停止此台</button>`;
       opsHtml = `${cfgBtn}${pauseBtn}${logBtn}${stopBtn}`;
-    } else {
-      const startBtnLabel = list.length >= 2 ? "▶ 单独申请此台" : "▶ 开始申请此台";
+    }
+
+    const acctPool = getAccountsPool();
+    const curAcctId = String(m.accountId || "default").trim().toLowerCase() || "default";
+    const acctExists = acctPool.some(a => a.id === curAcctId);
+    const curAcct = getAccountById(curAcctId);
+    const acctCloudOccupied = !active && !standaloneOcc && acctExists && Boolean(curAcct.cloud_occupied || (curAcct.assignments || 0) > 0);
+    const acctCloudReason = curAcct.cloud_occupied_reason || (curAcct.assignments ? `云端已有 ${curAcct.assignments} 台活跃实例` : "");
+
+    if (!active && !standaloneOcc) {
+      const startDisabled = isBusy || acctCloudOccupied || !acctExists;
+      const startBtnLabel = acctCloudOccupied
+        ? "🔒 云端已有机器"
+        : (!acctExists ? "⚠ 请重选账号" : (list.length >= 2 ? "▶ 单独申请此台" : "▶ 开始申请此台"));
+      const startTitle = acctCloudOccupied
+        ? `账号「${curAcct.label}」云端已有机器（${acctCloudReason}），受 1 账号 1 机限制不可继续新开；请先接管/释放或切换到其他空闲账号`
+        : (list.length >= 2 ? "单独启动申请这 1 台机器，不影响其他正在运行的机器" : "启动申请这台机器并自动部署上线");
       opsHtml = `
-        <button type="button" class="btn btn-sm btn-primary" data-fleet-start="${idx}" ${isBusy ? "disabled" : ""} title="${list.length >= 2 ? "单独启动申请这 1 台机器，不影响其他正在运行的机器" : "启动申请这台机器并自动部署上线"}">${startBtnLabel}</button>
+        <button type="button" class="btn btn-sm btn-primary" data-fleet-start="${idx}" ${startDisabled ? "disabled" : ""} title="${escapeHtml(startTitle)}">${startBtnLabel}</button>
         <button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">⚙ 配置模型/显卡</button>
         <label class="fleet-ka-toggle" data-fleet-ka-wrap="${idx}" style="margin-left:auto;">
           <input type="checkbox" data-fleet-ka="${idx}" ${m.keepaliveOnly ? "checked" : ""}>
@@ -8293,6 +8541,35 @@ function renderMachineFleet() {
         </label>
       `;
     }
+
+    const otherUsedAccts = new Map();
+    list.forEach((om, oidx) => {
+      if (oidx === idx) return;
+      const oaid = String(om.accountId || "default").trim().toLowerCase() || "default";
+      otherUsedAccts.set(oaid, om.label || `机器 #${getMachineSlotId(om, oidx)}`);
+    });
+    const missingOptHtml = !acctExists
+      ? `<option value="" selected disabled>⚠ 原账号「${escapeHtml(curAcctId)}」已删除，请重新选择</option>`
+      : "";
+    const acctOptionsHtml = missingOptHtml + acctPool.map(a => {
+      const takenBy = otherUsedAccts.get(a.id);
+      const cuStr = a.balance != null ? ` · ${formatRoundedCu(a.balance)} CU` : (a.authorized ? "" : " · 未登录");
+      const mailStr = a.email ? ` (${a.email})` : "";
+      const occTag = (a.cloud_occupied || (a.assignments || 0) > 0) ? " [云端已有实例]" : "";
+      const takenStr = takenBy ? ` [已被${takenBy}占用]` : "";
+      return `<option value="${escapeHtml(a.id)}" ${a.id === curAcctId ? "selected" : ""} ${takenBy ? "disabled" : ""}>${escapeHtml(a.label)}${escapeHtml(mailStr)}${escapeHtml(cuStr)}${escapeHtml(occTag)}${escapeHtml(takenStr)}</option>`;
+    }).join("");
+    const cloudOccHintHtml = acctCloudOccupied
+      ? `<div style="margin:2px 0 6px;padding:5px 8px;border-radius:8px;background:var(--warn-bg,rgba(245,158,11,.12));color:var(--warn,#d97706);font-size:11.5px;line-height:1.45;">⚠ 账号「${escapeHtml(curAcct.label)}」云端已有运行中机器（${escapeHtml(acctCloudReason)}），受 1 账号 1 机限制不可再新开；请先接管/释放该实例或切换其他账号。</div>`
+      : "";
+    const acctBarHtml = `
+      <div style="display:flex;align-items:center;gap:6px;margin:4px 0 6px;flex-wrap:wrap;" data-fleet-acct-wrap="${idx}">
+        <span style="font-size:11px;color:var(--dim);white-space:nowrap;">账号</span>
+        <select class="form-control" data-fleet-acct="${idx}" ${active ? "disabled" : ""} style="flex:1;min-width:130px;height:26px;padding:2px 8px;font-size:11.5px;">
+          ${acctOptionsHtml}
+        </select>
+        ${acctExists && !curAcct.authorized ? `<button type="button" class="btn btn-xs btn-warn" data-fleet-auth-acct="${escapeHtml(curAcctId)}" style="min-height:24px;padding:2px 7px;font-size:11px;">去授权</button>` : ""}
+      </div>${cloudOccHintHtml}`;
 
     return `
       <div class="fleet-slot-card ${isEd ? "is-editing" : ""} ${cardStateCls}" data-fleet-idx="${idx}" tabindex="0">
@@ -8306,6 +8583,7 @@ function renderMachineFleet() {
             ${delBtn}
           </div>
         </div>
+        ${acctBarHtml}
         ${modelLine}
         <div class="fleet-slot-gpus">${gpusHtml}</div>
         <div class="fleet-slot-foot">${routeHint}</div>
@@ -8313,10 +8591,10 @@ function renderMachineFleet() {
       </div>`;
   }).join("");
 
-  const addTileHtml = list.length < 3
+  const addTileHtml = list.length < maxM
     ? `<button type="button" class="fleet-add-tile" id="btnAddMachineTile">
          <span>＋ 添加第 ${list.length + 1} 台机器</span>
-         <span class="sub">随时可再单独申请一台，不中断已有机器</span>
+         <span class="sub">1 账号 1 台机器（上限 ${maxM} 台）· 多账号统一汇聚到同一 /v1 入口</span>
        </button>`
     : "";
 
@@ -8324,8 +8602,28 @@ function renderMachineFleet() {
 
   grid.querySelectorAll("[data-fleet-idx]").forEach(el => {
     el.onclick = ev => {
-      if (ev.target.closest("[data-fleet-del], [data-fleet-ka-wrap], [data-fleet-start], [data-fleet-stop], [data-fleet-stop-standalone], [data-fleet-start-ka], [data-fleet-pause], [data-fleet-gpu], [data-fleet-config]")) return;
+      if (ev.target.closest("[data-fleet-del], [data-fleet-ka-wrap], [data-fleet-acct-wrap], [data-fleet-start], [data-fleet-stop], [data-fleet-stop-standalone], [data-fleet-start-ka], [data-fleet-pause], [data-fleet-gpu], [data-fleet-config]")) return;
       openConfigDrawer(Number(el.dataset.fleetIdx), "model");
+    };
+  });
+  grid.querySelectorAll("[data-fleet-acct]").forEach(sel => {
+    sel.onchange = ev => {
+      ev.stopPropagation();
+      const idx = Number(sel.dataset.fleetAcct);
+      const nextAid = String(sel.value || "default").trim().toLowerCase() || "default";
+      if (!App.draftMachines[idx]) return;
+      App.draftMachines[idx].accountId = nextAid;
+      App.draftDirty = true;
+      renderMachineFleet();
+      if (App.policyLoaded) persistDraftConfig(true);
+    };
+  });
+  grid.querySelectorAll("[data-fleet-auth-acct]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      App.setup.colabAccountId = btn.dataset.fleetAuthAcct || "default";
+      App.setup.colabRebindOpen = true;
+      openSetupModal("setupPaneColab");
     };
   });
   grid.querySelectorAll("[data-fleet-stop-standalone]").forEach(btn => {
@@ -8335,9 +8633,11 @@ function renderMachineFleet() {
       const slotId = getMachineSlotId(App.draftMachines[idx], idx);
       const ls = getLiveSlotForId(slotId);
       if (!ls?.session) return;
+      const aid = String(ls.account_id || App.draftMachines[idx]?.accountId || "default").trim() || "default";
       openStopInstanceConfirm({
         session: ls.session,
         endpoint: ls.endpoint || "",
+        account_id: aid,
         label: `${ls.gpu_short || gpuShort(ls.gpu || "g4")} (${ls.session})`,
         isOrphan: false,
       });
@@ -8350,12 +8650,13 @@ function renderMachineFleet() {
       const slotId = getMachineSlotId(App.draftMachines[idx], idx);
       const ls = getLiveSlotForId(slotId);
       if (!ls?.session) return;
+      const aid = String(ls.account_id || App.draftMachines[idx]?.accountId || "default").trim() || "default";
       const busyKey = `fleet:${slotId}`;
       if (App.busyButtons.has(busyKey)) return;
       App.busyButtons.add(busyKey);
       renderMachineFleet();
       try {
-        await sendAction("start_keepalive", { session: ls.session }, `已为 ${ls.session} 开启防回收保活`);
+        await sendAction("start_keepalive", { session: ls.session, account_id: aid }, `已为 ${ls.session} 开启防回收保活`);
       } finally {
         App.busyButtons.delete(busyKey);
         renderMachineFleet();
@@ -8483,7 +8784,11 @@ async function persistDraftConfig(silent = false) {
         if (seq === App.saveSeq && !App.savePending) {
           App.policy = { ...App.policy, ...(res.config || curPayload) };
           App.draftDirty = false;
-          if (!silent) showToast(App.running ? "新配置已保存（点「保存并重启生效」立即应用）" : "多机与模型配置已自动保存");
+          if (Array.isArray(res.warnings) && res.warnings.length) {
+            showToast(`⚠ ${res.warnings.join("；")}`);
+          } else if (!silent) {
+            showToast(App.running ? "新配置已保存（点「保存并重启生效」立即应用）" : "多机与模型配置已自动保存");
+          }
           renderCockpit();
         }
         lastOk = true;
@@ -8573,6 +8878,9 @@ function updateEnvironmentStrip() {
     if (!App.draftAutoCache) {
       fitHintEl.className = "quota-fit-hint ok";
       fitHintEl.textContent = "已关闭自动回传，不占用云盘空间（纯 HF 模型可免云盘运行）";
+    } else if (!App.driveConfigured && !App.driveData?.available) {
+      fitHintEl.className = "quota-fit-hint ok";
+      fitHintEl.textContent = "当前未配置云盘：选 Hugging Face 模型可直接免云盘开抢（自动跳过回传）";
     } else if (!pf.hasModel) {
       fitHintEl.className = q.known ? "quota-fit-hint ok" : "quota-fit-hint warn";
       fitHintEl.textContent = q.known
@@ -8595,14 +8903,18 @@ function updateEnvironmentStrip() {
     }
   }
 
-  // 3. 云端 GPU 实例 + 保活状态强显（识别孤儿会话绝不直接显示 ?）
+  // 3. 云端 GPU 实例 + 保活状态强显（识别孤儿会话绝不直接显示 ?，已「暂不处理」的外部实例不干扰状态条）
+  const activeEnvNames = Array.isArray(App.activeMachineNames) ? App.activeMachineNames : (App.machineNames || []);
+  const deferredOrphanCount = Array.isArray(App.rawOrphanItems)
+    ? App.rawOrphanItems.filter(it => isOrphanDeferred(it)).length
+    : 0;
   if (!App.online) {
     setEnvCard("envCardGpu", "idle", "envGpuStatus", "● 未知", "envGpuVal", "未连接", "envGpuSub", "等待后端状态");
   } else if (App.hasOrphan && !(App.managedMachineNames && App.managedMachineNames.length)) {
     const firstOrphan = App.orphanItems[0] || {};
     const epShort = String(firstOrphan.endpoint || "").slice(-8);
     setEnvCard("envCardGpu", "warn", "envGpuStatus", "● 未登记", "envGpuVal", `孤儿 ${firstOrphan.hardware || "GPU"}（${epShort || "未知"}）`, "envGpuSub", "⚠ 正在计费但未纳管，请在上方认领或释放");
-  } else if (App.machineNames.length) {
+  } else if (activeEnvNames.length) {
     const kaRunning = Boolean(App.keepalive?.process_running);
     const kaCount = Number(App.keepalive?.count || 0);
     const kaIv = Number(App.keepalive?.interval || App.policy.interval || 120);
@@ -8617,8 +8929,11 @@ function updateEnvironmentStrip() {
     } else {
       setEnvCard("envCardGpu", "warn", "envGpuStatus", "● 未保活", "envGpuVal", displaySess, "envGpuSub", "⚠ 在线但未检测到保活进程");
     }
-  } else if (App.machineState === "none") {
-    setEnvCard("envCardGpu", "idle", "envGpuStatus", "● 未开机", "envGpuVal", "0 台活跃", "envGpuSub", "双保险保活待命 · 抢到自动护航");
+  } else if (App.machineState === "none" || deferredOrphanCount > 0) {
+    const idleSub = deferredOrphanCount > 0
+      ? `已暂缓 ${deferredOrphanCount} 台外部实例 · 不干扰运行`
+      : "双保险保活待命 · 抢到自动护航";
+    setEnvCard("envCardGpu", "idle", "envGpuStatus", "● 未开机", "envGpuVal", "0 台活跃", "envGpuSub", idleSub);
   } else {
     setEnvCard("envCardGpu", "warn", "envGpuStatus", "● 状态未知", "envGpuVal", "核对中", "envGpuSub", "点击查看或刷新");
   }
@@ -9082,77 +9397,215 @@ function checkModelCompatibleWithGpuSlug(gpuSlug) {
   return { hasModel: true, compatible: true, reason: "" };
 }
 
+const DEFERRED_ORPHANS_STORAGE_KEY = "colab_console_deferred_orphans_v1";
+
+function orphanItemKey(it) {
+  if (!it || typeof it !== "object") return "";
+  const aid = String(it.account_id || "default").trim().toLowerCase() || "default";
+  const prefix = aid === "default" ? "" : `${aid}:`;
+  const ep = String(it.endpoint || "").trim();
+  if (ep) return `${prefix}ep:${ep}`;
+  const nm = String(it.name || "").trim();
+  return nm ? `${prefix}name:${nm}` : "";
+}
+
+function loadDeferredOrphans() {
+  const out = new Set();
+  try {
+    const raw = localStorage.getItem(DEFERRED_ORPHANS_STORAGE_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        arr.forEach(k => {
+          const s = String(k || "").trim();
+          if (s) out.add(s);
+        });
+      }
+    }
+  } catch (_) {}
+  return out;
+}
+
+function saveDeferredOrphans(setObj) {
+  try {
+    localStorage.setItem(DEFERRED_ORPHANS_STORAGE_KEY, JSON.stringify([...(setObj || [])]));
+  } catch (_) {}
+}
+
+App.deferredOrphans = loadDeferredOrphans();
+
+function isOrphanDeferred(it) {
+  if (!it || !it.orphaned) return false;
+  const key = orphanItemKey(it);
+  return Boolean(key && App.deferredOrphans && App.deferredOrphans.has(key));
+}
+
+function applyOrphanVisibility(pruneOffline = false) {
+  const rawOrphans = Array.isArray(App.rawOrphanItems) ? App.rawOrphanItems : [];
+  if (
+    pruneOffline &&
+    (App.machineState === "online" || App.machineState === "none") &&
+    App.deferredOrphans &&
+    App.deferredOrphans.size > 0
+  ) {
+    const liveKeys = new Set(rawOrphans.map(orphanItemKey).filter(Boolean));
+    let changed = false;
+    for (const k of [...App.deferredOrphans]) {
+      if (!liveKeys.has(k)) {
+        App.deferredOrphans.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) saveDeferredOrphans(App.deferredOrphans);
+  }
+  const activeOrphans = rawOrphans.filter(it => !isOrphanDeferred(it));
+  const allItems = Array.isArray(App.machineItems) ? App.machineItems : [];
+  const activeItems = allItems.filter(it => !isOrphanDeferred(it));
+  App.orphanItems = activeOrphans;
+  App.hasOrphan = activeOrphans.length > 0;
+  App.activeMachineItems = activeItems;
+  App.activeMachineNames = activeItems.map(it => it?.name || it?.endpoint).filter(Boolean);
+  App.hasMachine = Boolean((App.managedMachineNames && App.managedMachineNames.length > 0) || activeOrphans.length > 0);
+}
+
+function setOrphanDeferred(it, deferred) {
+  const key = orphanItemKey(it);
+  if (!key) return;
+  if (!App.deferredOrphans) App.deferredOrphans = new Set();
+  if (deferred) {
+    App.deferredOrphans.add(key);
+  } else {
+    App.deferredOrphans.delete(key);
+  }
+  saveDeferredOrphans(App.deferredOrphans);
+  applyOrphanVisibility(false);
+  App.instancesRenderSig = "";
+  renderCloudInstances();
+  renderCockpit();
+}
+
 function renderCloudInstances() {
   const card = document.getElementById("cloudInstancesCard");
   const list = document.getElementById("cloudInstancesList");
   const cntPill = document.getElementById("cloudInstancesCountPill");
   const subEl = document.getElementById("cloudInstancesSub");
   const reuseBar = document.getElementById("existingGpuReuseNote");
+  const toggleDefBtn = document.getElementById("btnToggleDeferredOrphans");
   if (!card || !list) return;
 
-  const items = Array.isArray(App.machineItems) ? App.machineItems : [];
-  if (!App.online || items.length === 0) {
+  const allItems = Array.isArray(App.machineItems) ? App.machineItems : [];
+  if (!App.online || allItems.length === 0) {
     card.style.display = "none";
+    card.classList.remove("is-all-deferred");
+    if (toggleDefBtn) toggleDefBtn.style.display = "none";
     if (reuseBar) reuseBar.style.display = "none";
     App.instancesRenderSig = "";
     return;
   }
 
-  card.style.display = "flex";
-  const orphanCnt = items.filter(it => it.orphaned).length;
-  const managedCnt = items.length - orphanCnt;
-  if (cntPill) {
-    setClassIfChanged(cntPill, orphanCnt > 0 ? "pill warn mono" : "pill ok mono");
-    setTextIfChanged(
-      cntPill,
-      orphanCnt > 0
-        ? `${items.length} 台计费中 · 含 ${orphanCnt} 台未纳管`
-        : `${items.length} 台已纳管计费中`
-    );
-  }
-  if (subEl) {
-    setTextIfChanged(
-      subEl,
-      orphanCnt > 0
-        ? "未纳管实例建议先「接管并保活（不重装）」防平台回收，或按需复用部署/单独释放止损。"
-        : "已有活跃显卡无需重新排队抢卡；可独立开启保活（不动现有服务）、复用部署新模型或单独释放。"
-    );
-  }
+  const deferredItems = allItems.filter(it => isOrphanDeferred(it));
+  const activeItems = allItems.filter(it => !isOrphanDeferred(it));
+  const deferredCnt = deferredItems.length;
+  const allDeferred = activeItems.length === 0 && deferredCnt > 0;
+  const visibleItems = App.showDeferredOrphans ? [...activeItems, ...deferredItems] : activeItems;
 
-  // 右侧显卡面板的复用提示条
-  if (reuseBar) {
-    const gpuNames = items.map(it => it.gpu_short || gpuShort(it.gpu_slug || "g4")).join("、");
-    const hasModel = Boolean((App.draftModel || App.policy.selectedModel)?.id || (App.draftModel || App.policy.selectedModel)?.name);
-    reuseBar.style.display = "flex";
-    reuseBar.className = orphanCnt > 0 ? "reuse-hint-bar is-warn" : "reuse-hint-bar";
-    setHtmlIfChanged(
-      reuseBar,
-      `<span>${orphanCnt > 0 ? "⚠" : "✓"} 当前云端已有 <strong>${items.length} 台</strong>（${escapeHtml(gpuNames)}），${hasModel ? "可直接在上方「云端已有实例」点击复用部署，无需重新抢卡。" : "在左侧选好兼容模型后，可在上方「云端已有实例」一键复用部署免排队。"}</span>` +
-      `<button type="button" class="btn btn-sm" id="btnJumpCloudInstances">去管理已有实例 ↑</button>`
-    );
-    const jumpBtn = document.getElementById("btnJumpCloudInstances");
-    if (jumpBtn) {
-      jumpBtn.onclick = () => {
-        if (App.configDrawerOpen) closeConfigDrawer();
-        requestAnimationFrame(() => card.scrollIntoView({ behavior: "smooth", block: "center" }));
+  card.style.display = "flex";
+  card.classList.toggle("is-all-deferred", allDeferred && !App.showDeferredOrphans);
+
+  const orphanCnt = activeItems.filter(it => it.orphaned).length;
+  if (toggleDefBtn) {
+    if (deferredCnt > 0) {
+      toggleDefBtn.style.display = "inline-flex";
+      setTextIfChanged(
+        toggleDefBtn,
+        App.showDeferredOrphans ? `收起暂不处理 (${deferredCnt}) ▴` : `已暂不处理 (${deferredCnt}) ▾`
+      );
+      toggleDefBtn.onclick = () => {
+        App.showDeferredOrphans = !App.showDeferredOrphans;
+        App.instancesRenderSig = "";
+        renderCloudInstances();
       };
+    } else {
+      toggleDefBtn.style.display = "none";
+      App.showDeferredOrphans = false;
     }
   }
 
+  if (cntPill) {
+    if (allDeferred) {
+      setClassIfChanged(cntPill, "pill mono");
+      setTextIfChanged(cntPill, `${deferredCnt} 台外部实例已暂不处理`);
+    } else {
+      setClassIfChanged(cntPill, orphanCnt > 0 ? "pill warn mono" : "pill ok mono");
+      setTextIfChanged(
+        cntPill,
+        orphanCnt > 0
+          ? `${activeItems.length} 台计费中 · 含 ${orphanCnt} 台未纳管`
+          : `${activeItems.length} 台已纳管计费中`
+      );
+    }
+  }
+  if (subEl) {
+    if (allDeferred && !App.showDeferredOrphans) {
+      setTextIfChanged(
+        subEl,
+        "已隐藏外部未纳管实例提醒（不会停止或影响云端运行中的服务），点右侧按钮可随时展开恢复。"
+      );
+    } else {
+      setTextIfChanged(
+        subEl,
+        orphanCnt > 0
+          ? "未纳管实例建议先「接管并保活（不重装）」防平台回收，或按需复用部署 / 暂不处理 / 单独释放。"
+          : (deferredCnt > 0
+            ? "其余活跃显卡可独立保活、复用部署或单独释放；已标记「暂不处理」的外部实例不会干扰状态提醒。"
+            : "已有活跃显卡无需重新排队抢卡；可独立开启保活（不动现有服务）、复用部署新模型或单独释放。")
+      );
+    }
+  }
+
+  // 右侧显卡面板的复用提示条（仅针对未标记暂不处理的实例展示）
+  if (reuseBar) {
+    if (activeItems.length === 0) {
+      reuseBar.style.display = "none";
+    } else {
+      const gpuNames = activeItems.map(it => it.gpu_short || gpuShort(it.gpu_slug || "g4")).join("、");
+      const hasModel = Boolean((App.draftModel || App.policy.selectedModel)?.id || (App.draftModel || App.policy.selectedModel)?.name);
+      reuseBar.style.display = "flex";
+      reuseBar.className = orphanCnt > 0 ? "reuse-hint-bar is-warn" : "reuse-hint-bar";
+      setHtmlIfChanged(
+        reuseBar,
+        `<span>${orphanCnt > 0 ? "⚠" : "✓"} 当前云端已有 <strong>${activeItems.length} 台</strong>（${escapeHtml(gpuNames)}），${hasModel ? "可直接在上方「云端已有实例」点击复用部署，无需重新抢卡。" : "在左侧选好兼容模型后，可在上方「云端已有实例」一键复用部署免排队。"}</span>` +
+        `<button type="button" class="btn btn-sm" id="btnJumpCloudInstances">去管理已有实例 ↑</button>`
+      );
+      const jumpBtn = document.getElementById("btnJumpCloudInstances");
+      if (jumpBtn) {
+        jumpBtn.onclick = () => {
+          if (App.configDrawerOpen) closeConfigDrawer();
+          requestAnimationFrame(() => card.scrollIntoView({ behavior: "smooth", block: "center" }));
+        };
+      }
+    }
+  }
+
+  list.style.display = visibleItems.length > 0 ? "flex" : "none";
   const curModel = App.draftModel || App.policy.selectedModel;
   const curModelId = curModel?.id || curModel?.name || "";
   const busyKey = [...App.busyButtons].filter(k => k.startsWith("inst:")).sort().join(",");
-  const sig = items.map(it => [
-    it.name || "", it.endpoint || "", it.orphaned ? 1 : 0, it.gpu_slug || "", it.gpu_short || "",
+  const sig = visibleItems.map(it => [
+    it.name || "", it.endpoint || "", it.orphaned ? 1 : 0, isOrphanDeferred(it) ? 1 : 0,
+    it.account_id || "default", it.account_label || "",
+    it.gpu_slug || "", it.gpu_short || "",
     it.shape || "", it.hardware || "",
     it.keepalive?.process_running ? 1 : 0, it.keepalive?.count || 0, it.keepalive?.free_vram || "",
     it.keepalive?.last_beat || "",
-  ].join(":")).join("|") + `##${curModelId}##${busyKey}`;
+  ].join(":")).join("|") + `##${curModelId}##${busyKey}##${deferredCnt}##${App.showDeferredOrphans ? 1 : 0}##${getAccountsPool().length}`;
   if (sig === App.instancesRenderSig) return;
   App.instancesRenderSig = sig;
 
+  const items = visibleItems;
   list.innerHTML = items.map((it, idx) => {
     const isOrphan = Boolean(it.orphaned);
+    const isDeferred = isOrphanDeferred(it);
     const sess = String(it.name || "").trim();
     const ep = String(it.endpoint || "").trim();
     const epShort = ep ? (ep.length > 18 ? `…${ep.slice(-14)}` : ep) : "";
@@ -9166,26 +9619,37 @@ function renderCloudInstances() {
     const itemKey = isOrphan ? `ep:${ep}` : `sess:${sess}`;
     const isBusy = App.busyButtons.has(`inst:${itemKey}`);
 
-    const statusPill = isOrphan
-      ? `<span class="pill warn"><span class="pill-dot is-pulsing"></span>未纳管（外部创建）</span>`
-      : `<span class="pill ok"><span class="pill-dot"></span>已纳管</span>`;
-    const kaPill = isOrphan
-      ? `<span class="pill danger">未保活 · 有空闲回收风险</span>`
-      : (kaOn
-        ? `<span class="pill ok">♥ 双保险保活 #${kaCnt}${kaBeatShort ? `（${escapeHtml(kaBeatShort)}）` : ""}</span>`
-        : `<span class="pill warn">未开启保活</span>`);
+    const statusPill = isDeferred
+      ? `<span class="pill">已暂不处理（仅本地隐藏）</span>`
+      : (isOrphan
+        ? `<span class="pill warn"><span class="pill-dot is-pulsing"></span>未纳管（外部创建）</span>`
+        : `<span class="pill ok"><span class="pill-dot"></span>已纳管</span>`);
+    const kaPill = isDeferred
+      ? `<span class="pill">不干预该实例</span>`
+      : (isOrphan
+        ? `<span class="pill danger">未保活 · 有空闲回收风险</span>`
+        : (kaOn
+          ? `<span class="pill ok">♥ 双保险保活 #${kaCnt}${kaBeatShort ? `（${escapeHtml(kaBeatShort)}）` : ""}</span>`
+          : `<span class="pill warn">未开启保活</span>`));
 
     const metaParts = [];
     if (ep) metaParts.push(`<span class="mono" title="${escapeHtml(ep)}">ID: ${escapeHtml(epShort)}</span>`);
     if (it.shape) metaParts.push(`<span>规格: ${escapeHtml(it.shape)}</span>`);
     if (kaVram && kaVram !== "-") metaParts.push(`<span class="mono">显存余量: ${escapeHtml(kaVram)}</span>`);
-    if (isOrphan) metaParts.push(`<span>未登记到本地，点「接管并保活」不会重装或影响机器内已有服务</span>`);
+    if (isDeferred) metaParts.push(`<span>已在本控制台标记暂不处理，不接管也不释放；如需管理点右侧「恢复显示」</span>`);
+    else if (isOrphan) metaParts.push(`<span>未登记到本地，点「接管并保活」不会重装或影响机器内已有服务，也可点「暂不处理」隐藏提醒</span>`);
 
     let actionsHtml = "";
-    if (isOrphan) {
+    if (isDeferred) {
+      actionsHtml = `
+        <button type="button" class="btn btn-sm" data-inst-action="restore_orphan" data-idx="${idx}" title="取消暂不处理，恢复到云端已有实例提醒中">恢复显示</button>
+        <button type="button" class="btn btn-sm btn-primary" data-inst-action="adopt_keepalive" data-idx="${idx}" ${isBusy ? "disabled" : ""} title="接管到本地会话并开启防回收保活，不重装已有服务">接管并保活</button>
+      `;
+    } else if (isOrphan) {
       actionsHtml = `
         <button type="button" class="btn btn-sm btn-primary" data-inst-action="adopt_keepalive" data-idx="${idx}" ${isBusy ? "disabled" : ""} title="接管到本地会话并立刻开启防回收保活，绝不重装或改动机器里已运行的服务">接管并保活（不重装）</button>
         <button type="button" class="btn btn-sm btn-ok" data-inst-action="adopt_deploy" data-idx="${idx}" ${isBusy ? "disabled" : ""} title="先接管此卡，再复用它部署当前左侧所选模型">接管并部署模型</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-inst-action="defer_orphan" data-idx="${idx}" ${isBusy ? "disabled" : ""} title="仅在本控制台隐藏该外部实例提醒，绝不停止或影响云端运行中的服务；随时可展开恢复">暂不处理</button>
         <button type="button" class="btn btn-sm btn-danger" data-inst-action="stop_one" data-idx="${idx}" ${isBusy ? "disabled" : ""} title="仅销毁这一台云端机器以停止扣费">单独释放</button>
       `;
     } else {
@@ -9200,11 +9664,17 @@ function renderCloudInstances() {
       `;
     }
 
+    const acctId = String(it.account_id || "default").trim().toLowerCase() || "default";
+    const acctLabel = String(it.account_label || "").trim();
+    const acctPill = (acctLabel && (getAccountsPool().length > 1 || acctId !== "default"))
+      ? `<span class="pill accent">${escapeHtml(acctLabel)}</span>`
+      : "";
     return `
-      <div class="inst-row ${isOrphan ? "is-orphan" : ""}">
+      <div class="inst-row ${isDeferred ? "is-deferred" : (isOrphan ? "is-orphan" : "")}">
         <div class="inst-main">
           <div class="inst-title-row">
             <span class="inst-gpu-badge mono">${escapeHtml(gpuLabel)}</span>
+            ${acctPill}
             <span class="inst-name mono">${escapeHtml(isOrphan ? (ep || "未登记实例") : sess)}</span>
             ${statusPill}
             ${kaPill}
@@ -9228,19 +9698,33 @@ function renderCloudInstances() {
       const gpuLabel = it.gpu_short || gpuShort(it.gpu_slug || "g4");
       const itemKey = `inst:${isOrphan ? `ep:${ep}` : `sess:${sess}`}`;
 
+      if (act === "defer_orphan") {
+        setOrphanDeferred(it, true);
+        showToast(`已将外部实例 ${gpuLabel} 标为「暂不处理」（仅隐藏提醒，不影响云端运行）`);
+        return;
+      }
+
+      if (act === "restore_orphan") {
+        setOrphanDeferred(it, false);
+        showToast(`已恢复显示外部实例 ${gpuLabel}`);
+        return;
+      }
+
       if (act === "view_ka") {
         openLogsWithFilter("keepalive", "all", { expand: false, scroll: true });
         return;
       }
 
       if (act === "remote_gpu") {
+        const instAcctId = String(it.account_id || "default").trim() || "default";
         App.remoteSession = sess;
+        App.remoteAccountId = instAcctId;
         App.remoteKind = "gpu";
         document.querySelectorAll("#remoteLogTabs .modal-tab-btn").forEach(b => {
           b.classList.toggle("active", b.dataset.kind === "gpu");
         });
         openModal("remoteLogModal");
-        loadRemoteLogs("gpu", sess);
+        loadRemoteLogs("gpu", sess, instAcctId);
         return;
       }
 
@@ -9248,6 +9732,7 @@ function renderCloudInstances() {
         openStopInstanceConfirm({
           session: isOrphan ? "" : sess,
           endpoint: ep,
+          account_id: String(it.account_id || "default").trim() || "default",
           label: isOrphan ? `${gpuLabel} (${ep})` : `${sess} (${gpuLabel})`,
           isOrphan,
         });
@@ -9258,10 +9743,11 @@ function renderCloudInstances() {
       App.busyButtons.add(itemKey);
       renderCloudInstances();
       try {
+        const instAcctId = String(it.account_id || "default").trim() || "default";
         if (act === "adopt_keepalive") {
-          await sendAction("adopt_orphan", { endpoint: ep, start_keepalive: true, start_deploy: false }, "已接管并开启防回收保活");
+          await sendAction("adopt_orphan", { endpoint: ep, account_id: instAcctId, start_keepalive: true, start_deploy: false }, "已接管并开启防回收保活");
         } else if (act === "start_keepalive") {
-          await sendAction("start_keepalive", { session: sess }, `已为 ${sess} 开启防回收保活`);
+          await sendAction("start_keepalive", { session: sess, account_id: instAcctId }, `已为 ${sess} 开启防回收保活`);
         } else if (act === "adopt_deploy") {
           const chk = checkModelCompatibleWithGpuSlug(it.gpu_slug || "g4");
           if (!chk.hasModel) {
@@ -9276,9 +9762,9 @@ function renderCloudInstances() {
             const saved = await persistDraftConfig(true);
             if (!saved) return;
           }
-          const adoptRes = await sendAction("adopt_orphan", { endpoint: ep, start_keepalive: true, start_deploy: false }, "已接管实例", { skipSync: true });
+          const adoptRes = await sendAction("adopt_orphan", { endpoint: ep, account_id: instAcctId, start_keepalive: true, start_deploy: false }, "已接管实例", { skipSync: true });
           if (adoptRes && adoptRes.ok && adoptRes.session) {
-            await sendAction("redeploy", { session: adoptRes.session }, `已接管并在 ${adoptRes.session} 开始部署所选模型`);
+            await sendAction("redeploy", { session: adoptRes.session, account_id: instAcctId }, `已接管并在 ${adoptRes.session} 开始部署所选模型`);
           } else {
             await syncStatus();
           }
@@ -9296,7 +9782,7 @@ function renderCloudInstances() {
             const saved = await persistDraftConfig(true);
             if (!saved) return;
           }
-          await sendAction("redeploy", { session: sess }, `已触发在 ${sess} 上复用部署所选模型`);
+          await sendAction("redeploy", { session: sess, account_id: instAcctId }, `已触发在 ${sess} 上复用部署所选模型`);
         }
       } finally {
         App.busyButtons.delete(itemKey);
@@ -9558,10 +10044,14 @@ function updateLiveTelemetry() {
 }
 
 function updateHealthHubAndBanners() {
-  // 详细体检弹窗 6 项事实
+  // 详细体检弹窗 6 项事实（与顶部环境条一致，过滤已「暂不处理」的外部实例）
   const fM = document.getElementById("factMachine");
-  fM.textContent = App.machineNames.length ? App.machineNames.join("、") : (App.machineState === "none" ? "当前无活跃机器" : "状态未知");
-  fM.className = `fact-val ${App.machineNames.length ? "ok" : ""}`;
+  const factNames = Array.isArray(App.activeMachineNames) ? App.activeMachineNames : (App.machineNames || []);
+  const defOrpCnt = Array.isArray(App.rawOrphanItems) ? App.rawOrphanItems.filter(it => isOrphanDeferred(it)).length : 0;
+  fM.textContent = factNames.length
+    ? factNames.join("、")
+    : (defOrpCnt > 0 ? `0 台活跃（已暂缓 ${defOrpCnt} 台外部实例）` : (App.machineState === "none" ? "当前无活跃机器" : "状态未知"));
+  fM.className = `fact-val ${factNames.length ? "ok" : ""}`;
 
   const fU = document.getElementById("factUsage");
   fU.textContent = App.usage?.known ? `${formatRoundedCu(App.usage.balance)} CU（${App.usage.rate}/hr · 活跃 ${App.usage.assignments}）` : (App.usage?.error || "未知");
@@ -10034,6 +10524,11 @@ async function syncStatus() {
   try {
     const s = await apiRequest("/api/status");
     App.online = true;
+    if (Array.isArray(s.accounts) && s.accounts.length) {
+      App.accounts = s.accounts;
+    }
+    if (Number(s.max_accounts) > 0) App.maxAccounts = Number(s.max_accounts);
+    if (Number(s.max_machines) > 0) App.maxMachines = Number(s.max_machines);
     if (s.config) {
       App.policy = { ...App.policy, ...s.config };
       App.policyLoaded = true;
@@ -10048,7 +10543,8 @@ async function syncStatus() {
         App.matchPreview = s.model_match || null;
       } else if (!App.draftDirty && !App.configDrawerOpen && s.model_match) {
         const hasSavedMachines = Array.isArray(s.config.machines) && s.config.machines.length > 0;
-        const expectedCount = Math.max(1, Math.min(3, Number(s.config.targetMachines || 1)));
+        const maxM = Math.max(1, Number(App.maxMachines || 5));
+        const expectedCount = Math.max(1, Math.min(maxM, Number(s.config.targetMachines || 1)));
         const needsHydrate = (
           !Array.isArray(App.draftMachines) ||
           !App.draftMachines.length ||
@@ -10078,13 +10574,13 @@ async function syncStatus() {
     App.phaseRaw = s.phase_raw || "";
     App.schedulerStatus = s.scheduler_status || "stopped";
     App.hasMachine = Boolean(s.has_existing_machine);
-    App.hasOrphan = Boolean(s.has_orphan_machine);
-    App.orphanItems = Array.isArray(s.orphan_items) ? s.orphan_items : [];
+    App.rawOrphanItems = Array.isArray(s.orphan_items) ? s.orphan_items : [];
     App.cluster = s.cluster || null;
     App.machineNames = s.machines?.names || [];
     App.machineItems = Array.isArray(s.machines?.items) ? s.machines.items : [];
     App.managedMachineNames = s.machines?.managed_names || [];
     App.machineState = s.machines?.state || "unknown";
+    applyOrphanVisibility(true);
     App.session = s.session || "无活跃实例";
     App.pos = Number(s.pos ?? 0);
     App.deploySubstage = s.deploy_substage || "";
@@ -10125,6 +10621,14 @@ async function syncStatus() {
     App.acquireAlert = s.acquire_alert || null;
     App.external = s.external || null;
     if (s.version) App.version = String(s.version);
+    App.devTestMode = Boolean(s.dev_test_mode);
+    if (typeof s.drive_configured === "boolean") App.driveConfigured = s.drive_configured;
+    if (s.modality_meta && typeof s.modality_meta === "object") App.modalityMeta = s.modality_meta;
+    if (typeof s.hf_token_configured === "boolean") App.hfTokenConfigured = s.hf_token_configured;
+    const devBadge = document.getElementById("devTestModeBadge");
+    if (devBadge) devBadge.classList.toggle("is-dev-mode", App.devTestMode);
+    const mobDevBadge = document.getElementById("mobDevTestModeBadge");
+    if (mobDevBadge) mobDevBadge.classList.toggle("is-dev-mode", App.devTestMode);
     if (s.update && typeof s.update === "object") {
       const prevRuntime = App.updateInfo && App.updateInfo.runtime ? App.updateInfo.runtime : null;
       App.updateInfo = { ...s.update, runtime: s.update.runtime || prevRuntime };
@@ -10277,25 +10781,38 @@ async function sendAction(action, extra = {}, okToast = "操作已提交", opts 
   }
 }
 
-async function runHfSearch(keywordOverride) {
+async function runHfSearch(keywordOverride, modalityOverride) {
   const inp = document.getElementById("hfSearchInput");
   const fmt = document.getElementById("hfFormatSelect").value;
   const bar = document.getElementById("hfStatusBar");
+  if (modalityOverride !== undefined) {
+    App.hfModality = String(modalityOverride || "all");
+    document.querySelectorAll("#hfModalityFilterBar [data-hf-mod]").forEach(btn => {
+      const act = btn.dataset.hfMod === App.hfModality;
+      btn.classList.toggle("active", act);
+      btn.setAttribute("aria-pressed", String(act));
+    });
+  }
   const q = (keywordOverride !== undefined ? keywordOverride : inp.value).trim();
   if (keywordOverride !== undefined) inp.value = q;
-  if (!q) { bar.textContent = "请输入关键词（如 Qwen2.5-7B GGUF、DeepSeek、ninfer）。"; return; }
+  const mod = App.hfModality || "all";
+  if (!q && mod === "all") { bar.textContent = "请输入关键词（如 Qwen3、FLUX、Wan2.2、GGUF），或直接点击上方模态图标胶囊浏览热门模型。"; return; }
   const seq = ++App.hfSearchSeq;
   App.hfLoading = true;
   App.hfExpandedRepo = "";
   renderHfRepos();
-  bar.textContent = `正在从 Hugging Face 搜索「${q}」并核对云盘缓存…`;
+  const modLabel = mod === "all" ? "" : `（${getModalityInfo(mod).icon} ${getModalityInfo(mod).label}）`;
+  bar.textContent = q
+    ? `正在从 Hugging Face 搜索「${q}」${modLabel}并核对云盘缓存…`
+    : `正在拉取 Hugging Face 热门${modLabel}仓库并核对云盘缓存…`;
   try {
-    const resp = await apiFetchRaw(`/api/hf/search?${new URLSearchParams({ q, format: fmt, limit: "15" })}`);
+    const resp = await apiFetchRaw(`/api/hf/search?${new URLSearchParams({ q, format: fmt, modality: mod, limit: "15" })}`);
     const data = await resp.json();
     if (seq !== App.hfSearchSeq) return;
     App.hfLoading = false;
     App.hfRepos = data.items || [];
-    bar.textContent = data.msg || `搜索完成（${App.hfRepos.length} 个公开仓库）`;
+    if (typeof data.hf_token_configured === "boolean") App.hfTokenConfigured = data.hf_token_configured;
+    bar.textContent = data.msg || `搜索完成（${App.hfRepos.length} 个仓库）`;
     renderHfRepos();
   } catch (err) {
     if (seq !== App.hfSearchSeq) return;
@@ -10530,9 +11047,10 @@ function collectSettingsModal() {
   };
 }
 
-async function loadRemoteLogs(kind, sessionOverride) {
+async function loadRemoteLogs(kind, sessionOverride, accountOverride) {
   App.remoteKind = kind || App.remoteKind;
   if (sessionOverride !== undefined) App.remoteSession = String(sessionOverride || "").trim();
+  if (accountOverride !== undefined) App.remoteAccountId = String(accountOverride || "default").trim() || "default";
   const seq = ++App.remoteLogSeq;
   const pre = document.getElementById("remoteLogPre");
   const meta = document.getElementById("remoteLogMeta");
@@ -10541,6 +11059,7 @@ async function loadRemoteLogs(kind, sessionOverride) {
   try {
     const qs = new URLSearchParams({ kind: App.remoteKind });
     if (App.remoteSession) qs.set("session", App.remoteSession);
+    if (App.remoteAccountId && App.remoteAccountId !== "default") qs.set("account_id", App.remoteAccountId);
     const resp = await apiFetchRaw(`/api/remote-logs?${qs.toString()}`);
     const data = await resp.json();
     if (seq !== App.remoteLogSeq) return;
@@ -10558,7 +11077,12 @@ async function loadRemoteLogs(kind, sessionOverride) {
   }
 }
 
-function openModal(id) { document.getElementById(id)?.classList.add("open"); }
+function openModal(id) {
+  if (id === "selftestModal" && typeof renderSelftestCurlExample === "function") {
+    renderSelftestCurlExample();
+  }
+  document.getElementById(id)?.classList.add("open");
+}
 function closeModal(id) {
   document.getElementById(id)?.classList.remove("open");
   if (id === "stopConfirmModal") App.pendingStopTarget = null;
@@ -10753,18 +11277,154 @@ function setSetupResultBox(id, kind, html) {
   el.style.display = "block";
 }
 
+function renderSetupAccountsList() {
+  const listEl = document.getElementById("setupColabAccountsList");
+  const addBtn = document.getElementById("btnSetupAddAccount");
+  const headingEl = document.getElementById("setupColabTargetHeading");
+  const accounts = getAccountsPool();
+  const maxA = Math.max(1, Number(App.maxAccounts || 5));
+  if (!App.setup.colabAccountId || !accounts.some(a => a.id === App.setup.colabAccountId)) {
+    App.setup.colabAccountId = "default";
+  }
+  const targetAcct = getAccountById(App.setup.colabAccountId);
+  if (headingEl) {
+    headingEl.textContent = `① 生成并打开 Google 官方登录页（目标账号：${targetAcct.label}${targetAcct.email ? ` · ${targetAcct.email}` : ""}）`;
+  }
+  if (addBtn) {
+    addBtn.disabled = accounts.length >= maxA;
+    addBtn.textContent = accounts.length >= maxA ? `已达上限 (${maxA}/${maxA})` : `＋ 新增 Colab 账号 (${accounts.length}/${maxA})`;
+  }
+  if (!listEl) return;
+  listEl.innerHTML = accounts.map(a => {
+    const isSel = a.id === App.setup.colabAccountId;
+    const stPill = a.known && a.balance != null
+      ? `<span class="pill ok mono">${escapeHtml(formatRoundedCu(a.balance))} CU</span>`
+      : (a.authorized
+        ? `<span class="pill ok">已授权</span>`
+        : `<span class="pill warn">未登录</span>`);
+    const boundTxt = Array.isArray(a.bound_slot_ids) && a.bound_slot_ids.length
+      ? `<span class="pill accent">机器 #${a.bound_slot_ids.join("/#")}</span>`
+      : "";
+    const mailTxt = a.email ? `<span class="mono" style="font-size:11.5px;color:var(--dim);">${escapeHtml(a.email)}</span>` : "";
+    const delBtn = !a.is_default
+      ? `<button type="button" class="btn btn-danger btn-sm" data-acct-del="${escapeHtml(a.id)}" style="min-height:24px;padding:2px 8px;">删除</button>`
+      : "";
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border:1px solid ${isSel ? "var(--accent)" : "var(--border)"};border-radius:10px;background:${isSel ? "var(--accent-bg)" : "var(--surface-subtle)"};">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong style="font-size:12.5px;">${escapeHtml(a.label)}</strong>
+          ${mailTxt}
+          ${stPill}
+          ${boundTxt}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm ${a.authorized ? "" : "btn-primary"}" data-acct-bind="${escapeHtml(a.id)}" style="min-height:24px;padding:2px 8px;">${a.authorized ? "重登/换号" : "授权登录"}</button>
+          <button type="button" class="btn btn-sm" data-acct-rename="${escapeHtml(a.id)}" style="min-height:24px;padding:2px 8px;">改备注</button>
+          ${a.authorized ? `<button type="button" class="btn btn-sm" data-acct-logout="${escapeHtml(a.id)}" style="min-height:24px;padding:2px 8px;">退出</button>` : ""}
+          ${delBtn}
+        </div>
+      </div>`;
+  }).join("");
+
+  listEl.querySelectorAll("[data-acct-bind]").forEach(btn => {
+    btn.onclick = () => {
+      App.setup.colabAccountId = btn.dataset.acctBind || "default";
+      App.setup.colabRebindOpen = true;
+      App.setup.colabFlowId = "";
+      document.getElementById("setupColabUrlBox")?.classList.remove("show");
+      renderSetupAccountsList();
+      updateSetupFormVisibility();
+      document.getElementById("btnSetupColabStart")?.focus();
+    };
+  });
+  listEl.querySelectorAll("[data-acct-rename]").forEach(btn => {
+    btn.onclick = async () => {
+      const aid = btn.dataset.acctRename || "default";
+      const cur = getAccountById(aid);
+      const nextLabel = window.prompt("请输入新的账号备注名称：", cur.label || "");
+      if (!nextLabel || !nextLabel.trim()) return;
+      try {
+        const res = await apiRequest("/api/accounts/rename", {
+          method: "POST",
+          body: JSON.stringify({ account_id: aid, label: nextLabel.trim() }),
+        });
+        if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+        showToast(res.msg || "账号备注已更新");
+        renderSetupAccountsList();
+        renderMachineFleet();
+      } catch (err) {
+        showToast(`修改失败：${err.message}`);
+      }
+    };
+  });
+  listEl.querySelectorAll("[data-acct-logout]").forEach(btn => {
+    btn.onclick = async () => {
+      const aid = btn.dataset.acctLogout || "default";
+      btn.disabled = true;
+      try {
+        const res = await apiRequest("/api/setup/colab/logout", {
+          method: "POST",
+          body: JSON.stringify({ account_id: aid }),
+        });
+        if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+        setSetupResultBox("setupColabResultBox", "", escapeHtml(res.msg || "已退出登录"));
+        showToast(res.msg || "已退出登录");
+        await Promise.all([loadSetupStatus(), syncStatus()]);
+      } catch (err) {
+        setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      } finally { btn.disabled = false; }
+    };
+  });
+  listEl.querySelectorAll("[data-acct-del]").forEach(btn => {
+    btn.onclick = async () => {
+      const aid = btn.dataset.acctDel || "";
+      if (!aid || !window.confirm("确认删除该 Colab 账号并清除其隔离凭据目录？")) return;
+      btn.disabled = true;
+      try {
+        const res = await apiRequest("/api/accounts/delete", {
+          method: "POST",
+          body: JSON.stringify({ account_id: aid }),
+        });
+        if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+        if (App.setup.colabAccountId === aid) App.setup.colabAccountId = "default";
+        // 同步清理前端草稿中指向已删账号的悬空槽位引用，防止下拉框误显主账号却提交已删 ID
+        if (Array.isArray(App.draftMachines) && App.draftMachines.some(m => String(m.accountId || "").trim().toLowerCase() === aid)) {
+          const kept = App.draftMachines.filter(m => String(m.accountId || "").trim().toLowerCase() !== aid);
+          if (kept.length) {
+            App.draftMachines = kept.map((m, i) => ({ ...m, slot_id: i + 1 }));
+          } else {
+            App.draftMachines = [{ ...App.draftMachines[0], slot_id: 1, accountId: "default" }];
+          }
+          if (App.activeMachineIdx >= App.draftMachines.length) App.activeMachineIdx = 0;
+          App.draftDirty = true;
+        }
+        showToast(res.msg || "已删除账号");
+        await Promise.all([loadSetupStatus(), syncStatus()]);
+        renderMachineFleet();
+      } catch (err) {
+        setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      } finally { btn.disabled = false; }
+    };
+  });
+}
+
 function updateSetupFormVisibility() {
   const data = App.setup.lastStatus;
   const c = data?.colab || {};
-  const colabBound = Boolean(c.authorized && c.balance != null);
+  const targetId = App.setup.colabAccountId || "default";
+  const targetAcct = getAccountById(targetId);
+  const colabBound = targetId === "default"
+    ? Boolean(c.authorized && c.balance != null)
+    : Boolean(targetAcct.authorized && targetAcct.balance != null);
   const colabCard = document.getElementById("setupColabBoundCard");
   const colabStatus = document.getElementById("setupColabStatusBox");
   const colabForm = document.getElementById("setupColabBindForm");
   const btnColabRebind = document.getElementById("btnSetupColabToggleRebind");
-  if (colabCard) colabCard.classList.toggle("show", colabBound);
-  if (colabStatus) colabStatus.style.display = colabBound ? "none" : "block";
-  if (colabForm) colabForm.style.display = (!colabBound || App.setup.colabRebindOpen) ? "flex" : "none";
+  if (colabCard) colabCard.classList.toggle("show", colabBound && targetId === "default");
+  if (colabStatus) colabStatus.style.display = (colabBound && targetId === "default") ? "none" : "block";
+  if (colabForm) colabForm.style.display = (!colabBound || App.setup.colabRebindOpen || targetId !== "default") ? "flex" : "none";
   if (btnColabRebind) btnColabRebind.textContent = App.setup.colabRebindOpen ? "收起换号表单" : "重新授权 / 换号";
+  renderSetupAccountsList();
 
   const d = data?.drive || {};
   const driveBound = Boolean(d.available && !d.stale);
@@ -10794,6 +11454,10 @@ async function loadSetupStatus() {
   try {
     const data = await apiRequest("/api/setup/status");
     App.setup.lastStatus = data;
+    if (Array.isArray(data.accounts) && data.accounts.length) {
+      App.accounts = data.accounts;
+    }
+    if (Number(data.max_accounts) > 0) App.maxAccounts = Number(data.max_accounts);
 
     // 1. Colab 状态
     const c = data.colab || {};
@@ -10893,6 +11557,22 @@ async function loadSetupStatus() {
         ? "API_TOKEN 已配置（留空保持不变，输入新值可覆盖）"
         : "可选：自定义推理 API Key（API_TOKEN；留空保持不变或自动生成）";
     }
+    const hfMeta = data.hf || { configured: Boolean(v.has_hf_token), masked: v.hf_token_masked || "" };
+    App.hfTokenConfigured = Boolean(hfMeta.configured);
+    const hfBadge = document.getElementById("setupHfTokenBadge");
+    const hfInp = document.getElementById("setupHfToken");
+    const hfClearBtn = document.getElementById("btnSetupHfClear");
+    if (hfBadge) {
+      hfBadge.className = hfMeta.configured ? "pill ok" : "pill";
+      hfBadge.textContent = hfMeta.configured ? `已配置（${hfMeta.masked || "hf_***"}）` : "未配置 · 仅公开模型";
+    }
+    if (hfInp) {
+      hfInp.value = "";
+      hfInp.placeholder = hfMeta.configured
+        ? `HF_TOKEN 已配置（${hfMeta.masked || "hf_***"}；留空保持不变，输入新值可覆盖）`
+        : "留空则维持免登录公开模式；填入 hf_... 可解锁门控模型";
+    }
+    if (hfClearBtn) hfClearBtn.style.display = hfMeta.configured ? "inline-flex" : "none";
     switchSetupVpsMode(v.mode === "vps" ? "vps" : "local");
     if (vpsBox) {
       vpsBox.className = "result-box ok";
@@ -11225,7 +11905,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnOpenStatusOrb").onclick = () => toggleIslandOpen();
   document.getElementById("btnOrbTestChat").onclick = ev => {
     ev.stopPropagation();
-    const isIdlePreview = !isDeployedOnlineForOrb() && !isDeployingWithMachineForOrb() && !(App.machineItems && App.machineItems.length);
+    const isIdlePreview = !hasAnyCloudMachineForOrb() && !App.running && !App.acquiring;
     if (isIdlePreview) {
       toggleIslandOpen();
       return;
@@ -11383,7 +12063,28 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("setupLocalPort").oninput = () => switchSetupVpsMode(App.setup.vpsMode);
 
-  // Colab OAuth 网页授权
+  // Colab 多账号新增与 OAuth 网页授权
+  document.getElementById("btnSetupAddAccount")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    setSetupResultBox("setupColabResultBox", "", "");
+    try {
+      const res = await apiRequest("/api/accounts/add", { method: "POST", body: JSON.stringify({}) });
+      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+      if (res.account?.id) {
+        App.setup.colabAccountId = res.account.id;
+        App.setup.colabRebindOpen = true;
+        App.setup.colabFlowId = "";
+        document.getElementById("setupColabUrlBox")?.classList.remove("show");
+      }
+      renderSetupAccountsList();
+      updateSetupFormVisibility();
+      renderMachineFleet();
+      setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "已新增账号，请完成下方 Google 授权")}`);
+      showToast(res.msg || "已新增 Colab 账号");
+    } catch (err) {
+      setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  });
   document.getElementById("btnSetupColabToggleRebind").onclick = () => {
     App.setup.colabRebindOpen = !App.setup.colabRebindOpen;
     updateSetupFormVisibility();
@@ -11391,12 +12092,16 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnSetupColabStart").onclick = async ev => {
     const btn = ev.currentTarget; btn.disabled = true;
     setSetupResultBox("setupColabResultBox", "", "");
+    const aid = App.setup.colabAccountId || "default";
     try {
-      const res = await apiRequest("/api/setup/colab/start", { method: "POST", body: JSON.stringify({}) });
+      const res = await apiRequest("/api/setup/colab/start", {
+        method: "POST",
+        body: JSON.stringify({ account_id: aid }),
+      });
       App.setup.colabFlowId = res.flow_id || "";
       const urlBox = document.getElementById("setupColabUrlBox");
       const link = document.getElementById("setupColabAuthLink");
-      if (link) { link.href = res.auth_url; link.textContent = "打开官方 Google Colab 授权页 →"; }
+      if (link) { link.href = res.auth_url; link.textContent = `打开 Google 授权页（${res.account_label || aid}） →`; }
       if (urlBox) urlBox.classList.add("show");
       setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "授权链接已生成")}`);
       document.getElementById("setupColabCodeInput")?.focus();
@@ -11422,21 +12127,29 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("setupColabUrlBox")?.classList.remove("show");
       App.setup.colabFlowId = "";
       App.setup.colabRebindOpen = false;
+      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
       setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "Colab 授权完成")}`);
-      showToast("Colab 账号绑定成功");
+      showToast(res.msg || "Colab 账号绑定成功");
       await Promise.all([loadSetupStatus(), syncStatus()]);
+      renderMachineFleet();
     } catch (err) {
       setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
     } finally { btn.disabled = false; }
   };
   const doColabLogout = async ev => {
     const btn = ev.currentTarget; btn.disabled = true;
+    const aid = App.setup.colabAccountId || "default";
     try {
-      const res = await apiRequest("/api/setup/colab/logout", { method: "POST", body: JSON.stringify({}) });
+      const res = await apiRequest("/api/setup/colab/logout", {
+        method: "POST",
+        body: JSON.stringify({ account_id: aid }),
+      });
       App.setup.colabRebindOpen = false;
+      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
       setSetupResultBox("setupColabResultBox", "", escapeHtml(res.msg || "已退出登录"));
-      showToast("已退出 Colab 登录");
+      showToast(res.msg || "已退出 Colab 登录");
       await Promise.all([loadSetupStatus(), syncStatus()]);
+      renderMachineFleet();
     } catch (err) {
       setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
     } finally { btn.disabled = false; }
@@ -11640,6 +12353,7 @@ document.addEventListener("DOMContentLoaded", () => {
       llm_subdomain: (document.getElementById("setupVpsSubdomain")?.value || "").trim(),
       frp_token: (document.getElementById("setupVpsFrpToken")?.value || "").trim(),
       api_token: (document.getElementById("setupApiToken")?.value || "").trim(),
+      hf_token: (document.getElementById("setupHfToken")?.value || "").trim(),
     };
     try {
       const res = await apiRequest("/api/setup/vps/save", {
@@ -11648,14 +12362,79 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       document.getElementById("setupVpsFrpToken").value = "";
       document.getElementById("setupApiToken").value = "";
+      if (document.getElementById("setupHfToken")) document.getElementById("setupHfToken").value = "";
       if (res.endpoint) App.endpoint = resolveDisplayEndpoint(res.endpoint);
+      if (res.hf) {
+        const prevHf = Boolean(App.hfTokenConfigured);
+        App.hfTokenConfigured = Boolean(res.hf.configured);
+        if (payload.hf_token || prevHf !== App.hfTokenConfigured) {
+          App.hfFilesEpoch = (App.hfFilesEpoch || 0) + 1;
+          App.hfFilesByRepo = {};
+          App.hfExpandedRepo = "";
+        }
+      }
       setSetupResultBox("setupVpsResultBox", "ok", `✓ ${escapeHtml(res.msg || "访问入口已更新")}`);
       showToast("访问入口配置已保存");
       await Promise.all([loadSetupStatus(), syncStatus()]);
+      if (payload.hf_token && Array.isArray(App.hfRepos) && App.hfRepos.length) {
+        const curQ = (document.getElementById("hfSearchInput")?.value || "").trim();
+        if (curQ || (App.hfModality && App.hfModality !== "all")) runHfSearch();
+        else renderHfRepos();
+      }
     } catch (err) {
       setSetupResultBox("setupVpsResultBox", "err", `✗ ${escapeHtml(err.message)}`);
     } finally { btn.disabled = false; }
   };
+
+  // 可选 HF_TOKEN 独立保存 / 清空
+  document.getElementById("btnSetupHfSave")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const tok = (document.getElementById("setupHfToken")?.value || "").trim();
+    try {
+      const res = await apiRequest("/api/setup/hf-token", {
+        method: "POST",
+        body: JSON.stringify({ hf_token: tok }),
+      });
+      document.getElementById("setupHfToken").value = "";
+      App.hfTokenConfigured = Boolean(res.hf?.configured);
+      App.hfFilesEpoch = (App.hfFilesEpoch || 0) + 1;
+      App.hfFilesByRepo = {};
+      App.hfExpandedRepo = "";
+      setSetupResultBox("setupVpsResultBox", "ok", `✓ ${escapeHtml(res.msg || "HF_TOKEN 已保存")}`);
+      showToast(res.hf?.env_override ? "已写盘，但环境变量 HF_TOKEN 优先" : "可选 HF_TOKEN 已安全保存");
+      await Promise.all([loadSetupStatus(), syncStatus()]);
+      if (Array.isArray(App.hfRepos) && App.hfRepos.length) {
+        const curQ = (document.getElementById("hfSearchInput")?.value || "").trim();
+        if (curQ || (App.hfModality && App.hfModality !== "all")) runHfSearch();
+        else renderHfRepos();
+      }
+    } catch (err) {
+      setSetupResultBox("setupVpsResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  });
+  document.getElementById("btnSetupHfClear")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/setup/hf-token", {
+        method: "POST",
+        body: JSON.stringify({ clear: true }),
+      });
+      App.hfTokenConfigured = Boolean(res.hf?.configured);
+      App.hfFilesEpoch = (App.hfFilesEpoch || 0) + 1;
+      App.hfFilesByRepo = {};
+      App.hfExpandedRepo = "";
+      setSetupResultBox("setupVpsResultBox", "ok", `✓ ${escapeHtml(res.msg || "已清空 HF_TOKEN")}`);
+      showToast(res.hf?.env_override ? "已清配置文件，但环境变量 HF_TOKEN 仍生效" : "已恢复纯免登录公开模式");
+      await Promise.all([loadSetupStatus(), syncStatus()]);
+      if (Array.isArray(App.hfRepos) && App.hfRepos.length) {
+        const curQ = (document.getElementById("hfSearchInput")?.value || "").trim();
+        if (curQ || (App.hfModality && App.hfModality !== "all")) runHfSearch();
+        else renderHfRepos();
+      }
+    } catch (err) {
+      setSetupResultBox("setupVpsResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  });
 
   // 环境连接检测条交互（未配置时直达对应配置页签，已配置则执行诊断/刷新）
   document.getElementById("btnEnvRefreshAll").onclick = ev => refreshAllEnv(ev.currentTarget);
@@ -11688,7 +12467,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   document.getElementById("envCardGpu").onclick = openRemote;
   document.getElementById("envCardVps").onclick = () => openSetupModal("setupPaneVps");
-  document.getElementById("envCardPublic").onclick = () => openModal("selftestModal");
+  document.getElementById("envCardPublic").onclick = () => { renderSelftestCurlExample(); openModal("selftestModal"); };
 
   // 模型来源切换（云盘 vs HF）
   function switchSrcTab(src) {
@@ -11731,13 +12510,50 @@ document.addEventListener("DOMContentLoaded", () => {
     openSetupModal("setupPaneDrive");
   };
 
-  // HF 搜索
+  // HF 搜索与模态图标筛选
   document.getElementById("btnHfSearch").onclick = () => runHfSearch();
+  document.getElementById("hfFormatSelect")?.addEventListener("change", () => {
+    const q = (document.getElementById("hfSearchInput")?.value || "").trim();
+    if (q || (App.hfModality && App.hfModality !== "all")) runHfSearch();
+  });
+  document.querySelectorAll("#hfModalityFilterBar [data-hf-mod]").forEach(btn => {
+    btn.onclick = () => {
+      const nextMod = btn.dataset.hfMod || "all";
+      const curQ = (document.getElementById("hfSearchInput")?.value || "").trim();
+      if (nextMod === "all" && !curQ) {
+        ++App.hfSearchSeq;
+        App.hfLoading = false;
+        App.hfRepos = [];
+        App.hfExpandedRepo = "";
+        App.hfModality = "all";
+        document.querySelectorAll("#hfModalityFilterBar [data-hf-mod]").forEach(b => {
+          const act = b.dataset.hfMod === "all";
+          b.classList.toggle("active", act);
+          b.setAttribute("aria-pressed", String(act));
+        });
+        const bar = document.getElementById("hfStatusBar");
+        if (bar) bar.textContent = "自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿秒启。";
+        renderHfRepos();
+        return;
+      }
+      runHfSearch(undefined, nextMod);
+    };
+  });
   document.getElementById("hfSearchInput").addEventListener("keydown", ev => {
     if (ev.key === "Enter") { ev.preventDefault(); runHfSearch(); }
   });
   document.querySelectorAll("[data-hf-q]").forEach(btn => {
-    btn.onclick = () => runHfSearch(btn.dataset.hfQ);
+    btn.onclick = () => {
+      const fmtEl = document.getElementById("hfFormatSelect");
+      if (fmtEl) fmtEl.value = btn.dataset.hfQFmt || "all";
+      runHfSearch(btn.dataset.hfQ, btn.dataset.hfQMod || "all");
+    };
+  });
+  document.getElementById("btnCopySelftestCurl")?.addEventListener("click", async () => {
+    const txt = document.getElementById("selftestCurlCode")?.textContent || "";
+    if (!txt) return;
+    const ok = await copyTextFallback(txt);
+    showToast(ok ? "已复制调用命令" : "复制失败，请手动选中复制");
   });
 
   // 一键全选兼容卡 & 回传云盘开关
@@ -11793,7 +12609,8 @@ document.addEventListener("DOMContentLoaded", () => {
       try { Notification.requestPermission().catch(() => {}); } catch (_) {}
     }
     const payload = buildDraftConfigPayload();
-    const useIndep = (payload.machines && payload.machines.length >= 2) || (payload.machines && payload.machines.some(m => m.keepaliveOnly));
+    const useIndep = (payload.machines && payload.machines.length >= 2)
+      || (payload.machines && payload.machines.some(m => m.keepaliveOnly || (m.accountId && m.accountId !== "default")));
     if (useIndep) {
       await startAllIdleMachineSlots();
       return;
@@ -11809,14 +12626,17 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnAdoptOrphanMain").onclick = ev => runBusy(ev.currentTarget, async () => {
     const first = App.orphanItems[0];
     if (!first?.endpoint) { showToast("未找到可接管的孤儿实例 ID"); return; }
-    await sendAction("adopt_orphan", { endpoint: first.endpoint, start_keepalive: true, start_deploy: false }, "已接管并开启防回收保活");
+    const aid = String(first.account_id || "default").trim() || "default";
+    await sendAction("adopt_orphan", { endpoint: first.endpoint, account_id: aid, start_keepalive: true, start_deploy: false }, "已接管并开启防回收保活");
   });
   document.getElementById("btnStopOrphanMain").onclick = () => {
     const first = App.orphanItems[0];
     if (!first?.endpoint) { showToast("未找到可释放的孤儿实例 ID"); return; }
+    const aid = String(first.account_id || "default").trim() || "default";
     openStopInstanceConfirm({
       session: "",
       endpoint: first.endpoint,
+      account_id: aid,
       label: `${first.gpu_short || first.hardware || "GPU"} (${first.endpoint})`,
       isOrphan: true,
     });
@@ -11827,25 +12647,38 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnBannerAdoptOrphan").onclick = ev => runBusy(ev.currentTarget, async () => {
     const first = App.orphanItems[0];
     if (!first?.endpoint) { showToast("未找到可接管的孤儿实例 ID"); return; }
-    await sendAction("adopt_orphan", { endpoint: first.endpoint, start_keepalive: true, start_deploy: false }, "已接管并开启防回收保活");
+    const aid = String(first.account_id || "default").trim() || "default";
+    await sendAction("adopt_orphan", { endpoint: first.endpoint, account_id: aid, start_keepalive: true, start_deploy: false }, "已接管并开启防回收保活");
   });
   document.getElementById("btnBannerStopOrphan").onclick = () => {
     const first = App.orphanItems[0];
     if (!first?.endpoint) { showToast("未找到可释放的孤儿实例 ID"); return; }
+    const aid = String(first.account_id || "default").trim() || "default";
     openStopInstanceConfirm({
       session: "",
       endpoint: first.endpoint,
+      account_id: aid,
       label: `${first.gpu_short || first.hardware || "GPU"} (${first.endpoint})`,
       isOrphan: true,
     });
   };
   document.querySelectorAll("#targetMachinesSeg .target-count-btn").forEach(btn => {
     btn.onclick = () => {
-      const n = Number(btn.dataset.targetN || 1);
+      const maxM = Math.max(1, Number(App.maxMachines || 5));
+      const n = Math.max(1, Math.min(maxM, Number(btn.dataset.targetN || 1)));
       syncCurrentDraftToActiveMachine();
       if (n === App.draftMachines.length) return;
-      while (App.draftMachines.length < n && App.draftMachines.length < 3) {
+      let blockedByAccounts = false;
+      while (App.draftMachines.length < n && App.draftMachines.length < maxM) {
+        const beforeLen = App.draftMachines.length;
         addMachineSlot(true);
+        if (App.draftMachines.length === beforeLen) {
+          blockedByAccounts = true;
+          break;
+        }
+      }
+      if (blockedByAccounts) {
+        showToast("空闲 Colab 账号不足（硬限制 1 账号 1 台机器），请先在「账号与云盘」新增并授权更多 Google 账号");
       }
       let blockedByRunning = false;
       while (App.draftMachines.length > n && App.draftMachines.length > 1) {
@@ -11919,11 +12752,13 @@ document.addEventListener("DOMContentLoaded", () => {
         if (singleTarget.isOrphan && !singleTarget.session) {
           await sendAction("stop_orphan", {
             endpoint: singleTarget.endpoint || "",
+            account_id: singleTarget.account_id || "default",
           }, `已强制释放孤儿实例 ${singleTarget.label || ""}`);
         } else {
           await sendAction("stop_instance", {
             session: singleTarget.session || "",
             endpoint: singleTarget.endpoint || "",
+            account_id: singleTarget.account_id || "default",
           }, `已释放实例 ${singleTarget.label || ""}`);
         }
       } else {

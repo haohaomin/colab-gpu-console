@@ -25,11 +25,12 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-PRIVATE_DIR = ROOT / "private"
+PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
+ACCOUNT_ID = (os.environ.get("COLAB_ACCOUNT_ID") or "default").strip().lower() or "default"
 LOG_DIR = PRIVATE_DIR / "logs"
 WINDOW_LOG = LOG_DIR / "daily-window.log"
 ACQUIRE_LOG = LOG_DIR / "acquire-gpu.log"
-RATE_STATE = PRIVATE_DIR / ".colab-api-rate.json"
+RATE_STATE = PRIVATE_DIR / (".colab-api-rate.json" if ACCOUNT_ID == "default" else f".colab-api-rate-{ACCOUNT_ID}.json")
 GATEWAY_INTERNAL_PORT_BASE = 18100
 
 GPU_SPECS = {
@@ -44,6 +45,51 @@ GPU_SPECS = {
 
 def stamp():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _scoped_key(sess_name: str) -> str:
+    sess = str(sess_name or "").strip()
+    if not sess or ACCOUNT_ID == "default":
+        return sess
+    return f"{ACCOUNT_ID}--{sess}"
+
+
+def _pid_cmdline_matches(pid: int, keywords) -> bool:
+    if pid <= 1:
+        return False
+    cmd = ""
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            cmd = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except OSError:
+            cmd = ""
+    if not cmd:
+        try:
+            p = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2)
+            cmd = (p.stdout or "").strip()
+        except Exception:
+            return False
+    low = cmd.lower()
+    return any(k.lower() in low for k in keywords)
+
+
+QUOTA_CAP_KEYWORDS = (
+    "toomanyassignments",
+    "too_many_assignments",
+    "too many assignments",
+    "too many sessions",
+    "max concurrent",
+    "maximum concurrent assignments",
+    "exceeded maximum concurrent",
+    "too_many_active_runtimes",
+    "too many active runtimes",
+)
+
+
+def is_quota_cap_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(k in low for k in QUOTA_CAP_KEYWORDS)
 
 
 def env_int(name, default, low=0, high=10**9):
@@ -89,6 +135,8 @@ class IndependentSlotWorker:
 
         plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
         self.label = str(plan.get("label") or f"机器 #{self.slot_id}").strip() or f"机器 #{self.slot_id}"
+        self.account_id = str(plan.get("accountId") or ACCOUNT_ID or "default").strip().lower() or "default"
+        self.account_label = str(plan.get("accountLabel") or ("主账号" if self.account_id == "default" else self.account_id)).strip()
         self.gpu_pool = [
             str(g).strip().lower()
             for g in (plan.get("gpuPool") or ["g4"])
@@ -123,6 +171,8 @@ class IndependentSlotWorker:
             "slot_id": self.slot_id,
             "pid": os.getpid(),
             "label": self.label,
+            "account_id": self.account_id,
+            "account_label": self.account_label,
             "state": "acquiring",
             "paused": False,
             "session": "",
@@ -131,6 +181,8 @@ class IndependentSlotWorker:
             "preferred_gpu": self.gpu_pool[0],
             "model_id": "" if self.keepalive_only else str((self.selected_model or {}).get("model_id") or (self.selected_model or {}).get("id") or ""),
             "model_name": "仅保活（不部署模型）" if self.keepalive_only else str((self.selected_model or {}).get("name") or ""),
+            "modality": "" if self.keepalive_only else str((self.selected_model or {}).get("modality") or ""),
+            "engine": "" if self.keepalive_only else str((self.selected_model or {}).get("engine") or ""),
             "keepalive_only": self.keepalive_only,
             "internal_port": self.internal_port,
             "round": 1,
@@ -263,21 +315,27 @@ class IndependentSlotWorker:
             ["python3", str(ROOT / "scripts" / "ninfer" / "colab_state.py"), mode, sess_name],
             timeout=30,
         )
-        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip() in ("ONLINE", "OFFLINE", "UNKNOWN")]
-        return lines[-1] if (rc == 0 and lines) else "UNKNOWN"
+        raw_lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+        status_lines = [ln for ln in raw_lines if ln in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        diag_lines = [ln for ln in raw_lines if ln not in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        self._last_probe_reason = (diag_lines[-1][:140] if diag_lines else (f"rc={rc}" if rc != 0 else ""))
+        return status_lines[-1] if (rc == 0 and status_lines) else "UNKNOWN"
 
     def start_keepalive(self, sess_name):
         if self.keepalive_proc is not None and self.keepalive_proc.poll() is None:
             return
-        pid_file = PRIVATE_DIR / f"keepalive-{sess_name}.pid"
+        ka_key = _scoped_key(sess_name)
+        pid_file = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
         if pid_file.is_file():
             try:
                 kp = int(pid_file.read_text(encoding="utf-8").strip())
-                os.kill(kp, 0)
-                return
+                if _pid_cmdline_matches(kp, ("keepalive.sh", "bash")):
+                    os.kill(kp, 0)
+                    return
             except Exception:
                 pass
         env = os.environ.copy()
+        env["COLAB_ACCOUNT_ID"] = ACCOUNT_ID
         env["KEEPALIVE_MODE"] = self.keepalive_mode
         env["KEEPALIVE_TORCH_ENABLED"] = "true" if self.keepalive_torch_enabled else "false"
         env["KEEPALIVE_TORCH_INTERVAL"] = str(self.keepalive_torch_interval)
@@ -321,14 +379,16 @@ class IndependentSlotWorker:
             self.keepalive_proc = None
         if not sess_name:
             return
-        pid_file = PRIVATE_DIR / f"keepalive-{sess_name}.pid"
+        ka_key = _scoped_key(sess_name)
+        pid_file = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
         if pid_file.is_file():
             try:
                 kp = int(pid_file.read_text(encoding="utf-8").strip())
-                try:
-                    os.killpg(os.getpgid(kp), signal.SIGTERM)
-                except OSError:
-                    os.kill(kp, signal.SIGTERM)
+                if _pid_cmdline_matches(kp, ("keepalive.sh", "bash")):
+                    try:
+                        os.killpg(os.getpgid(kp), signal.SIGTERM)
+                    except OSError:
+                        os.kill(kp, signal.SIGTERM)
             except Exception:
                 pass
             pid_file.unlink(missing_ok=True)
@@ -336,11 +396,13 @@ class IndependentSlotWorker:
     def stop_local_forward(self, sess_name):
         if not sess_name:
             return
-        fwd_pid_file = PRIVATE_DIR / f"local-forward-{sess_name}.pid"
+        fwd_key = _scoped_key(sess_name)
+        fwd_pid_file = PRIVATE_DIR / f"local-forward-{fwd_key}.pid"
         if fwd_pid_file.is_file():
             try:
                 fp = int(fwd_pid_file.read_text(encoding="utf-8").strip())
-                os.kill(fp, signal.SIGTERM)
+                if _pid_cmdline_matches(fp, ("ssh", "colab")):
+                    os.kill(fp, signal.SIGTERM)
             except Exception:
                 pass
             fwd_pid_file.unlink(missing_ok=True)
@@ -487,6 +549,12 @@ class IndependentSlotWorker:
                 acquired_slug = ""
                 acquired_sess = ""
                 cand_idx = 0
+                unknown_streak = 0
+                last_unknown_reason = ""
+                self.log_acquire(
+                    self.gpu_pool[0],
+                    f"START 开始探测并排队抢卡（机型池 {','.join(self.gpu_pool)}，目标 {self.state['model_name']}）",
+                )
 
                 while self.window_open() and not acquired_sess:
                     if self.pause_file.is_file():
@@ -503,16 +571,42 @@ class IndependentSlotWorker:
                     api_gpu, high_mem = GPU_SPECS[slug]
                     sess_name = session_name_for_slot(slug, self.slot_id)
 
-                    st = self.probe_session(sess_name, mode="multi_allocate")
+                    # 硬限制 1 账号 1 台机器：用 exclusive=True 的 allocate 模式，账号下存在任何未认领 [?] 或其他活跃会话均禁止开新机
+                    st = self.probe_session(sess_name, mode="allocate")
                     if st == "ONLINE":
                         acquired_slug, acquired_sess = slug, sess_name
+                        self.state["session"] = sess_name
                         self.log_acquire(slug, f"READY session={sess_name}（已存在直接接管）")
                         break
                     if st != "OFFLINE":
-                        self.state["last_error"] = "云端会话状态未确认，15s 后复探"
+                        reason = getattr(self, "_last_probe_reason", "") or "状态未明"
+                        reason_low = reason.lower()
+                        if "untracked assignment" in reason_low or "another session is active" in reason_low:
+                            self.state["state"] = "quota_cap"
+                            self.state["quota_cap"] = True
+                            self.state["last_error"] = f"当前账号云端已有运行中/未认领机器（{reason}），受 1 账号 1 机限制暂停开新机，请先接管/释放或换号"
+                            self.state["next_retry_at"] = int(time.time()) + 60
+                            self.write_status()
+                            if unknown_streak == 0 or reason != last_unknown_reason:
+                                self.log_acquire(slug, f"QUOTA_CAP 账号云端已有实例，禁止新开（{reason}）")
+                                last_unknown_reason = reason
+                            unknown_streak += 1
+                            self.stop_event.wait(60)
+                            if self.state["state"] == "quota_cap":
+                                self.state["state"] = "acquiring"
+                                self.state["quota_cap"] = False
+                                self.write_status()
+                            continue
+                        unknown_streak += 1
+                        self.state["last_error"] = f"云端会话状态未确认（{reason}），15s 后复探"
                         self.write_status()
+                        if unknown_streak == 1 or reason != last_unknown_reason or unknown_streak % 4 == 0:
+                            self.log_acquire(slug, f"PROBE state={st} reason={reason}（第 {unknown_streak} 次，15s 后复探）")
+                            last_unknown_reason = reason
                         self.stop_event.wait(15)
                         continue
+                    unknown_streak = 0
+                    last_unknown_reason = ""
 
                     wait_rl = self.wait_rate_slot()
                     if wait_rl > 0:
@@ -540,8 +634,9 @@ class IndependentSlotWorker:
 
                     rc, out = self._run_cancellable(cmd, timeout=110)
                     if "Session READY" in out:
+                        # 抢卡成功的瞬间立即登记 session，避免窗口恰在此刻到期跳过 cleanup_session 导致云端孤儿扣费
+                        self.state["session"] = sess_name
                         if self.stop_event.is_set():
-                            self.state["session"] = sess_name
                             break
                         acquired_slug, acquired_sess = slug, sess_name
                         self.log_acquire(slug, f"READY session={sess_name}")
@@ -550,14 +645,14 @@ class IndependentSlotWorker:
                         break
 
                     one_line = re.sub(r"\s+", " ", (out or "").strip())[:400] or f"分配失败 rc={rc}"
-                    low_err = one_line.lower()
-                    is_quota_cap = any(k in low_err for k in ("toomanyassignments", "too many assignments", "too many sessions", "max concurrent"))
+                    is_quota_cap = is_quota_cap_error(one_line)
                     if is_quota_cap:
                         self.state["state"] = "quota_cap"
                         self.state["quota_cap"] = True
-                        self.state["last_error"] = "Google 单账号并发上限，低频每 5 分钟复探（不影响其他在线机器）"
+                        self.state["last_error"] = "Google 单账号并发上限（账号下已有在线实例占满名额），降频每 5 分钟复探"
                         self.state["next_retry_at"] = int(time.time()) + 300
                         self.write_status()
+                        self.log_acquire(slug, f"QUOTA_CAP Google 单账号并发上限，降频每 5 分钟复探（{one_line}）")
                         self.log_window("触发 Google 单账号并发上限，降频每 5 分钟复探")
                         self.stop_event.wait(300)
                         if self.state["state"] == "quota_cap":

@@ -1,20 +1,27 @@
 #!/bin/bash
-# 统一动态部署脚本（支持 .ninfer 的 NInfer / NInfer-all 以及 .gguf 的 llama-server）
+# 统一动态部署脚本（支持 NInfer / NInfer-all / llama-server / sd-server / vLLM-Omni）
 # 根据冻结的 active-deploy-plan.json（或 deploy-spec.json）按实际抢到机型动态下发配置。
 set -euo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PRIVATE_DIR="${COLAB_PRIVATE_DIR:-$ROOT/private}"
 SESSION="${NINFER_SESSION:-g4-ninfer}"
+if ! [[ "$SESSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+  echo "无效的会话名称：$SESSION" >&2
+  exit 1
+fi
+ACCT_ID="${COLAB_ACCOUNT_ID:-default}"
+[[ "$ACCT_ID" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || ACCT_ID="default"
 DEFAULT_GPU_ID="$(printf '%s' "$SESSION" | sed -E 's/-ninfer(-[0-9]+)?$//')"
 GPU_ID="${NINFER_GPU_ID:-$DEFAULT_GPU_ID}"
 SLOT_ID="${NINFER_SLOT_ID:-1}"
 [[ "$SLOT_ID" =~ ^[1-9][0-9]*$ ]] || SLOT_ID=1
-ENV_FILE="$ROOT/private/credentials/ninfer.env"
-LOG="${NINFER_DEPLOY_LOG:-$ROOT/private/logs/deploy-unified.log}"
+ENV_FILE="$PRIVATE_DIR/credentials/ninfer.env"
+LOG="${NINFER_DEPLOY_LOG:-$PRIVATE_DIR/logs/deploy-unified.log}"
 
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
-mkdir -p "$ROOT/private/logs"
+export PATH="${PATH:+${PATH}:}$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+mkdir -p "$PRIVATE_DIR/logs"
 
 stamp() { date '+%F %T'; }
 note() { printf '%s %s\n' "$(stamp)" "$*" | tee -a "$LOG"; }
@@ -70,6 +77,7 @@ dump_remote_diag() {
 import re, sys
 log_path, ts = sys.argv[1], sys.argv[2]
 bearer_re = re.compile(r"\b(Bearer)\s+[^\s\"\x27,}]+", re.I)
+hf_re = re.compile(r"hf_[A-Za-z0-9]{10,}")
 secret_re = re.compile(
     r"([\"\x27]?(?:api[_-]?key|token|authorization|secret|password)[\"\x27]?(?:\s*[:=]\s*|\s+)[\"\x27]?)[^\s\"\x27,}]+",
     re.I,
@@ -77,6 +85,7 @@ secret_re = re.compile(
 with open(log_path, "a", encoding="utf-8") as fh:
     for line in sys.stdin.read().splitlines():
         safe = bearer_re.sub(r"\1 ***", line)
+        safe = hf_re.sub("hf_***", safe)
         safe = secret_re.sub(r"\1***", safe)
         fh.write(f"{ts} [REMOTE-DIAG] {safe}\n")
 ' "$LOG" "$(stamp)" <<<"$diag_out" 2>/dev/null || true
@@ -86,7 +95,12 @@ with open(log_path, "a", encoding="utf-8") as fh:
 }
 
 TMPD=""
+REMOTE_HF_TOKEN_UPLOADED=0
+REMOTE_DEPLOY_STARTED=0
 cleanup() {
+  if [ "$REMOTE_HF_TOKEN_UPLOADED" -eq 1 ] && [ "$REMOTE_DEPLOY_STARTED" -eq 0 ]; then
+    ssh_exec 'rm -f /content/.hf-token /root/.config/colab-hf/token 2>/dev/null || true' >/dev/null 2>&1 || true
+  fi
   if [ -n "${TMPD:-}" ] && [ -d "$TMPD" ]; then
     rm -rf "$TMPD"
   fi
@@ -96,13 +110,30 @@ cleanup() {
     esac
   fi
 }
+trap 'exit 143' TERM
+trap 'exit 130' INT
 trap cleanup EXIT
 
 if [ -f "$ENV_FILE" ]; then
+  _SAVED_HOME="${HOME:-}"
+  _SAVED_XDG_CONFIG="${XDG_CONFIG_HOME:-}"
+  _SAVED_XDG_DATA="${XDG_DATA_HOME:-}"
+  _SAVED_ACCT_ID="$ACCT_ID"
+  _SAVED_PROJ_CACHE="${COLAB_API_PROJECT_CACHE:-}"
+  _SAVED_DRIVE_MODELS_DIR="${DRIVE_MODELS_DIR:-}"
   set -a
   # shellcheck disable=SC1090
   . "$ENV_FILE"
   set +a
+  [ -n "$_SAVED_HOME" ] && export HOME="$_SAVED_HOME"
+  [ -n "$_SAVED_XDG_CONFIG" ] && export XDG_CONFIG_HOME="$_SAVED_XDG_CONFIG"
+  [ -n "$_SAVED_XDG_DATA" ] && export XDG_DATA_HOME="$_SAVED_XDG_DATA"
+  export COLAB_ACCOUNT_ID="$_SAVED_ACCT_ID"
+  [ -n "$_SAVED_PROJ_CACHE" ] && export COLAB_API_PROJECT_CACHE="$_SAVED_PROJ_CACHE"
+  [ -n "$_SAVED_DRIVE_MODELS_DIR" ] && export DRIVE_MODELS_DIR="$_SAVED_DRIVE_MODELS_DIR"
+  if [ "$ACCT_ID" != "default" ]; then
+    unset COLAB_API_PROJECT
+  fi
 fi
 
 ACCESS_MODE="local_forward"
@@ -116,10 +147,15 @@ else
   LOCAL_FORWARD_PORT=$(( BASE_LOCAL_PORT + SLOT_ID - 1 ))
 fi
 LOCAL_FORWARD_BIND="${LOCAL_FORWARD_BIND:-127.0.0.1}"
-LOCAL_FWD_PID="$ROOT/private/local-forward-${SESSION}.pid"
+if [ "$ACCT_ID" = "default" ]; then
+  FWD_KEY="$SESSION"
+else
+  FWD_KEY="${ACCT_ID}--${SESSION}"
+fi
+LOCAL_FWD_PID="$PRIVATE_DIR/local-forward-${FWD_KEY}.pid"
 
 if [ -z "${API_TOKEN:-}" ]; then
-  LOCAL_TOK_FILE="$ROOT/private/credentials/local-api.token"
+  LOCAL_TOK_FILE="$PRIVATE_DIR/credentials/local-api.token"
   mkdir -p "$(dirname "$LOCAL_TOK_FILE")"
   if [ ! -s "$LOCAL_TOK_FILE" ]; then
     python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$LOCAL_TOK_FILE"
@@ -138,7 +174,7 @@ TMPD="$(mktemp -d)"
 
 # 1. 生成本次 deploy-spec.json（优先使用独立临时 NINFER_DEPLOY_SPEC，其次冻结的 active-deploy-plan.json）
 SPEC_JSON="$TMPD/deploy-spec.json"
-python3 - "$ROOT" "$GPU_ID" "$SPEC_JSON" "${NINFER_DEPLOY_SPEC:-}" >>"$LOG" 2>&1 <<'PY'
+python3 - "$ROOT" "$GPU_ID" "$SPEC_JSON" "${NINFER_DEPLOY_SPEC:-}" "$PRIVATE_DIR" >>"$LOG" 2>&1 <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -147,10 +183,10 @@ root = Path(sys.argv[1])
 gpu_id = sys.argv[2]
 out_path = Path(sys.argv[3])
 explicit_env = sys.argv[4].strip() if len(sys.argv) > 4 else ""
+private_dir = Path(sys.argv[5]) if (len(sys.argv) > 5 and sys.argv[5].strip()) else (root / "private")
 sys.path.insert(0, str(root / "app"))
 import model_catalog
 
-private_dir = root / "private"
 explicit_spec = Path(explicit_env) if explicit_env else (private_dir / "deploy-spec.json")
 active_plan = private_dir / "active-deploy-plan.json"
 config_file = private_dir / "console_config.json"
@@ -185,17 +221,26 @@ if [ -f "$TMPD/frpc.toml" ]; then
 else
   ssh_exec 'rm -f /content/frpc.toml' >>"$LOG" 2>&1 || true
 fi
-for cfg_name in ninfer.local.toml ninfer-a100.ini llama-server.json; do
+for cfg_name in ninfer.local.toml ninfer-a100.ini llama-server.json sd-server.json vllm-omni.json; do
   if [ -f "$TMPD/$cfg_name" ]; then
     colab upload -s "$SESSION" "$TMPD/$cfg_name" "/content/$cfg_name" >>"$LOG" 2>&1
   fi
 done
+HF_AUTH_REQUIRED="$(python3 - "$SPEC_JSON" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    print("true" if d.get("hf_auth_required") else "false")
+except Exception:
+    print("false")
+PY
+)"
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/supervise.py" /content/supervise.py >>"$LOG" 2>&1
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/restore_cache.py" /content/restore_cache.py >>"$LOG" 2>&1
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/deploy-unified-remote.sh" /content/deploy-unified-remote.sh >>"$LOG" 2>&1
 
 # 本地预解析短效 Google Drive API v3 清单与 access_token（零 rclone 入 Colab，防平台 18~60s 秒杀回收）
-RCLONE_LOCAL="$ROOT/private/credentials/rclone.conf"
+RCLONE_LOCAL="$PRIVATE_DIR/credentials/rclone.conf"
 SPEC_DRIVE_DIR="$(python3 - "$SPEC_JSON" <<'PY' 2>/dev/null || true
 import json, sys
 try:
@@ -225,10 +270,27 @@ if ssh_exec bash -lc "pgrep -f '[p]ython3 /content/supervise\.py' >/dev/null 2>&
   colab restart-kernel -s "$SESSION" >>"$LOG" 2>&1 || true
 fi
 
+# 仅在全部脚本上传和内核重启完成后、紧邻启动远端部署前透传临时 HF_TOKEN，最大限度缩小远端残留窗口
+if [ "$HF_AUTH_REQUIRED" = "true" ] && [ -n "${HF_TOKEN:-}" ]; then
+  HF_TOKEN_TMP="$TMPD/hf-token"
+  printf '%s\n' "$HF_TOKEN" > "$HF_TOKEN_TMP"
+  chmod 600 "$HF_TOKEN_TMP"
+  if colab upload -s "$SESSION" "$HF_TOKEN_TMP" /content/.hf-token >>"$LOG" 2>&1; then
+    REMOTE_HF_TOKEN_UPLOADED=1
+    ssh_exec 'chmod 600 /content/.hf-token 2>/dev/null || true' >>"$LOG" 2>&1 || true
+    note "已安全透传临时 HF 访问凭据到 /content/.hf-token（权限 600，权重拉取完成后立即销毁）"
+  else
+    note "警告：临时 HF 访问凭据上传失败，受限模型可能无法下载"
+  fi
+  rm -f "$HF_TOKEN_TMP"
+else
+  ssh_exec 'rm -f /content/.hf-token /root/.config/colab-hf/token' >>"$LOG" 2>&1 || true
+fi
+
 note "启动远程部署（后台，批次 ${DEPLOY_ID}）"
 ssh_exec bash -lc "
   rm -f /content/.rclone.conf /root/.config/rclone/rclone.conf 2>/dev/null || true
-  chmod 600 /content/frpc.toml /content/ninfer.local.toml /content/ninfer-a100.ini /content/llama-server.json /content/.drive-api.json 2>/dev/null || true
+  chmod 600 /content/frpc.toml /content/ninfer.local.toml /content/ninfer-a100.ini /content/llama-server.json /content/sd-server.json /content/vllm-omni.json /content/.drive-api.json /content/.hf-token 2>/dev/null || true
   chmod +x /content/deploy-unified-remote.sh
   mkdir -p /content/logs
   # 使用字符类正则防止 pkill -f 误杀自身 bash -lc；等待旧服务彻底退出后再启动新批次
@@ -236,18 +298,22 @@ ssh_exec bash -lc "
   pkill -f '[p]ython3 /content/supervise\.py' 2>/dev/null || true
   pkill -x ninfer-serve 2>/dev/null || true
   pkill -x llama-server 2>/dev/null || true
+  pkill -x sd-server 2>/dev/null || true
+  pkill -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true
+  pkill -x vllm 2>/dev/null || true
   pkill -x frpc 2>/dev/null || true
   for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
+    if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x sd-server >/dev/null 2>&1 && ! pgrep -f '/content/vllm-omni-venv/bin/[v]llm' >/dev/null 2>&1 && ! pgrep -x vllm >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
       break
     fi
-    [ \"\$_i\" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
+    [ \"\$_i\" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
     sleep 1
   done
   printf 'STARTING:%s\n' '${DEPLOY_ID}' > /content/logs/deploy-unified.state
   NINFER_DEPLOY_ID='${DEPLOY_ID}' setsid nohup bash /content/deploy-unified-remote.sh >/content/logs/deploy-unified.log 2>&1 </dev/null &
   echo 'started ${DEPLOY_ID}'
 " >>"$LOG" 2>&1
+REMOTE_DEPLOY_STARTED=1
 
 note "等待部署完成（Drive 缓存命中约 1~3 分钟，首次 HF 下载视模型体积而定）"
 DEPLOY_POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-30}"
@@ -306,7 +372,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     offline_streak=0
   fi
 
-  printf '%s [%s] %s\n' "$(stamp)" "${state_line:-PENDING}" "$(python3 -c 'import sys; print(sys.stdin.read().replace("\n"," ")[:220], end="")' <<<"$tail_out" 2>/dev/null || true)" >>"$LOG"
+  printf '%s [%s] %s\n' "$(stamp)" "${state_line:-PENDING}" "$(python3 -c 'import re, sys; s = sys.stdin.read().replace("\n"," "); s = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", s); s = re.sub(r"\b(Bearer)\s+[^\s\"\x27,}]+", r"\1 ***", s, flags=re.I); s = re.sub(r"([\"\x27]?(?:api[_-]?key|token|authorization|secret|password)[\"\x27]?(?:\s*[:=]\s*|\s+)[\"\x27]?)[^\s\"\x27,}]+", r"\1***", s, flags=re.I); print(s[:220], end="")' <<<"$tail_out" 2>/dev/null || true)" >>"$LOG"
 
   case "$state_line" in
     "FAILED:${DEPLOY_ID}:"*)
@@ -343,12 +409,18 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
             -o "ProxyCommand=colab ssh --proxy-mode -s ${SESSION}" \
             -L "${LOCAL_FORWARD_BIND}:${LOCAL_FORWARD_PORT}:127.0.0.1:18080" \
             root@colab >>"$LOG" 2>&1 </dev/null &
-          echo "$!" > "$LOCAL_FWD_PID"
-          sleep 2
-          if curl -sf -m 10 "http://127.0.0.1:${LOCAL_FORWARD_PORT}/health" >/dev/null 2>&1; then
-            note "统一部署完成，本机直连转发健康检查通过（http://127.0.0.1:${LOCAL_FORWARD_PORT}/v1 · ${DEPLOY_ID}）"
-            exit 0
-          fi
+          fwd_pid="$!"
+          echo "$fwd_pid" > "$LOCAL_FWD_PID"
+          for _wait_i in $(seq 1 15); do
+            if ! kill -0 "$fwd_pid" 2>/dev/null; then
+              break
+            fi
+            if curl -sf -m 3 "http://127.0.0.1:${LOCAL_FORWARD_PORT}/health" >/dev/null 2>&1; then
+              note "统一部署完成，本机直连转发健康检查通过（http://127.0.0.1:${LOCAL_FORWARD_PORT}/v1 · ${DEPLOY_ID}）"
+              exit 0
+            fi
+            sleep 1
+          done
         fi
       else
         if [ "$remote_restarts" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then

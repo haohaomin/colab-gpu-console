@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Colab 多账号池与 HOME 沙箱隔离管理模块（仅依赖 Python 标准库）。
+
+核心设计：
+- 默认主账号（id='default'）沿用进程既有 HOME（如 /home/colab），100% 兼容老用户现有登录态与会话；
+- 新增账号（acct-2..acct-5，上限 5 个）在 PRIVATE_DIR/accounts/<account_id>/home/（0700）下拥有独立
+  keyring、sessions.json、settings.json、.ssh 与 colab-api-project.txt，彻底杜绝串号与并发竞态；
+- accounts.json 仅保存非敏感元数据（id/label/email/is_default/created_at），绝不写入明文 OAuth 令牌。
+"""
+
+import base64
+import configparser
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.request
+
+DEFAULT_ACCOUNT_ID = "default"
+MAX_ACCOUNTS = 5
+MAX_MACHINES = 5
+ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_ACCOUNTS_LOCK = threading.Lock()
+
+
+def _now_iso():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def is_valid_account_id(account_id):
+    return bool(isinstance(account_id, str) and ACCOUNT_ID_RE.fullmatch(account_id.strip()))
+
+
+def parse_account_id(account_id, default=DEFAULT_ACCOUNT_ID):
+    """严格解析账号标识：空值回退 default，非空但格式非法返回 ('', False)，绝不静默回退主账号。"""
+    if account_id is None:
+        return default, True
+    aid = str(account_id).strip().lower()
+    if not aid:
+        return default, True
+    if is_valid_account_id(aid):
+        return aid, True
+    return "", False
+
+
+def normalize_account_id(account_id):
+    """兼容旧调用方：空值归一化为 default；非空非法原样保留以便上层校验明确报错。"""
+    if account_id is None:
+        return DEFAULT_ACCOUNT_ID
+    aid = str(account_id).strip().lower()
+    return aid or DEFAULT_ACCOUNT_ID
+
+
+def account_scoped_key(account_id, session_name):
+    """为保活/本地转发/FRP 生成按账号隔离的键名；default 保持裸会话名向后兼容。"""
+    aid, ok = parse_account_id(account_id)
+    sess = str(session_name or "").strip()
+    if not ok or aid == DEFAULT_ACCOUNT_ID:
+        return sess
+    return f"{aid}--{sess}"
+
+
+def _accounts_dir(private_dir):
+    return Path(private_dir).expanduser().resolve() / "accounts"
+
+
+def _accounts_index_file(private_dir):
+    return _accounts_dir(private_dir) / "accounts.json"
+
+
+def _write_json_0600(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _default_account_entry():
+    return {
+        "id": DEFAULT_ACCOUNT_ID,
+        "label": "主账号",
+        "email": "",
+        "is_default": True,
+        "created_at": _now_iso(),
+    }
+
+
+def _load_accounts_unlocked(private_dir):
+    idx_file = _accounts_index_file(private_dir)
+    raw_items = []
+    if idx_file.is_file():
+        try:
+            data = json.loads(idx_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+                raw_items = data["accounts"]
+            elif isinstance(data, list):
+                raw_items = data
+        except Exception:
+            raw_items = []
+
+    clean = []
+    seen = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip().lower()
+        if not is_valid_account_id(aid) or aid in seen:
+            continue
+        seen.add(aid)
+        is_def = aid == DEFAULT_ACCOUNT_ID
+        label = str(item.get("label") or ("主账号" if is_def else aid)).strip()[:40] or ("主账号" if is_def else aid)
+        email = str(item.get("email") or "").strip()[:120]
+        clean.append({
+            "id": aid,
+            "label": label,
+            "email": email,
+            "is_default": is_def,
+            "created_at": str(item.get("created_at") or _now_iso()),
+        })
+
+    if DEFAULT_ACCOUNT_ID not in seen:
+        clean.insert(0, _default_account_entry())
+    else:
+        clean.sort(key=lambda x: (0 if x["id"] == DEFAULT_ACCOUNT_ID else 1, x.get("created_at", "")))
+    return clean[:MAX_ACCOUNTS]
+
+
+def _save_accounts_unlocked(private_dir, accounts):
+    _write_json_0600(_accounts_index_file(private_dir), {"version": 1, "accounts": accounts})
+
+
+def list_accounts(private_dir):
+    with _ACCOUNTS_LOCK:
+        return [dict(a) for a in _load_accounts_unlocked(private_dir)]
+
+
+def get_account(private_dir, account_id):
+    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
+    for a in list_accounts(private_dir):
+        if a["id"] == aid:
+            return a
+    return None
+
+
+def add_account(private_dir, label=""):
+    with _ACCOUNTS_LOCK:
+        accounts = _load_accounts_unlocked(private_dir)
+        if len(accounts) >= MAX_ACCOUNTS:
+            return False, f"最多支持绑定 {MAX_ACCOUNTS} 个 Colab 账号（硬限制 1 账号 1 机器）", None
+        used_ids = {a["id"] for a in accounts}
+        new_id = ""
+        for idx in range(2, MAX_ACCOUNTS + 10):
+            cand = f"acct-{idx}"
+            if cand not in used_ids:
+                new_id = cand
+                break
+        if not new_id:
+            return False, "无法分配新的账号编号", None
+
+        num = new_id.split("-")[-1]
+        clean_label = re.sub(r"[\r\n]+", " ", str(label or "").strip())[:40] or f"账号 #{num}"
+        entry = {
+            "id": new_id,
+            "label": clean_label,
+            "email": "",
+            "is_default": False,
+            "created_at": _now_iso(),
+        }
+        accounts.append(entry)
+        ensure_account_sandbox(private_dir, new_id)
+        _save_accounts_unlocked(private_dir, accounts)
+        return True, f"已新增 Colab 账号槽位「{clean_label}」，请完成 Google 授权登录", dict(entry)
+
+
+def update_account(private_dir, account_id, label=None, email=None):
+    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
+    with _ACCOUNTS_LOCK:
+        accounts = _load_accounts_unlocked(private_dir)
+        target = None
+        for a in accounts:
+            if a["id"] == aid:
+                target = a
+                break
+        if target is None:
+            return False, f"未找到账号：{aid}", None
+        if label is not None:
+            clean_label = re.sub(r"[\r\n]+", " ", str(label).strip())[:40]
+            if not clean_label:
+                return False, "账号备注名称不能为空", None
+            target["label"] = clean_label
+        if email is not None:
+            clean_email = re.sub(r"[\r\n\s]+", "", str(email).strip())[:120]
+            target["email"] = clean_email
+        _save_accounts_unlocked(private_dir, accounts)
+        return True, "账号信息已更新", dict(target)
+
+
+def delete_account(private_dir, account_id):
+    aid = str(account_id or "").strip().lower()
+    if not is_valid_account_id(aid):
+        return False, f"非法账号标识：{account_id}"
+    if aid == DEFAULT_ACCOUNT_ID:
+        return False, "默认主账号不可删除（可点「退出登录」清除授权）"
+    with _ACCOUNTS_LOCK:
+        accounts = _load_accounts_unlocked(private_dir)
+        kept = [a for a in accounts if a["id"] != aid]
+        if len(kept) == len(accounts):
+            return False, f"未找到账号：{aid}"
+        acct_root = (_accounts_dir(private_dir) / aid).resolve()
+        base_dir = _accounts_dir(private_dir).resolve()
+        if acct_root.is_relative_to(base_dir) and acct_root != base_dir and acct_root.exists():
+            shutil.rmtree(acct_root, ignore_errors=True)
+        _save_accounts_unlocked(private_dir, kept)
+        return True, f"已删除账号 {aid} 并清除其隔离凭据目录"
+
+
+def get_account_home(private_dir, account_id):
+    """返回非默认账号的隔离 HOME 路径；default 返回 None（沿用进程既有 HOME）。"""
+    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
+    if aid == DEFAULT_ACCOUNT_ID:
+        return None
+    if not is_valid_account_id(aid):
+        raise ValueError(f"非法账号标识：{account_id!r}")
+    base = _accounts_dir(private_dir).resolve()
+    home = (base / aid / "home").resolve()
+    if not home.is_relative_to(base):
+        raise ValueError(f"账号目录越界：{account_id!r}")
+    return home
+
+
+def _ensure_sandbox_ssh_keypair(ssh_dir: Path, account_id: str):
+    """确保隔离沙箱的 .ssh 目录存在 id_ed25519(.pub)，避免非默认账号 colab ssh 部署失败。"""
+    priv_key = ssh_dir / "id_ed25519"
+    pub_key = ssh_dir / "id_ed25519.pub"
+    if priv_key.is_file() and pub_key.is_file():
+        try:
+            os.chmod(priv_key, 0o600)
+            os.chmod(pub_key, 0o644)
+        except OSError:
+            pass
+        return True
+    if not shutil.which("ssh-keygen"):
+        return False
+    try:
+        if priv_key.exists():
+            priv_key.unlink(missing_ok=True)
+        if pub_key.exists():
+            pub_key.unlink(missing_ok=True)
+        proc = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"colab-console-{account_id}", "-f", str(priv_key)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and priv_key.is_file():
+            try:
+                os.chmod(priv_key, 0o600)
+                if pub_key.is_file():
+                    os.chmod(pub_key, 0o644)
+            except OSError:
+                pass
+            return True
+    except (OSError, subprocess.SubprocessError, TypeError):
+        pass
+    return False
+
+
+def ensure_account_sandbox(private_dir, account_id):
+    """确保非默认账号的隔离 HOME 及 .config/.local/.ssh 均具备 0700 安全权限并生成 SSH 密钥对。"""
+    home = get_account_home(private_dir, account_id)
+    if home is None:
+        return None
+    for d in (
+        home,
+        home / ".config",
+        home / ".config" / "colab-cli",
+        home / ".local",
+        home / ".local" / "share",
+        home / ".local" / "share" / "python_keyring",
+        home / ".ssh",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    _ensure_sandbox_ssh_keypair(home / ".ssh", str(account_id or "").strip().lower())
+    return home
+
+
+def build_account_env(private_dir, account_id, base_env=None):
+    """为子进程构造按账号严格隔离的环境变量（零修改当前进程 os.environ，完全线程安全）。"""
+    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
+    env = dict(os.environ if base_env is None else base_env)
+    priv_resolved = str(Path(private_dir).expanduser().resolve())
+    env["COLAB_PRIVATE_DIR"] = priv_resolved
+    env["COLAB_ACCOUNT_ID"] = aid
+
+    home = ensure_account_sandbox(private_dir, aid)
+    if home is not None:
+        env["HOME"] = str(home)
+        env["XDG_CONFIG_HOME"] = str(home / ".config")
+        env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+        env["PYTHON_KEYRING_BACKEND"] = "keyrings.alt.file.PlaintextKeyring"
+        env["COLAB_API_PROJECT_CACHE"] = str(home / "colab-api-project.txt")
+        # 隔离账号绝不继承主账号或全局 ENV 中的 COLAB_API_PROJECT，避免跨号 403
+        env.pop("COLAB_API_PROJECT", None)
+    return env
+
+
+def has_account_token(private_dir, account_id):
+    """快速判断该账号沙箱中是否存在本地 OAuth 凭据（不触发网络请求）。"""
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        return False
+    if aid == DEFAULT_ACCOUNT_ID:
+        home = Path(os.path.expanduser("~"))
+    else:
+        home = get_account_home(private_dir, aid)
+        if home is None or not home.is_dir():
+            return False
+
+    kr_file = home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+    if kr_file.is_file():
+        try:
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.read(str(kr_file), encoding="utf-8")
+            if cp.has_section("google-colab-cli"):
+                tok_val = (cp.get("google-colab-cli", "oauth_token", fallback="") or "").strip()
+                if tok_val:
+                    return True
+        except (OSError, configparser.Error):
+            pass
+    legacy = home / ".config" / "colab-cli" / "token.json"
+    if legacy.is_file() and legacy.stat().st_size > 10:
+        return True
+    # 宿主机（如 macOS Keychain）默认主账号回退读系统 keyring
+    if aid == DEFAULT_ACCOUNT_ID:
+        try:
+            import keyring as _kr
+            val = _kr.get_password("google-colab-cli", "oauth_token")
+            if val and str(val).strip():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def extract_email_from_credentials(creds):
+    """从 OAuth 凭据中提取 Google 账号邮箱（优先解析 id_token，无网时不阻塞报错）。"""
+    if creds is None:
+        return ""
+    try:
+        id_tok = getattr(creds, "id_token", None)
+        if isinstance(id_tok, str) and id_tok.count(".") >= 2:
+            payload_b64 = id_tok.split(".")[1]
+            payload_b64 += "=" * (-len(payload_b64) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8", errors="ignore"))
+            em = str(claims.get("email") or "").strip()
+            if em and "@" in em:
+                return em
+    except Exception:
+        pass
+    try:
+        access_tok = getattr(creds, "token", None)
+        if access_tok:
+            req = urllib.request.Request(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                info = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            em = str(info.get("email") or "").strip()
+            if em and "@" in em:
+                return em
+    except Exception:
+        pass
+    return ""
+
+
+def save_account_oauth_token(private_dir, account_id, token_json):
+    """将 OAuth token_json 安全写入指定账号隔离 keyring（stdin 传递，绝不进命令行）。"""
+    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
+    env = build_account_env(private_dir, aid)
+    helper = (
+        "import os, sys\n"
+        "from colab_cli import auth as cli_auth\n"
+        "data = sys.stdin.read()\n"
+        "if not data.strip():\n"
+        "    raise SystemExit('empty token')\n"
+        "cli_auth._save_token_to_keyring(data)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", helper],
+        input=str(token_json),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=35,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        raise RuntimeError(err[:240])
+    # 加固 keyring 文件权限为 0600
+    home = get_account_home(private_dir, aid)
+    if home is not None:
+        kr_file = home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+        if kr_file.is_file():
+            try:
+                os.chmod(kr_file, 0o600)
+            except OSError:
+                pass
+
+
+def clear_account_oauth_token(private_dir, account_id):
+    """清除指定账号隔离 keyring 与遗留 token.json（绝不影响其他账号）。"""
+    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
+    env = build_account_env(private_dir, aid)
+    helper = (
+        "import os, keyring\n"
+        "from colab_cli import auth as cli_auth\n"
+        "cleared = False\n"
+        "svc = getattr(cli_auth, 'KEYRING_SERVICE_NAME', 'google-colab-cli')\n"
+        "usr = getattr(cli_auth, 'KEYRING_USERNAME', 'oauth_token')\n"
+        "try:\n"
+        "    keyring.delete_password(svc, usr)\n"
+        "    cleared = True\n"
+        "except Exception:\n"
+        "    pass\n"
+        "lp = os.path.expanduser('~/.config/colab-cli/token.json')\n"
+        "if os.path.exists(lp):\n"
+        "    try:\n"
+        "        os.unlink(lp)\n"
+        "        cleared = True\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('CLEARED' if cleared else 'NONE')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", helper],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return proc.returncode == 0 and "CLEARED" in (proc.stdout or "")
+    except Exception:
+        return False
+
+
+def run_colab_cli_for_account(private_dir, account_id, args, timeout=20):
+    """在指定账号隔离沙箱中执行 colab CLI 命令，返回 (returncode, stdout, stderr)。"""
+    env = build_account_env(private_dir, account_id)
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", str(max(10, int(timeout))))
+    cmd = ["colab"] + [str(a) for a in args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", f"colab {' '.join(str(a) for a in args)} 超时 ({timeout}s)"
+    except FileNotFoundError:
+        return 127, "", "未找到 colab CLI 命令"
+    except Exception as exc:
+        return 1, "", f"{type(exc).__name__}: {exc}"

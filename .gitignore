@@ -19,3 +19,7 @@ private/credentials/*
 .env
 *.env
 rclone.conf
+# 本地隔离测试数据目录（dev-local.sh 与 docker-compose.dev.yml 使用）
+private-dev/
+# 本地规格规划工作区（不提交至公开仓库）
+openspec/

@@ -2113,12 +2113,12 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
     def test_v60_reacquire_timer_reset_cluster_slots_and_config_dirty(self):
         """v6.0：重抢时 ACQUIRE_STARTED_AT 独立归零、多槽位视图解析、以及多机/Torch 配置校验与 dirty 判定。"""
         cfg = server.normalize_config({
-            "targetMachines": 5,
+            "targetMachines": 9,
             "keepaliveMode": "invalid",
             "keepaliveTorchEnabled": True,
             "keepaliveTorchInterval": 10,
         })
-        self.assertEqual(cfg["targetMachines"], 3)
+        self.assertEqual(cfg["targetMachines"], server.MAX_MACHINES)
         self.assertEqual(cfg["keepaliveMode"], "dual")
         self.assertEqual(cfg["keepaliveTorchInterval"], 60)
 
@@ -3993,16 +3993,18 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(st_bad, 400)
         self.assertIn("机器 #2", json.loads(raw_bad.decode("utf-8"))["msg"])
 
-        # 2. 合法异构 3 台（G4 大模型 + T4 小模型 + A100 仅保活）保存成功并冻结各自 specs_by_gpu 与 internalPort
+        # 2. 合法异构 3 台（多账号 1 号 1 机：G4 大模型 + T4 小模型 + A100 仅保活）保存成功并冻结各自 specs_by_gpu 与 internalPort
+        server.account_pool.add_account(self.private_dir, label="账号 #2")
+        server.account_pool.add_account(self.private_dir, label="账号 #3")
         with mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
             st_ok, _, raw_ok = self.request(
                 "POST",
                 "/api/config",
                 body=json.dumps({
                     "machines": [
-                        {"slot_id": 1, "label": "机器 #1", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
-                        {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
-                        {"slot_id": 3, "label": "机器 #3", "gpuPool": ["a100"], "selectedModel": None, "keepaliveOnly": True},
+                        {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
+                        {"slot_id": 2, "label": "机器 #2", "accountId": "acct-2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
+                        {"slot_id": 3, "label": "机器 #3", "accountId": "acct-3", "gpuPool": ["a100"], "selectedModel": None, "keepaliveOnly": True},
                     ]
                 }),
                 headers={"Content-Type": "application/json"},
@@ -4127,42 +4129,46 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             )
             self.assertEqual(st1_dup, 409)
 
-            # 2. 机器 #1 正在运行时，再独立启动机器 #2（T4 跑 7B）—— 绝不拦截、不中断 #1
-            st2, _, raw2 = self.request(
-                "POST",
-                "/api/action",
-                body=json.dumps({
-                    "action": "start_slot",
-                    "slot_id": 2,
-                    "slot_config": {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
-                }),
-                headers={"Content-Type": "application/json"},
-            )
-            self.assertEqual(st2, 200)
-            self.assertTrue(json.loads(raw2.decode("utf-8"))["ok"])
-            self.assertEqual(sorted(server.list_active_slot_workers().keys()), [1, 2])
+            # 2. 机器 #1 正在运行时，用独立账号 acct-2 启动机器 #2（T4 跑 7B）—— 绝不拦截、不中断 #1
+            server.account_pool.add_account(self.private_dir, label="账号 #2")
+            server.account_pool.add_account(self.private_dir, label="账号 #3")
+            with mock.patch.object(server, "get_account_usage", return_value={"known": True, "balance": 100.0, "rate": 0.0, "assignments": 0, "error": ""}), \
+                 mock.patch.object(server, "get_account_cloud_sessions", return_value={"known": True, "items": [], "error": ""}):
+                st2, _, raw2 = self.request(
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({
+                        "action": "start_slot",
+                        "slot_id": 2,
+                        "slot_config": {"slot_id": 2, "label": "机器 #2", "accountId": "acct-2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st2, 200)
+                self.assertTrue(json.loads(raw2.decode("utf-8"))["ok"])
+                self.assertEqual(sorted(server.list_active_slot_workers().keys()), [1, 2])
 
-            # 校验统一网关路由表已热更新包含 #1(18101) 和 #2(18102)
-            routes_12 = server.build_gateway_routes()
-            self.assertEqual({r["internal_port"] for r in routes_12}, {18101, 18102})
+                # 校验统一网关路由表已热更新包含 #1(18101) 和 #2(18102)
+                routes_12 = server.build_gateway_routes()
+                self.assertEqual({r["internal_port"] for r in routes_12}, {18101, 18102})
 
-            # 3. 批量同时启动 [1, 2, 3]：应自动跳过运行中的 #1/#2，只启动待命的 #3（仅保活）
-            cfg_3 = {
-                "machines": [
-                    {"slot_id": 1, "label": "机器 #1", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
-                    {"slot_id": 2, "label": "机器 #2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
-                    {"slot_id": 3, "label": "机器 #3", "gpuPool": ["h100"], "selectedModel": None, "keepaliveOnly": True},
-                ]
-            }
-            st_batch, _, raw_batch = self.request(
-                "POST",
-                "/api/action",
-                body=json.dumps({"action": "start_slots", "slot_ids": [1, 2, 3], "config": cfg_3}),
-                headers={"Content-Type": "application/json"},
-            )
-            self.assertEqual(st_batch, 200)
-            batch_obj = json.loads(raw_batch.decode("utf-8"))
-            self.assertEqual(batch_obj["started"], [3])
+                # 3. 批量同时启动 [1, 2, 3]：应自动跳过运行中的 #1/#2，只启动待命的 #3（仅保活，绑定 acct-3）
+                cfg_3 = {
+                    "machines": [
+                        {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "selectedModel": m_big, "keepaliveOnly": False},
+                        {"slot_id": 2, "label": "机器 #2", "accountId": "acct-2", "gpuPool": ["t4", "l4"], "selectedModel": m_small, "keepaliveOnly": False},
+                        {"slot_id": 3, "label": "机器 #3", "accountId": "acct-3", "gpuPool": ["h100"], "selectedModel": None, "keepaliveOnly": True},
+                    ]
+                }
+                st_batch, _, raw_batch = self.request(
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({"action": "start_slots", "slot_ids": [1, 2, 3], "config": cfg_3}),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st_batch, 200)
+                batch_obj = json.loads(raw_batch.decode("utf-8"))
+                self.assertEqual(batch_obj["started"], [3])
             self.assertEqual(batch_obj["skipped"], [1, 2])
             self.assertEqual(sorted(server.list_active_slot_workers().keys()), [1, 2, 3])
 

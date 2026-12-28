@@ -30,6 +30,7 @@ set -uo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PRIVATE_DIR="${COLAB_PRIVATE_DIR:-$ROOT/private}"
 SLUG="$1"
 SESSION="$2"
 GPU="$3"
@@ -37,10 +38,16 @@ shift 3
 # bash 3.2 下空数组在 set -u 时展开会报错，这里拼成字符串按词切分
 EXTRA="$*"
 
-LOG="$ROOT/private/logs/acquire-gpu.log"
-STATUS="$ROOT/private/acquire-${SLUG}.status"
-WINNER="$ROOT/private/acquire-gpu.winner"
-RATE_STATE="$ROOT/private/.colab-api-rate.json"
+LOG="$PRIVATE_DIR/logs/acquire-gpu.log"
+STATUS="$PRIVATE_DIR/acquire-${SLUG}.status"
+WINNER="$PRIVATE_DIR/acquire-gpu.winner"
+ACCT_ID="${COLAB_ACCOUNT_ID:-default}"
+[[ "$ACCT_ID" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || ACCT_ID="default"
+if [ "$ACCT_ID" = "default" ]; then
+  RATE_STATE="$PRIVATE_DIR/.colab-api-rate.json"
+else
+  RATE_STATE="$PRIVATE_DIR/.colab-api-rate-${ACCT_ID}.json"
+fi
 INTERVAL="${ACQUIRE_INTERVAL:-90}"
 MAX_INTERVAL="${ACQUIRE_MAX_INTERVAL:-600}"
 CIRCUIT_BREAKER="${ACQUIRE_CIRCUIT_BREAKER:-20}"
@@ -57,11 +64,11 @@ PRIORITY_INDEX="${ACQUIRE_PRIORITY_INDEX:-0}"
 [[ "$START_DELAY" =~ ^[0-9]+$ ]] || START_DELAY=0
 [[ "$PRIORITY_INDEX" =~ ^[0-9]+$ ]] || PRIORITY_INDEX=0
 
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+export PATH="${PATH:+${PATH}:}$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 # 关闭 CLI 内部长重试，由外层统一控制指数退避与熔断
 export COLAB_CLI_ASSIGN_RETRIES=0
 export COLAB_CLI_REQUEST_TIMEOUT=60
-mkdir -p "$ROOT/private/logs"
+mkdir -p "$PRIVATE_DIR/logs"
 
 stamp() { date '+%F %T'; }
 log() { printf '%s [%s] %s\n' "$(stamp)" "$SLUG" "$*" >>"$LOG"; }

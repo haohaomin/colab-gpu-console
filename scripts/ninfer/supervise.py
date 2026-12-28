@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在 Colab 内核中守护推理服务（ninfer-serve 或 llama-server）与 frpc。
+"""在 Colab 内核中守护推理服务（ninfer-serve / llama-server / sd-server / vLLM-Omni）与 frpc。
 
 由自愈脚本通过 `colab exec` 或远程部署脚本启动。进程退出会被自动拉起。
 每 8 秒打印一次状态，避免 colab exec 因 30 秒无输出而超时。
@@ -15,6 +15,7 @@ from pathlib import Path
 FRPC = ["frpc", "-c", "/content/frpc.toml"]
 LOGDIR = "/content/logs"
 _BEARER_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
+_HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
 _SECRET_RE = re.compile(
     r"([\"']?(?:api[_-]?key|token|authorization|secret|password)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}]+",
     re.I,
@@ -22,10 +23,11 @@ _SECRET_RE = re.compile(
 
 
 def redact_secrets(text):
-    """对日志文本中的 Bearer 令牌、JSON/KV/CLI 敏感凭据统一脱敏。"""
+    """对日志文本中的 Bearer 令牌、HF 令牌、JSON/KV/CLI 敏感凭据统一脱敏。"""
     if not text:
         return ""
     s = _BEARER_RE.sub(r"\1 ***", text)
+    s = _HF_TOKEN_RE.sub("hf_***", s)
     return _SECRET_RE.sub(r"\1***", s)
 
 
@@ -58,8 +60,9 @@ def read_log_tail_summary(name, max_lines=3, max_chars=240, logdir=LOGDIR):
     return summary[-max_chars:] if len(summary) > max_chars else summary
 
 
-def resolve_serve_command():
-    spec_path = Path("/content/deploy-spec.json")
+def resolve_serve_command(content_dir="/content"):
+    root = Path(content_dir)
+    spec_path = root / "deploy-spec.json"
     engine = ""
     if spec_path.is_file():
         try:
@@ -67,15 +70,112 @@ def resolve_serve_command():
         except Exception:
             engine = ""
 
-    if engine == "llama.cpp" or (not engine and os.path.exists("/content/llama-server.json")):
-        cfg = json.loads(Path("/content/llama-server.json").read_text(encoding="utf-8"))
+    sd_cfg_path = root / "sd-server.json"
+    if engine == "sd.cpp" or (not engine and sd_cfg_path.is_file()):
+        cfg = json.loads(sd_cfg_path.read_text(encoding="utf-8"))
+        env = os.environ.copy()
+        env.pop("HF_TOKEN", None)
+        sd_dir = str(root / "sd.cpp")
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{sd_dir}:{prev_ld}" if prev_ld else sd_dir
+        cmd = [str(root / "sd.cpp" / "sd-server")]
+        if cfg.get("diffusion_model_path"):
+            cmd += ["--diffusion-model", str(cfg["diffusion_model_path"])]
+        elif cfg.get("model_path"):
+            cmd += ["-m", str(cfg["model_path"])]
+        if cfg.get("clip_l_path") or cfg.get("clip_path"):
+            cmd += ["--clip_l", str(cfg.get("clip_l_path") or cfg.get("clip_path"))]
+        if cfg.get("clip_g_path"):
+            cmd += ["--clip_g", str(cfg["clip_g_path"])]
+        if cfg.get("t5_path"):
+            cmd += ["--t5xxl", str(cfg["t5_path"])]
+        if cfg.get("vae_path"):
+            cmd += ["--vae", str(cfg["vae_path"])]
+        cmd += [
+            "--listen-ip", str(cfg.get("host") or "127.0.0.1"),
+            "--listen-port", str(cfg.get("port") or 18080),
+        ]
+        if cfg.get("api_key"):
+            secret_key = str(cfg["api_key"])
+            env["SD_API_KEY"] = secret_key
+            # 通过 0600 密钥文件传入 --api-key-file，严禁在进程命令行明文暴露 API_TOKEN
+            key_file = root / ".sd-api-key"
+            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, (secret_key + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(key_file, 0o600)
+            cmd += ["--api-key-file", str(key_file)]
+        ea = cfg.get("engine_args") if isinstance(cfg.get("engine_args"), dict) else {}
+        if ea.get("vae_tiling"):
+            cmd.append("--vae-tiling")
+        if ea.get("cpu_offload") or ea.get("offload_to_cpu"):
+            cmd.append("--offload-to-cpu")
+        if ea.get("clip_on_cpu"):
+            cmd.append("--clip-on-cpu")
+        if ea.get("vae_on_cpu"):
+            cmd.append("--vae-on-cpu")
+        if ea.get("diffusion_fa"):
+            cmd.append("--diffusion-fa")
+        if ea.get("threads") is not None:
+            cmd += ["-t", str(ea["threads"])]
+        return cmd, env
+
+    omni_cfg_path = root / "vllm-omni.json"
+    if engine == "vllm-omni" or (not engine and omni_cfg_path.is_file()):
+        cfg = json.loads(omni_cfg_path.read_text(encoding="utf-8"))
+        env = os.environ.copy()
+        env.pop("HF_TOKEN", None)
+        venv_bin = str(root / "vllm-omni-venv" / "bin")
+        prev_path = env.get("PATH", "")
+        env["PATH"] = f"{venv_bin}:{prev_path}" if prev_path else venv_bin
+        model_dir = str(cfg.get("model_dir") or "").strip()
+        repo = str(cfg.get("repo") or "").strip()
+        if model_dir and (os.path.isdir(model_dir) or not repo):
+            model_target = model_dir
+        else:
+            model_target = repo or model_dir
+        cmd = [
+            str(root / "vllm-omni-venv" / "bin" / "vllm"),
+            "serve",
+            model_target,
+            "--omni",
+            "--host", str(cfg.get("host") or "127.0.0.1"),
+            "--port", str(cfg.get("port") or 18080),
+            "--served-model-name", str(cfg.get("model_id") or "custom-omni"),
+        ]
+        if cfg.get("api_key"):
+            # vLLM / vLLM-Omni 原生读取 VLLM_API_KEY 环境变量，不通过 --api-key 明文暴露在进程命令行
+            env["VLLM_API_KEY"] = str(cfg["api_key"])
+        ea = cfg.get("engine_args") if isinstance(cfg.get("engine_args"), dict) else {}
+        if cfg.get("cpu_offload") or ea.get("cpu_offload"):
+            cmd.append("--enable-cpu-offload")
+        if cfg.get("vae_tiling") or ea.get("vae_tiling"):
+            cmd.append("--vae-use-tiling")
+        if ea.get("quantization"):
+            cmd += ["--quantization", str(ea["quantization"])]
+        if ea.get("dtype"):
+            cmd += ["--dtype", str(ea["dtype"])]
+        if ea.get("gpu_memory_utilization") is not None:
+            cmd += ["--gpu-memory-utilization", str(ea["gpu_memory_utilization"])]
+        if ea.get("max_num_seqs") is not None:
+            cmd += ["--max-num-seqs", str(ea["max_num_seqs"])]
+        if ea.get("enforce_eager"):
+            cmd.append("--enforce-eager")
+        return cmd, env
+
+    llama_cfg_path = root / "llama-server.json"
+    if engine == "llama.cpp" or (not engine and llama_cfg_path.is_file()):
+        cfg = json.loads(llama_cfg_path.read_text(encoding="utf-8"))
         env = os.environ.copy()
         prev_ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"/content/llama.cpp:{prev_ld}" if prev_ld else "/content/llama.cpp"
+        llama_dir = str(root / "llama.cpp")
+        env["LD_LIBRARY_PATH"] = f"{llama_dir}:{prev_ld}" if prev_ld else llama_dir
         if cfg.get("api_key"):
             env["LLAMA_API_KEY"] = str(cfg["api_key"])
         cmd = [
-            "/content/llama.cpp/llama-server",
+            str(root / "llama.cpp" / "llama-server"),
             "--model", str(cfg["model_path"]),
             "--alias", str(cfg.get("model_id") or "custom-gguf"),
             "--host", str(cfg.get("host") or "127.0.0.1"),
@@ -88,17 +188,17 @@ def resolve_serve_command():
         ]
         return cmd, env
 
-    if engine == "ninfer-all" or (not engine and os.path.exists("/content/ninfer-a100.ini")):
+    if engine == "ninfer-all" or (not engine and (root / "ninfer-a100.ini").is_file()):
         return [
-            "/content/ninfer-all/build/apps/ninfer-serve",
+            str(root / "ninfer-all" / "build" / "apps" / "ninfer-serve"),
             "--config",
-            "/content/ninfer-a100.ini",
+            str(root / "ninfer-a100.ini"),
         ], os.environ.copy()
 
     return [
-        "/content/ninfer/build/rtx5090-release/apps/ninfer-serve",
+        str(root / "ninfer" / "build" / "rtx5090-release" / "apps" / "ninfer-serve"),
         "--config",
-        "/content/ninfer.local.toml",
+        str(root / "ninfer.local.toml"),
     ], os.environ.copy()
 
 
@@ -113,6 +213,8 @@ def start(name, cmd, env=None):
 def main():
     subprocess.run(["pkill", "-f", "ninfer-serve"], check=False)
     subprocess.run(["pkill", "-f", "llama-server"], check=False)
+    subprocess.run(["pkill", "-f", "sd-server"], check=False)
+    subprocess.run(["pkill", "-f", "vllm-omni-venv/bin/vllm"], check=False)
     subprocess.run(["pkill", "-f", "frpc -c"], check=False)
     time.sleep(2)
 
