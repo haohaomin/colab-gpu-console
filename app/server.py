@@ -1518,15 +1518,28 @@ def stop_all_independent_slots():
 
 
 def _resolve_gateway_api_token():
+    """按统一优先级读取推理 API_TOKEN：环境变量 → ninfer.env → api.env → local-api.token。"""
     tok = os.environ.get("API_TOKEN", "").strip()
     if tok:
         return tok
-    env_file = PRIVATE_DIR / "credentials" / "api.env"
-    if env_file.is_file():
-        kv = read_env_kv(env_file)
-        if kv.get("API_TOKEN"):
-            return str(kv["API_TOKEN"]).strip()
+    for env_name in ("ninfer.env", "api.env"):
+        env_file = PRIVATE_DIR / "credentials" / env_name
+        if env_file.is_file():
+            kv = read_env_kv(env_file)
+            if kv.get("API_TOKEN"):
+                return str(kv["API_TOKEN"]).strip()
+    local_tok = resolve_local_api_token()
+    if local_tok:
+        return local_tok
     return ""
+
+
+def _sync_running_gateway_api_token():
+    """热更新运行中统一网关的推理 API_TOKEN，使网页保存后无需重启即刻生效。"""
+    tok = _resolve_gateway_api_token()
+    with _MODEL_GATEWAY_LOCK:
+        if _MODEL_GATEWAY is not None:
+            _MODEL_GATEWAY.api_token = tok
 
 
 def _resolve_local_llm_port():
@@ -2772,23 +2785,34 @@ def resolve_endpoint_info(request_host="", request_proto=""):
         }
     display_host = _extract_display_host(request_host) or "127.0.0.1"
     raw_host_first = str(request_host or "").split(",", 1)[0].strip()
-    has_explicit_port = False
+    explicit_port = ""
     if raw_host_first:
-        if raw_host_first.startswith("["):
-            has_explicit_port = "]:" in raw_host_first
-        elif ":" in raw_host_first:
-            has_explicit_port = True
+        if raw_host_first.startswith("[") and "]:" in raw_host_first:
+            explicit_port = raw_host_first.rsplit("]:", 1)[1].strip()
+        elif not raw_host_first.startswith("[") and ":" in raw_host_first:
+            explicit_port = raw_host_first.rsplit(":", 1)[1].strip()
+    has_explicit_port = bool(explicit_port)
+    valid_explicit_port = ""
+    if explicit_port.isdigit():
+        p_num = int(explicit_port)
+        if 1 <= p_num <= 65535:
+            valid_explicit_port = str(p_num)
     proto = str(request_proto or "").strip().lower()
     is_loopback = display_host.lower() in ("127.0.0.1", "localhost", "[::1]", "::1")
-    # 通过 HTTPS 或反向代理标准端口域名访问时，直接复用同域名 /v1（无需暴露 :18080）
+    # 通过 HTTPS 或反向代理标准端口域名访问时，直接复用同域名 /v1（无需暴露 :18080；非标准 HTTPS 端口如 :8443 予以保留）
     if proto == "https" or (raw_host_first and not has_explicit_port and not is_loopback):
         scheme = "https" if proto == "https" else "http"
-        base_url = f"{scheme}://{display_host}"
+        host_with_port = (
+            f"{display_host}:{valid_explicit_port}"
+            if (scheme == "https" and valid_explicit_port and valid_explicit_port != "443")
+            else display_host
+        )
+        base_url = f"{scheme}://{host_with_port}"
         return {
             "access_mode": "local_forward",
             "access_label": "同域名反代直连",
             "access_hint": f"已通过当前域名同端口透传推理接口：{base_url}/v1（免暴露 18080 端口，支持 Cloudflare / Nginx）",
-            "subdomain": display_host,
+            "subdomain": host_with_port,
             "display_host": display_host,
             "health_url": f"http://127.0.0.1:{local_port}/health",
             "base_url": base_url,
@@ -5794,6 +5818,7 @@ def setup_vps_save(data, request_host="", request_proto=""):
         lines.append(f"{k}='{v}'")
     _write_private_file_0600(env_path, "\n".join(lines) + "\n")
 
+    _sync_running_gateway_api_token()
     vps_res = get_vps_tunnel_status(force=True)
     health_res = get_public_health(force=True)
     ep = resolve_endpoint_info(request_host=request_host, request_proto=request_proto)
@@ -5805,6 +5830,9 @@ def setup_vps_save(data, request_host="", request_proto=""):
         "vps_tunnel": vps_res,
         "public_health": health_res,
     }
+
+
+_V1_PROXY_SEM = threading.BoundedSemaphore(32)
 
 
 class ConsoleHandler(http.server.BaseHTTPRequestHandler):
@@ -5864,14 +5892,19 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         return f"{proto}://{host_hdr}"
 
     def _is_valid_v1_proxy_path(self, raw_path):
-        if not raw_path or "\r" in raw_path or "\n" in raw_path:
+        if not raw_path or "\r" in raw_path or "\n" in raw_path or "\x00" in raw_path:
             return False
         parsed = urllib.parse.urlsplit(raw_path)
         p = parsed.path or ""
-        if not p.startswith("/v1/") or len(p) <= 4:
-            return False
-        if ".." in p.split("/"):
-            return False
+        # 同步校验原始路径与多层 URL 解码后的路径，严防 %2e%2e / %5c 等编码穿越
+        decoded = urllib.parse.unquote(urllib.parse.unquote(p))
+        for candidate in (p, decoded):
+            if not candidate.startswith("/v1/") or len(candidate) <= 4:
+                return False
+            if "\\" in candidate or "\x00" in candidate or _has_control_or_newline(candidate):
+                return False
+            if ".." in candidate.split("/"):
+                return False
         return True
 
     def _proxy_v1_to_local_gateway(self, method):
@@ -5890,8 +5923,22 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        # 入口层强制校验推理 API_TOKEN（配置了令牌时绝不放行未授权请求触达内部网关）
+        # 入口层强制校验推理 API_TOKEN：
+        # 1) 已配置 API_TOKEN（含 ninfer.env / api.env / local-api.token）则强制 Bearer 校验；
+        # 2) 公网已启用控制台口令（CONSOLE_AUTH_TOKEN 非空）但尚未配任何 API_TOKEN 时，Fail-Closed 拒绝匿名裸奔访问。
         api_token = _resolve_gateway_api_token()
+        if not api_token and CONSOLE_AUTH_TOKEN:
+            self.send_json(
+                {
+                    "error": {
+                        "message": "公网反代 /v1 接口尚未配置推理 API_TOKEN，请先在控制台第 3 步配置 API_TOKEN 后再调用",
+                        "type": "authentication_error",
+                    }
+                },
+                status=401,
+                close_conn=True,
+            )
+            return
         if api_token:
             auth = str(self.headers.get("Authorization") or "").strip()
             if not auth.lower().startswith("bearer ") or not hmac.compare_digest(auth[7:].strip(), api_token):
@@ -5902,100 +5949,121 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
-        body = b""
-        if method == "POST":
-            te = (self.headers.get("Transfer-Encoding") or "").lower()
-            if "chunked" in te:
-                self.send_json({"error": {"message": "暂不支持 chunked 编码请求体", "type": "invalid_request_error"}}, status=400, close_conn=True)
-                return
-            cl_raw = self.headers.get("Content-Length")
-            if cl_raw:
-                try:
-                    cl = int(cl_raw)
-                except ValueError:
-                    self.send_json({"error": {"message": "无效的 Content-Length", "type": "invalid_request_error"}}, status=400, close_conn=True)
+        if not _V1_PROXY_SEM.acquire(blocking=False):
+            self.send_json(
+                {"error": {"message": "推理代理并发请求已满，请稍后重试", "type": "overloaded"}},
+                status=503,
+                close_conn=True,
+            )
+            return
+
+        try:
+            body = b""
+            if method == "POST":
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    self.send_json({"error": {"message": "暂不支持 chunked 编码请求体", "type": "invalid_request_error"}}, status=400, close_conn=True)
                     return
-                if cl < 0 or cl > gateway.MAX_REQUEST_BODY_BYTES:
+                cl_raw = self.headers.get("Content-Length")
+                if cl_raw:
+                    try:
+                        cl = int(cl_raw)
+                    except ValueError:
+                        self.send_json({"error": {"message": "无效的 Content-Length", "type": "invalid_request_error"}}, status=400, close_conn=True)
+                        return
+                    if cl < 0 or cl > gateway.MAX_REQUEST_BODY_BYTES:
+                        self.send_json(
+                            {"error": {"message": f"请求体超出限制（最大 {gateway.MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB）", "type": "invalid_request_error"}},
+                            status=413,
+                            close_conn=True,
+                        )
+                        return
+                    try:
+                        body = self.rfile.read(cl) if cl > 0 else b""
+                    except (socket.timeout, TimeoutError):
+                        self.send_json(
+                            {"error": {"message": "读取推理请求体超时", "type": "request_timeout"}},
+                            status=408,
+                            close_conn=True,
+                        )
+                        return
+
+            local_port = _resolve_local_llm_port()
+            fwd_headers = {}
+            for k, v in self.headers.items():
+                low = k.lower()
+                if low in gateway.HOP_BY_HOP_HEADERS or low in ("content-length", "cookie"):
+                    continue
+                fwd_headers[k] = v
+            fwd_headers["Host"] = f"127.0.0.1:{local_port}"
+            if method == "POST":
+                fwd_headers["Content-Length"] = str(len(body))
+            fwd_headers["Connection"] = "close"
+
+            conn = None
+            headers_sent = False
+            try:
+                try:
+                    self.connection.settimeout(gateway.UPSTREAM_STREAM_TIMEOUT_SEC)
+                except OSError:
+                    pass
+                conn = http.client.HTTPConnection("127.0.0.1", int(local_port), timeout=gateway.UPSTREAM_STREAM_TIMEOUT_SEC)
+                conn.request(method, self.path, body=(body if method == "POST" else None), headers=fwd_headers)
+                up_resp = conn.getresponse()
+                self.send_response(up_resp.status, up_resp.reason)
+                is_stream = False
+                has_content_len = False
+                for hk, hv in up_resp.getheaders():
+                    low = hk.lower()
+                    if low in gateway.HOP_BY_HOP_HEADERS:
+                        continue
+                    if low == "content-type" and "text/event-stream" in hv.lower():
+                        is_stream = True
+                    if low == "content-length":
+                        has_content_len = True
+                    self.send_header(hk, hv)
+                no_body_status = up_resp.status in (204, 304)
+                use_chunked = (not has_content_len) and (not no_body_status)
+                if use_chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                if is_stream:
+                    self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                headers_sent = True
+                if not no_body_status:
+                    while True:
+                        chunk = up_resp.read(4096)
+                        if not chunk:
+                            break
+                        if use_chunked:
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        else:
+                            self.wfile.write(chunk)
+                        self.wfile.flush()
+                    if use_chunked:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except Exception:
+                if not headers_sent:
                     self.send_json(
-                        {"error": {"message": f"请求体超出限制（最大 {gateway.MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB）", "type": "invalid_request_error"}},
-                        status=413,
+                        {"error": {"message": "当前没有在线的模型推理后端，请先在控制台启动对应机器", "type": "service_unavailable"}},
+                        status=503,
                         close_conn=True,
                     )
-                    return
-                body = self.rfile.read(cl) if cl > 0 else b""
-
-        local_port = _resolve_local_llm_port()
-        fwd_headers = {}
-        for k, v in self.headers.items():
-            low = k.lower()
-            if low in gateway.HOP_BY_HOP_HEADERS or low in ("content-length", "cookie"):
-                continue
-            fwd_headers[k] = v
-        fwd_headers["Host"] = f"127.0.0.1:{local_port}"
-        if method == "POST":
-            fwd_headers["Content-Length"] = str(len(body))
-        fwd_headers["Connection"] = "close"
-
-        conn = None
-        headers_sent = False
-        try:
-            try:
-                self.connection.settimeout(gateway.UPSTREAM_STREAM_TIMEOUT_SEC)
-            except OSError:
-                pass
-            conn = http.client.HTTPConnection("127.0.0.1", int(local_port), timeout=gateway.UPSTREAM_STREAM_TIMEOUT_SEC)
-            conn.request(method, self.path, body=(body if method == "POST" else None), headers=fwd_headers)
-            up_resp = conn.getresponse()
-            self.send_response(up_resp.status, up_resp.reason)
-            is_stream = False
-            has_content_len = False
-            for hk, hv in up_resp.getheaders():
-                low = hk.lower()
-                if low in gateway.HOP_BY_HOP_HEADERS:
-                    continue
-                if low == "content-type" and "text/event-stream" in hv.lower():
-                    is_stream = True
-                if low == "content-length":
-                    has_content_len = True
-                self.send_header(hk, hv)
-            use_chunked = not has_content_len
-            if use_chunked:
-                self.send_header("Transfer-Encoding", "chunked")
-            if is_stream:
-                self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            headers_sent = True
-            while True:
-                chunk = up_resp.read(4096)
-                if not chunk:
-                    break
-                if use_chunked:
-                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                 else:
-                    self.wfile.write(chunk)
-                self.wfile.flush()
-            if use_chunked:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            self.close_connection = True
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-        except Exception:
-            if not headers_sent:
-                self.send_json(
-                    {"error": {"message": "当前没有在线的模型推理后端，请先在控制台启动对应机器", "type": "service_unavailable"}},
-                    status=503,
-                    close_conn=True,
-                )
-            else:
-                self.close_connection = True
+                    self.close_connection = True
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         finally:
-            if conn:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            _V1_PROXY_SEM.release()
 
     def do_OPTIONS(self):
         url = urllib.parse.urlparse(self.path)

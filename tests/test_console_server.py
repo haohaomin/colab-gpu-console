@@ -4564,8 +4564,26 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(ep_https["base_url"], "https://colab.example.com")
         self.assertNotIn(":18080", ep_https["base_url"])
 
+        ep_https_custom = server.resolve_endpoint_info(request_host="colab.example.com:8443", request_proto="https")
+        self.assertEqual(ep_https_custom["base_url"], "https://colab.example.com:8443")
+
+        ep_https_443 = server.resolve_endpoint_info(request_host="colab.example.com:443", request_proto="https")
+        self.assertEqual(ep_https_443["base_url"], "https://colab.example.com")
+
         ep_local = server.resolve_endpoint_info(request_host="127.0.0.1:18888", request_proto="http")
         self.assertEqual(ep_local["base_url"], "http://127.0.0.1:18080")
+
+        # 验证 _resolve_gateway_api_token 正确读取 ninfer.env 与 local-api.token（修补密钥源脱节）
+        (self.cred_dir / "local-api.token").write_text("sk-local-auto\n", encoding="utf-8")
+        self.assertEqual(server._resolve_gateway_api_token(), "sk-local-auto")
+        (self.cred_dir / "ninfer.env").write_text("API_TOKEN=sk-from-ninfer\n", encoding="utf-8")
+        with server._FILE_CACHE_LOCK:
+            server._ENV_KV_CACHE.clear()
+        self.assertEqual(server._resolve_gateway_api_token(), "sk-from-ninfer")
+        (self.cred_dir / "ninfer.env").unlink()
+        (self.cred_dir / "local-api.token").unlink()
+        with server._FILE_CACHE_LOCK:
+            server._ENV_KV_CACHE.clear()
 
         # 真实起一个模拟内部网关，验证控制台同端口 /v1/* 透传与鉴权
         import http.server as _hs
@@ -4593,19 +4611,34 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         gw_thread = threading.Thread(target=gw_srv.serve_forever, daemon=True)
         gw_thread.start()
         try:
+            # 0) 公网已开 CONSOLE_AUTH_TOKEN 但未配置任何 API_TOKEN 时，必须 Fail-Closed 拒绝匿名访问（401）
+            with mock.patch.object(server, "_resolve_local_llm_port", return_value=gw_port), \
+                 mock.patch.object(server, "_resolve_gateway_api_token", return_value=""), \
+                 mock.patch.object(server, "CONSOLE_AUTH_TOKEN", "console-admin-tok"):
+                st_fc, _, raw_fc = self.request("GET", "/v1/models")
+                self.assertEqual(st_fc, 401)
+                self.assertIn("尚未配置推理 API_TOKEN", raw_fc.decode("utf-8", "ignore"))
+
             with mock.patch.object(server, "_resolve_local_llm_port", return_value=gw_port), \
                  mock.patch.object(server, "_resolve_gateway_api_token", return_value="sk-proxy-secret"), \
                  mock.patch.object(server, "CONSOLE_AUTH_TOKEN", "console-admin-tok"):
                 # 1) 缺推理令牌必须 401
                 st401, _, _ = self.request("GET", "/v1/models")
                 self.assertEqual(st401, 401)
-                # 2) 路径穿越必须 404
-                st404, _, _ = self.request("GET", "/v1/../etc/passwd", headers={"Authorization": "Bearer sk-proxy-secret"})
-                self.assertEqual(st404, 404)
+                # 2) 原文与 URL 编码/双层编码路径穿越必须全部 404
+                for bad_path in ("/v1/../etc/passwd", "/v1/%2e%2e/health", "/v1/%252e%252e/health", "/v1/foo%5cbar"):
+                    st404, _, _ = self.request("GET", bad_path, headers={"Authorization": "Bearer sk-proxy-secret"})
+                    self.assertEqual(st404, 404, f"应拦截非法路径 {bad_path}")
                 # 3) OPTIONS 预检放行 204
                 st_opt, _, _ = self.request("OPTIONS", "/v1/chat/completions")
                 self.assertEqual(st_opt, 204)
-                # 4) 带正确推理 Bearer 令牌（即使没带控制台管理令牌且无 Origin）成功透传 GET /v1/models 与 POST SSE
+                # 4) 并发信号量占满时立刻返回 503 保护控制台管理线程
+                zero_sem = threading.BoundedSemaphore(1)
+                zero_sem.acquire()
+                with mock.patch.object(server, "_V1_PROXY_SEM", zero_sem):
+                    st503, _, _ = self.request("GET", "/v1/models", headers={"Authorization": "Bearer sk-proxy-secret"})
+                    self.assertEqual(st503, 503)
+                # 5) 带正确推理 Bearer 令牌成功透传 GET /v1/models 与 POST SSE
                 st_m, _, raw_m = self.request("GET", "/v1/models", headers={"Authorization": "Bearer sk-proxy-secret"})
                 self.assertEqual(st_m, 200)
                 self.assertEqual(json.loads(raw_m.decode("utf-8"))["data"][0]["id"], "demo-qwen")
