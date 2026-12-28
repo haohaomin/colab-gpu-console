@@ -11,6 +11,7 @@ import configparser
 import gzip
 import hashlib
 import hmac
+import http.client
 import http.server
 import inspect
 import ipaddress
@@ -1528,6 +1529,11 @@ def _resolve_gateway_api_token():
     return ""
 
 
+def _resolve_local_llm_port():
+    """读取本机/容器内部推理网关转发端口（默认 18080）。"""
+    return int(resolve_endpoint_info().get("local_port") or 18080)
+
+
 def ensure_unified_gateway(force_start=False):
     """在本地转发且配置了多台机器时确保统一模型路由网关运行在 LOCAL_FORWARD_PORT。"""
     global _MODEL_GATEWAY, _MODEL_GATEWAY_LAST_ERROR
@@ -2736,7 +2742,7 @@ def _extract_display_host(request_host):
     return host
 
 
-def resolve_endpoint_info(request_host=""):
+def resolve_endpoint_info(request_host="", request_proto=""):
     """读取对话入口摘要（VPS 公网固定域名 vs 免 VPS 按当前访问主机动态展示，绝不暴露密钥）。"""
     kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
     vps_host = (kv.get("VPS_HOST") or "").strip()
@@ -2765,6 +2771,32 @@ def resolve_endpoint_info(request_host=""):
             "env_ready": bool(kv.get("API_TOKEN")),
         }
     display_host = _extract_display_host(request_host) or "127.0.0.1"
+    raw_host_first = str(request_host or "").split(",", 1)[0].strip()
+    has_explicit_port = False
+    if raw_host_first:
+        if raw_host_first.startswith("["):
+            has_explicit_port = "]:" in raw_host_first
+        elif ":" in raw_host_first:
+            has_explicit_port = True
+    proto = str(request_proto or "").strip().lower()
+    is_loopback = display_host.lower() in ("127.0.0.1", "localhost", "[::1]", "::1")
+    # 通过 HTTPS 或反向代理标准端口域名访问时，直接复用同域名 /v1（无需暴露 :18080）
+    if proto == "https" or (raw_host_first and not has_explicit_port and not is_loopback):
+        scheme = "https" if proto == "https" else "http"
+        base_url = f"{scheme}://{display_host}"
+        return {
+            "access_mode": "local_forward",
+            "access_label": "同域名反代直连",
+            "access_hint": f"已通过当前域名同端口透传推理接口：{base_url}/v1（免暴露 18080 端口，支持 Cloudflare / Nginx）",
+            "subdomain": display_host,
+            "display_host": display_host,
+            "health_url": f"http://127.0.0.1:{local_port}/health",
+            "base_url": base_url,
+            "vps_host": "",
+            "local_port": local_port,
+            "model_id": model_id,
+            "env_ready": True,
+        }
     return {
         "access_mode": "local_forward",
         "access_label": "本机直连转发",
@@ -4763,7 +4795,7 @@ def _reset_drive_cache_state():
         _DRIVE_CACHE_STATUS_CACHE.update({"key": None, "value": None})
 
 
-def get_setup_status(request_host=""):
+def get_setup_status(request_host="", request_proto=""):
     """汇总前端配置中心所需的安全状态摘要（严禁回显任何 token/secret）。"""
     cli_installed, token_present = _has_local_colab_token()
     with USAGE_CACHE_LOCK:
@@ -4787,7 +4819,7 @@ def get_setup_status(request_host=""):
     drive_dir = model_catalog._drive_models_dir(PRIVATE_DIR)
     drive_snap = _get_drive_scan(force=False, nonblocking=True)
     kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
-    ep = resolve_endpoint_info(request_host=request_host)
+    ep = resolve_endpoint_info(request_host=request_host, request_proto=request_proto)
     return {
         "ok": True,
         "colab": {
@@ -5717,7 +5749,7 @@ def setup_drive_clear():
     return {"ok": True, "msg": "已解绑 Google Drive 云盘配置并清空本地缓存"}
 
 
-def setup_vps_save(data, request_host=""):
+def setup_vps_save(data, request_host="", request_proto=""):
     """网页配置对话访问入口（免 VPS 本机直连转发 vs VPS + FRP 公网固定域名）。"""
     mode = str(data.get("mode") or "local").strip().lower()
     if mode not in ("local", "vps"):
@@ -5764,7 +5796,7 @@ def setup_vps_save(data, request_host=""):
 
     vps_res = get_vps_tunnel_status(force=True)
     health_res = get_public_health(force=True)
-    ep = resolve_endpoint_info(request_host=request_host)
+    ep = resolve_endpoint_info(request_host=request_host, request_proto=request_proto)
     _append_window_log(f"已更新对话访问入口模式为 {ep['access_label']}（{ep['base_url']}）")
     return {
         "ok": True,
@@ -5816,16 +5848,161 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 return fwd
         return (self.headers.get("Host") or "").strip()
 
-    def _get_request_origin(self):
+    def _get_request_proto(self):
         proto = "http"
         if self._trust_proxy_headers():
             raw_p = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
             if raw_p in ("http", "https"):
                 proto = raw_p
+        return proto
+
+    def _get_request_origin(self):
+        proto = self._get_request_proto()
         host_hdr = self._get_request_host().split(",", 1)[0].strip()
         if not host_hdr or any(ch in host_hdr for ch in ("\r", "\n", "/", "\\", " ", "@")):
             host_hdr = f"127.0.0.1:{PORT}"
         return f"{proto}://{host_hdr}"
+
+    def _is_valid_v1_proxy_path(self, raw_path):
+        if not raw_path or "\r" in raw_path or "\n" in raw_path:
+            return False
+        parsed = urllib.parse.urlsplit(raw_path)
+        p = parsed.path or ""
+        if not p.startswith("/v1/") or len(p) <= 4:
+            return False
+        if ".." in p.split("/"):
+            return False
+        return True
+
+    def _proxy_v1_to_local_gateway(self, method):
+        """将同端口 /v1/* OpenAI 兼容推理请求流式透传至本机统一网关（127.0.0.1:local_port），支持反代无端口直连。"""
+        if not self._is_valid_v1_proxy_path(self.path):
+            self.send_json({"error": {"message": "无效的 /v1 接口路径", "type": "invalid_request_error"}}, status=404, close_conn=True)
+            return
+
+        if method == "OPTIONS":
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        # 入口层强制校验推理 API_TOKEN（配置了令牌时绝不放行未授权请求触达内部网关）
+        api_token = _resolve_gateway_api_token()
+        if api_token:
+            auth = str(self.headers.get("Authorization") or "").strip()
+            if not auth.lower().startswith("bearer ") or not hmac.compare_digest(auth[7:].strip(), api_token):
+                self.send_json(
+                    {"error": {"message": "缺少或无效的 API Token（Authorization: Bearer ...）", "type": "authentication_error"}},
+                    status=401,
+                    close_conn=True,
+                )
+                return
+
+        body = b""
+        if method == "POST":
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                self.send_json({"error": {"message": "暂不支持 chunked 编码请求体", "type": "invalid_request_error"}}, status=400, close_conn=True)
+                return
+            cl_raw = self.headers.get("Content-Length")
+            if cl_raw:
+                try:
+                    cl = int(cl_raw)
+                except ValueError:
+                    self.send_json({"error": {"message": "无效的 Content-Length", "type": "invalid_request_error"}}, status=400, close_conn=True)
+                    return
+                if cl < 0 or cl > gateway.MAX_REQUEST_BODY_BYTES:
+                    self.send_json(
+                        {"error": {"message": f"请求体超出限制（最大 {gateway.MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB）", "type": "invalid_request_error"}},
+                        status=413,
+                        close_conn=True,
+                    )
+                    return
+                body = self.rfile.read(cl) if cl > 0 else b""
+
+        local_port = _resolve_local_llm_port()
+        fwd_headers = {}
+        for k, v in self.headers.items():
+            low = k.lower()
+            if low in gateway.HOP_BY_HOP_HEADERS or low in ("content-length", "cookie"):
+                continue
+            fwd_headers[k] = v
+        fwd_headers["Host"] = f"127.0.0.1:{local_port}"
+        if method == "POST":
+            fwd_headers["Content-Length"] = str(len(body))
+        fwd_headers["Connection"] = "close"
+
+        conn = None
+        headers_sent = False
+        try:
+            try:
+                self.connection.settimeout(gateway.UPSTREAM_STREAM_TIMEOUT_SEC)
+            except OSError:
+                pass
+            conn = http.client.HTTPConnection("127.0.0.1", int(local_port), timeout=gateway.UPSTREAM_STREAM_TIMEOUT_SEC)
+            conn.request(method, self.path, body=(body if method == "POST" else None), headers=fwd_headers)
+            up_resp = conn.getresponse()
+            self.send_response(up_resp.status, up_resp.reason)
+            is_stream = False
+            has_content_len = False
+            for hk, hv in up_resp.getheaders():
+                low = hk.lower()
+                if low in gateway.HOP_BY_HOP_HEADERS:
+                    continue
+                if low == "content-type" and "text/event-stream" in hv.lower():
+                    is_stream = True
+                if low == "content-length":
+                    has_content_len = True
+                self.send_header(hk, hv)
+            use_chunked = not has_content_len
+            if use_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            if is_stream:
+                self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            headers_sent = True
+            while True:
+                chunk = up_resp.read(4096)
+                if not chunk:
+                    break
+                if use_chunked:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                else:
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+            if use_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:
+            if not headers_sent:
+                self.send_json(
+                    {"error": {"message": "当前没有在线的模型推理后端，请先在控制台启动对应机器", "type": "service_unavailable"}},
+                    status=503,
+                    close_conn=True,
+                )
+            else:
+                self.close_connection = True
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def do_OPTIONS(self):
+        url = urllib.parse.urlparse(self.path)
+        if url.path.startswith("/v1/"):
+            self._proxy_v1_to_local_gateway("OPTIONS")
+            return
+        self.send_json({"ok": False, "msg": "Method Not Allowed"}, status=405, close_conn=True)
 
     def _client_accepts_gzip(self):
         ae = (self.headers.get("Accept-Encoding") or "").lower()
@@ -6009,6 +6186,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"ok": True, "service": "colab-gpu-console", "version": APP_VERSION})
             return
 
+        if path.startswith("/v1/"):
+            self._proxy_v1_to_local_gateway("GET")
+            return
+
         # Google OAuth 回调不带自定义 Token 头，依靠一次性高熵 state 校验防伪造
         if path == "/api/setup/drive/oauth/callback":
             self.handle_api_drive_oauth_callback(url.query)
@@ -6018,7 +6199,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/setup/status":
-            self.send_json(get_setup_status(request_host=self._get_request_host()))
+            self.send_json(get_setup_status(request_host=self._get_request_host(), request_proto=self._get_request_proto()))
             return
 
         if path == "/api/setup/drive/quick/status":
@@ -6063,6 +6244,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         self.send_json({"ok": False, "msg": "Not Found"}, status=404)
 
     def do_POST(self):
+        url = urllib.parse.urlparse(self.path)
+        if url.path.startswith("/v1/"):
+            self._proxy_v1_to_local_gateway("POST")
+            return
+
         if not self.validate_write_request():
             return
 
@@ -6074,7 +6260,6 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        url = urllib.parse.urlparse(self.path)
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
@@ -6228,7 +6413,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if url.path == "/api/setup/vps/save":
-            res = setup_vps_save(data, request_host=self._get_request_host())
+            res = setup_vps_save(data, request_host=self._get_request_host(), request_proto=self._get_request_proto())
             self.send_json(res, status=200 if res.get("ok") else 400)
             return
 
@@ -7183,7 +7368,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         vps_tunnel = probes["vps_tunnel"]
         drive_cache = get_drive_cache_status()
         auth_health = get_auth_health(cloud, usage)
-        endpoint_info = resolve_endpoint_info(request_host=self._get_request_host())
+        endpoint_info = resolve_endpoint_info(request_host=self._get_request_host(), request_proto=self._get_request_proto())
         # 仅当存在受控在线机器且确实正在部署或公网已就绪时才解析部署子阶段，严防回退排队(无机器)或孤儿态串显旧部署日志
         is_only_orphan = has_orphan_machine and not managed_items
         deploy_min_mtime = (

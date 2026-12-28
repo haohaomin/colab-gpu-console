@@ -4523,6 +4523,105 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             # 清理最后一个测试进程
             server._cancel_active_drive_quick_session()
 
+    def test_drive_scan_concurrent_nonblocking_poll_does_not_abort_sync_save(self):
+        """回归验证：同步 force=True 云盘扫描期间并发 /api/status 非阻塞轮询绝不会顶废代际号导致误报失败。"""
+        mc = server.model_catalog
+        (self.cred_dir / "rclone.conf").write_text(
+            '[gdrive]\ntype = drive\ntoken = {"access_token":"tok"}\n',
+            encoding="utf-8",
+        )
+        started = threading.Event()
+        proceed = threading.Event()
+
+        def fake_run(cmd, **kw):
+            started.set()
+            proceed.wait(timeout=3)
+            return mock.Mock(returncode=0, stdout=json.dumps([{"Name": "m.gguf", "Size": 1024, "IsDir": False}]), stderr="")
+
+        with mock.patch.object(mc.shutil, "which", return_value="/usr/bin/rclone"), \
+             mock.patch.object(mc.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(mc, "probe_drive_quota", return_value={"known": True, "free_text": "29.91 TiB"}):
+            server._reset_drive_cache_state()
+            box = {}
+            t = threading.Thread(target=lambda: box.setdefault("scan", mc.scan_drive_files(self.private_dir, force=True)))
+            t.start()
+            self.assertTrue(started.wait(timeout=3))
+            # 模拟同步扫描期间前端 /api/status 触发的非阻塞轮询
+            mc.scan_drive_files(self.private_dir, force=False, nonblocking=True)
+            proceed.set()
+            t.join(timeout=5)
+            scan = box["scan"]
+            self.assertTrue(scan["available"], f"同步扫描不应被并发轮询顶废：{scan}")
+            self.assertFalse(scan["stale"])
+            self.assertEqual(scan["quota"]["free_text"], "29.91 TiB")
+
+    def test_reverse_proxy_same_origin_v1_gateway_and_no_port_endpoint(self):
+        """回归验证：HTTPS 反代域名展示无 :18080 入口，且控制台端口原生透传 /v1/*（带 API_TOKEN 鉴权与流式输出）。"""
+        (self.cred_dir / "ninfer.env").unlink(missing_ok=True)
+        with server._FILE_CACHE_LOCK:
+            server._ENV_KV_CACHE.clear()
+        ep_https = server.resolve_endpoint_info(request_host="colab.example.com", request_proto="https")
+        self.assertEqual(ep_https["base_url"], "https://colab.example.com")
+        self.assertNotIn(":18080", ep_https["base_url"])
+
+        ep_local = server.resolve_endpoint_info(request_host="127.0.0.1:18888", request_proto="http")
+        self.assertEqual(ep_local["base_url"], "http://127.0.0.1:18080")
+
+        # 真实起一个模拟内部网关，验证控制台同端口 /v1/* 透传与鉴权
+        import http.server as _hs
+        class _DummyGw(_hs.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                raw = json.dumps({"object": "list", "data": [{"id": "demo-qwen"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(n) if n else b""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        gw_srv = _hs.HTTPServer(("127.0.0.1", 0), _DummyGw)
+        gw_port = gw_srv.server_address[1]
+        gw_thread = threading.Thread(target=gw_srv.serve_forever, daemon=True)
+        gw_thread.start()
+        try:
+            with mock.patch.object(server, "_resolve_local_llm_port", return_value=gw_port), \
+                 mock.patch.object(server, "_resolve_gateway_api_token", return_value="sk-proxy-secret"), \
+                 mock.patch.object(server, "CONSOLE_AUTH_TOKEN", "console-admin-tok"):
+                # 1) 缺推理令牌必须 401
+                st401, _, _ = self.request("GET", "/v1/models")
+                self.assertEqual(st401, 401)
+                # 2) 路径穿越必须 404
+                st404, _, _ = self.request("GET", "/v1/../etc/passwd", headers={"Authorization": "Bearer sk-proxy-secret"})
+                self.assertEqual(st404, 404)
+                # 3) OPTIONS 预检放行 204
+                st_opt, _, _ = self.request("OPTIONS", "/v1/chat/completions")
+                self.assertEqual(st_opt, 204)
+                # 4) 带正确推理 Bearer 令牌（即使没带控制台管理令牌且无 Origin）成功透传 GET /v1/models 与 POST SSE
+                st_m, _, raw_m = self.request("GET", "/v1/models", headers={"Authorization": "Bearer sk-proxy-secret"})
+                self.assertEqual(st_m, 200)
+                self.assertEqual(json.loads(raw_m.decode("utf-8"))["data"][0]["id"], "demo-qwen")
+
+                st_c, _, raw_c = self.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps({"model": "demo-qwen", "stream": True, "messages": [{"role": "user", "content": "hi"}]}),
+                    headers={"Authorization": "Bearer sk-proxy-secret", "Content-Type": "application/json"},
+                )
+                self.assertEqual(st_c, 200)
+                self.assertIn(b"data: [DONE]", raw_c)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

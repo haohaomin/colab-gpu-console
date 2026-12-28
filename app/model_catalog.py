@@ -920,9 +920,14 @@ def scan_drive_files(private_dir, force=False, nonblocking=False):
             if is_fresh:
                 return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
 
+            in_flight_same_conf = bool(
+                _DRIVE_REFRESH_STATE["refreshing"]
+                and _DRIVE_REFRESH_STATE.get("conf_path") == conf_str
+            )
             if not has_cache:
-                # 首次冷启动或切换 conf_path/drive_dir：递增代际号防止旧目录在途线程覆盖新目录缓存
-                if DRIVE_INDEX_CACHE["conf_path"] != conf_str:
+                # 首次冷启动或切换 conf_path/drive_dir：仅当无同配置在途扫描时递增代际号，
+                # 防止 /api/status 后台轮询把正在执行的 setup_drive_save(force=True) 同步扫描顶废
+                if DRIVE_INDEX_CACHE["conf_path"] != conf_str and not in_flight_same_conf:
                     _DRIVE_REFRESH_STATE["generation"] = _DRIVE_REFRESH_STATE.get("generation", 0) + 1
                 snap = _read_drive_disk_snapshot(conf_path, snap_path, drive_dir)
                 if snap:
@@ -937,7 +942,7 @@ def scan_drive_files(private_dir, force=False, nonblocking=False):
                         "conf_path": conf_str,
                         "generation": _DRIVE_REFRESH_STATE.get("generation", 0),
                     })
-                elif DRIVE_INDEX_CACHE["conf_path"] != conf_str:
+                elif DRIVE_INDEX_CACHE["conf_path"] != conf_str and not in_flight_same_conf:
                     DRIVE_INDEX_CACHE.update({
                         "checked_monotonic": 0.0,
                         "checked_at": "",

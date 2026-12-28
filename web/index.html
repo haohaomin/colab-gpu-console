@@ -5688,13 +5688,32 @@ function drivePillHtml(status, label) {
   return `<span class="pill warn">☁️ ${escapeHtml(label || "首次从 HF 下载")}</span>`;
 }
 
+function isReverseProxyOrigin() {
+  const proto = String(window.location.protocol || "").toLowerCase();
+  const port = String(window.location.port || "").trim();
+  const host = String(window.location.hostname || "").trim().toLowerCase();
+  const isLoopback = ["127.0.0.1", "localhost", "[::1]", "::1", ""].includes(host);
+  return proto === "https:" || (!port && !isLoopback);
+}
+
 function resolveDisplayEndpoint(ep) {
   const raw = ep || {};
   const port = Number(raw.local_port) || 18080;
   const pageHostRaw = (window.location.hostname || "").trim();
   const formatHost = h => (h.includes(":") && !h.startsWith("[")) ? `[${h}]` : h;
   if (raw.access_mode === "local_forward") {
-    // 免 VPS 本机转发模式：对话入口默认按当前访问控制台的主机动态显示
+    // 通过 HTTPS 或反向代理标准端口域名访问时，同域名 /v1 直接由服务端透传到本机统一网关，绝不拼接 :18080
+    if (isReverseProxyOrigin()) {
+      const origin = String(window.location.origin || "").replace(/\/+$/, "");
+      return {
+        ...raw,
+        display_host: formatHost(pageHostRaw || String(raw.display_host || "")),
+        base_url: origin,
+        is_reverse_proxy: true,
+        access_hint: `已通过当前域名同端口透传推理接口（AI 客户端直接填 ${origin}/v1，无需开放 :${port} 端口，支持 Cloudflare / Nginx）`,
+      };
+    }
+    // 本机/局域网带控制台端口访问：按当前访问主机 + 转发端口动态展示
     const host = (pageHostRaw && pageHostRaw !== "0.0.0.0")
       ? formatHost(pageHostRaw)
       : formatHost(String(raw.display_host || "127.0.0.1").replace(/^\[|\]$/g, ""));
@@ -5707,6 +5726,7 @@ function resolveDisplayEndpoint(ep) {
       ...raw,
       display_host: host,
       base_url: baseUrl,
+      is_reverse_proxy: false,
       access_hint: `未配置 VPS 域名，推理流量已通过 SSH 隧道直连当前入口（AI 客户端填写 ${baseUrl}/v1，本机仍可访问 127.0.0.1:${port}${lanNote}）`,
     };
   }
@@ -9116,7 +9136,14 @@ function updateWizardNavUi() {
   const s3Sub = document.getElementById("wizStepSub3");
   if (s3Btn) s3Btn.classList.add("done");
   if (s3Num) setTextIfChanged(s3Num, "✓");
-  if (s3Sub) setTextIfChanged(s3Sub, data?.vps?.mode === "vps" ? "VPS 公网域名" : "本机直连已就绪");
+  if (s3Sub) {
+    setTextIfChanged(
+      s3Sub,
+      data?.vps?.mode === "vps"
+        ? "VPS 公网域名"
+        : (isReverseProxyOrigin() ? "同域名 /v1 已就绪" : "本机直连已就绪")
+    );
+  }
 
   // 同步第 3 步 3 格完成总览
   const sumColab = document.getElementById("wizSumColab");
@@ -9133,7 +9160,10 @@ function updateWizardNavUi() {
   }
   const sumEntryVal = document.getElementById("wizSumEntryVal");
   if (sumEntryVal) {
-    setTextIfChanged(sumEntryVal, data?.vps?.mode === "vps" ? (data.vps.llm_subdomain || "VPS 公网") : `直连 :${data?.vps?.local_port || 18080}/v1`);
+    const entryTxt = data?.vps?.mode === "vps"
+      ? (data.vps.llm_subdomain || "VPS 公网")
+      : (isReverseProxyOrigin() ? `${window.location.host}/v1` : `直连 :${data?.vps?.local_port || 18080}/v1`);
+    setTextIfChanged(sumEntryVal, entryTxt);
   }
 }
 
@@ -9170,11 +9200,12 @@ function switchSetupVpsMode(mode) {
   if (vpsFields) vpsFields.style.display = App.setup.vpsMode === "vps" ? "flex" : "none";
   if (localHint) {
     const port = Number(document.getElementById("setupLocalPort")?.value) || 18080;
-    const h = window.location.hostname || "127.0.0.1";
-    const fmtH = h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
+    const epPreview = resolveDisplayEndpoint({ access_mode: "local_forward", local_port: port });
     localHint.textContent = App.setup.vpsMode === "vps"
       ? "VPS 公网模式下，通过 FRP 将推理服务暴露到固定公网域名，同时保留本地转发端口备用。"
-      : `免 VPS 模式下，对话入口自动按你当前访问控制台的地址展示：http://${fmtH}:${port}/v1`;
+      : (epPreview.is_reverse_proxy
+        ? `当前通过反代域名访问，对话入口直接复用同域名：${epPreview.base_url}/v1（内部自动转发到容器 127.0.0.1:${port}，无需对外暴露端口）`
+        : `免 VPS 模式下，对话入口自动按你当前访问控制台的地址展示：${epPreview.base_url}/v1`);
   }
 }
 
@@ -9282,6 +9313,11 @@ async function loadSetupStatus() {
       if (metaEl) {
         metaEl.innerHTML = `当前模型目录：<code>gdrive:${escapeHtml(d.drive_dir || "LLM_Models")}</code>${d.has_custom_client ? " · 已使用自建 OAuth Client" : ""}。修改下方目录名后点「应用目录」即可直接切换，无需重填凭据。`;
       }
+      // 若已实时连通，自动清除先前因竞态或旧操作残留的错误红框
+      const resBox = document.getElementById("setupDriveResultBox");
+      if (resBox && resBox.classList.contains("err")) {
+        setSetupResultBox("setupDriveResultBox", "", "");
+      }
     }
     if (driveBox) {
       const qFree = d.quota?.known ? ` · 剩余 ${escapeHtml(d.quota.free_text || "")}` : "";
@@ -9329,7 +9365,10 @@ async function loadSetupStatus() {
     switchSetupVpsMode(v.mode === "vps" ? "vps" : "local");
     if (vpsBox) {
       vpsBox.className = "result-box ok";
-      vpsBox.innerHTML = `<strong>当前入口模式：${v.mode === "vps" ? "VPS + FRP 固定公网域名" : "免 VPS 本机直连（按访问入口动态显示）"}</strong><br>客户端 OpenAI Base URL：<code class="mono">${escapeHtml(displayEp.base_url)}/v1</code>`;
+      const modeTitle = v.mode === "vps"
+        ? "VPS + FRP 固定公网域名"
+        : (displayEp.is_reverse_proxy ? "免 VPS 同域名反代直连（无需暴露端口）" : "免 VPS 本机直连（按访问入口动态显示）");
+      vpsBox.innerHTML = `<strong>当前入口模式：${modeTitle}</strong><br>客户端 OpenAI Base URL：<code class="mono">${escapeHtml(displayEp.base_url)}/v1</code>`;
     }
   } catch (err) {
     if (colabBox) { colabBox.className = "result-box err"; colabBox.textContent = `加载配置状态失败：${err.message}`; }
