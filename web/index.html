@@ -8715,16 +8715,23 @@ async function loadCatalog(force = false) {
       App.draftPool = [...(data.current_match.gpu_pool || [])];
       App.draftAutoCache = App.policy.autoCacheDrive !== false;
       App.matchPreview = data.current_match;
+      if (!Array.isArray(App.draftMachines) || !App.draftMachines.length) {
+        syncCurrentDraftToActiveMachine();
+      }
     } else if (!App.draftDirty && data.current_match) {
       // 未修改草稿时直接复用 catalog 已计算的 current_match，消除首屏多余的 /api/match-preview 串行往返
       App.matchPreview = data.current_match;
       App.draftModel = data.current_match.model;
       App.draftPool = [...(data.current_match.gpu_pool || [])];
+      if (!Array.isArray(App.draftMachines) || !App.draftMachines.length) {
+        syncCurrentDraftToActiveMachine();
+      }
     } else if (App.draftModel) {
       await refreshMatchPreview(false);
     }
     renderDriveModels();
     renderGpuStage();
+    renderMachineFleet();
     renderCockpit();
     return true;
   } catch (err) {
@@ -8927,7 +8934,15 @@ async function syncStatus() {
         App.draftTargetMachines = App.draftMachines.length || Number(s.config.targetMachines || 1);
         App.matchPreview = s.model_match || null;
       } else if (!App.draftDirty && !App.configDrawerOpen && s.model_match) {
-        if (Array.isArray(s.config.machines) && s.config.machines.length) {
+        const hasSavedMachines = Array.isArray(s.config.machines) && s.config.machines.length > 0;
+        const expectedCount = Math.max(1, Math.min(3, Number(s.config.targetMachines || 1)));
+        const needsHydrate = (
+          !Array.isArray(App.draftMachines) ||
+          !App.draftMachines.length ||
+          App.draftMachines.length !== expectedCount ||
+          (App.draftMachines.length === 1 && !App.draftMachines[0].keepaliveOnly && !App.draftMachines[0].selectedModel && Boolean(s.config.selectedModel || s.model_match.model))
+        );
+        if (hasSavedMachines || needsHydrate) {
           ensureDraftMachinesFromPolicy(s.config);
         }
         const curSlot = App.draftMachines[App.activeMachineIdx] || App.draftMachines[0];

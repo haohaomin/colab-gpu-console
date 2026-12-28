@@ -4899,6 +4899,10 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertNotIn("模型异常", res["orb_badges"]["adopted_no_ka"]["html"])
         self.assertEqual(res["live_paused"], 600)
         self.assertFalse(res["cleared_after_reopen"])
+        self.assertEqual(res["catalog_first_machine_model"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(res["catalog_first_machine_pool"], ["g4", "h100", "a100"])
+        self.assertEqual(res["status_hydrate_machine_model"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(res["status_hydrate_machine_pool"], ["g4", "h100", "a100"])
 
 
 _FRONTEND_ORB_LOG_HARNESS = r"""
@@ -5126,24 +5130,77 @@ const orbBadges = {
   }, { modelOk: false, kaOk: false }),
 };
 
-console.log(JSON.stringify({
-  script_count: scripts.length,
-  live_ka: liveKa,
-  live_vm_boot: liveVmBoot,
-  live_deploy: liveDeploy,
-  live_paused: livePaused,
-  live_fallback: liveFallback,
-  live_idle: liveIdle,
-  live_frozen: liveFrozen,
-  state_filters: stateFilters,
-  drawer_auto_source: drawerAutoSource,
-  drawer_keepalive_pill_active: drawerKeepalivePillActive,
-  expand_preserved_source: expandPreservedSource,
-  collapse_preview_calls: collapsePreviewCalls,
-  cleared_after_reopen: clearedAfterReopen,
-  explicit_open_source: explicitOpenSource,
-  orb_badges: orbBadges,
-}));
+// 7) 回归：loadCatalog 先于 syncStatus 返回且服务端 machines=[] 时，机器 #1 不得停留在「待选模型」
+const demoModel = { id: "qwen4-demo", name: "Qwen4 Demo", model_id: "qwen4-35b-a3b-uncensored", format: "ninfer" };
+const demoMatch = { valid: true, model: demoModel, gpu_pool: ["g4", "h100", "a100"] };
+vm.runInContext(`
+  renderDriveModels = () => {};
+  renderGpuStage = () => {};
+  renderMachineFleet = () => {};
+  renderCockpit = () => {};
+  renderAll = () => {};
+  updateEnvironmentStrip = () => {};
+  updateHealthHubAndBanners = () => {};
+  maybeTriggerSetupGuideOnBoot = () => {};
+  apiRequest = async (url) => {
+    if (String(url).startsWith("/api/catalog")) {
+      return { gpus: [], drive: { available: true, models: [] }, current_match: __demoMatch };
+    }
+    return {
+      running: false, is_paused: false, acquiring: false, stopping: false,
+      config: { mode: "custom", gpuPool: ["g4", "h100", "a100"], targetMachines: 1, selectedModel: __demoModel, machines: [] },
+      model_match: __demoMatch,
+      machines: { state: "online", items: [], names: [], managed_names: [] },
+      keepalive: { status: "IDLE", process_running: false },
+    };
+  };
+`, Object.assign(sandbox, { __demoModel: demoModel, __demoMatch: demoMatch }));
+
+(async () => {
+  Object.assign(App, {
+    draftInitialized: false, draftDirty: false, configDrawerOpen: false,
+    draftModel: null, draftPool: [], draftMachines: [], activeMachineIdx: 0,
+    catalogInFlight: false, syncInFlight: false,
+  });
+  await sandbox.loadCatalog(false);
+  const catalogFirstMachineModel = App.draftMachines[0]?.selectedModel?.model_id || "";
+  const catalogFirstMachinePool = [...(App.draftMachines[0]?.gpuPool || [])];
+
+  // 即使 draftInitialized 已为 true 且 draftMachines 为空，syncStatus 也必须补齐机器 #1
+  App.draftMachines = [];
+  App.draftInitialized = true;
+  App.draftDirty = false;
+  App.configDrawerOpen = false;
+  await sandbox.syncStatus();
+  const statusHydrateMachineModel = App.draftMachines[0]?.selectedModel?.model_id || "";
+  const statusHydrateMachinePool = [...(App.draftMachines[0]?.gpuPool || [])];
+
+  console.log(JSON.stringify({
+    script_count: scripts.length,
+    live_ka: liveKa,
+    live_vm_boot: liveVmBoot,
+    live_deploy: liveDeploy,
+    live_paused: livePaused,
+    live_fallback: liveFallback,
+    live_idle: liveIdle,
+    live_frozen: liveFrozen,
+    state_filters: stateFilters,
+    drawer_auto_source: drawerAutoSource,
+    drawer_keepalive_pill_active: drawerKeepalivePillActive,
+    expand_preserved_source: expandPreservedSource,
+    collapse_preview_calls: collapsePreviewCalls,
+    cleared_after_reopen: clearedAfterReopen,
+    explicit_open_source: explicitOpenSource,
+    orb_badges: orbBadges,
+    catalog_first_machine_model: catalogFirstMachineModel,
+    catalog_first_machine_pool: catalogFirstMachinePool,
+    status_hydrate_machine_model: statusHydrateMachineModel,
+    status_hydrate_machine_pool: statusHydrateMachinePool,
+  }));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
 """
 
 
