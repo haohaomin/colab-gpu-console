@@ -2352,15 +2352,63 @@ def parse_keepalive_info(active_sess, pid, cfg):
         "remote_health": "",
         "exec_ok": True,
         "process_running": running_proc,
+        "started_at": 0,
+        "elapsed_seconds": 0,
         "detail": "",
     }
     if not is_valid_sess:
         return info
 
+    def _parse_local_ts(ts_str):
+        try:
+            return int(datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").timestamp())
+        except Exception:
+            return 0
+
+    def _resolve_ka_started_at(log_lines=None, kind_val="", last_ts_str=""):
+        # 1. 优先从 keepalive-<sess>.log 最后一条 START 记录读取精确启动时刻
+        lines_to_scan = log_lines
+        if lines_to_scan is None:
+            kp_log_path = LOG_DIR / f"keepalive-{active_sess}.log"
+            if kp_log_path.exists():
+                lines_to_scan = read_tail(kp_log_path, max_bytes=65536).splitlines()
+        if lines_to_scan:
+            for ln in reversed(lines_to_scan):
+                m_start = re.match(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+START\b", ln.strip())
+                if m_start:
+                    ts = _parse_local_ts(m_start.group(1))
+                    if ts > 0:
+                        return ts
+        # 2. 若状态文件本身为 START，直接使用状态时间戳
+        if kind_val == "START" and last_ts_str:
+            ts = _parse_local_ts(last_ts_str)
+            if ts > 0:
+                return ts
+        # 3. 回退读取运行中 PID 文件的创建时间（mtime）
+        if running_proc:
+            pid_path = PRIVATE_DIR / f"keepalive-{active_sess}.pid"
+            try:
+                if pid_path.is_file():
+                    mt = int(pid_path.stat().st_mtime)
+                    if mt > 0:
+                        return mt
+            except OSError:
+                pass
+        # 4. 兜底：若 ALIVE 且保活仍在跑，回退到最近一次心跳时间避免时钟恒为 0
+        if kind_val == "ALIVE" and running_proc and last_ts_str:
+            ts = _parse_local_ts(last_ts_str)
+            if ts > 0:
+                return ts
+        return 0
+
     kp_file = PRIVATE_DIR / f"keepalive-{active_sess}.status"
     if not kp_file.exists():
         if running_proc:
             info["status"] = "STARTING"
+            st_ts = _resolve_ka_started_at()
+            if st_ts > 0:
+                info["started_at"] = st_ts
+                info["elapsed_seconds"] = max(0, int(time.time()) - st_ts)
         return info
 
     txt = kp_file.read_text(encoding="utf-8", errors="ignore").strip()
@@ -2403,16 +2451,17 @@ def parse_keepalive_info(active_sess, pid, cfg):
     cnt_match = re.search(r"第\s*(\d+)\s*次", detail)
     count = int(cnt_match.group(1)) if cnt_match else 0
 
+    kp_log_lines = None
     if kind == "ALIVE" and count == 0:
         # 兼容旧格式：从 keepalive-<sess>.log 最后一次 START 之后统计 ALIVE 次数
         kp_log = LOG_DIR / f"keepalive-{active_sess}.log"
         if kp_log.exists():
-            lines = read_tail(kp_log, max_bytes=65536).splitlines()
+            kp_log_lines = read_tail(kp_log, max_bytes=65536).splitlines()
             start_idx = 0
-            for idx, line in enumerate(lines):
+            for idx, line in enumerate(kp_log_lines):
                 if " START " in line:
                     start_idx = idx
-            count = sum(1 for line in lines[start_idx:] if " ALIVE " in line)
+            count = sum(1 for line in kp_log_lines[start_idx:] if " ALIVE " in line)
         if count == 0:
             count = 1
 
@@ -2425,6 +2474,12 @@ def parse_keepalive_info(active_sess, pid, cfg):
         info["status"] = "GONE"
     else:
         info["status"] = "UNKNOWN"
+
+    if running_proc and info["status"] in ("ONLINE", "STARTING"):
+        st_ts = _resolve_ka_started_at(kp_log_lines, kind_val=kind, last_ts_str=last_time_str)
+        if st_ts > 0:
+            info["started_at"] = st_ts
+            info["elapsed_seconds"] = max(0, int(time.time()) - st_ts)
 
     if kind in ("ALIVE", "START") and running_proc:
         try:
@@ -4491,6 +4546,9 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
     non_orphan = [m for m in (machine_items or []) if not m.get("orphaned")]
     first_m = non_orphan[0] if non_orphan else None
     acq_started = int((runtime_meta or {}).get("acquire_started_at") or (runtime_meta or {}).get("run_started_at") or 0)
+    rm_online_since = int((runtime_meta or {}).get("online_since") or 0) if pid else 0
+    ka_started_at = int((keepalive_info or {}).get("started_at") or 0)
+    slot_online_since = (rm_online_since if rm_online_since > 0 else ka_started_at) if first_m else 0
     if first_m and (pos >= 5 or public_health.get("ok")):
         st = "online"
     elif first_m and pid:
@@ -4508,6 +4566,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
         "gpu": (first_m.get("hardware") or "").lower() if first_m else ((cfg.get("gpuPool") or ["g4"])[0]),
         "round": int((runtime_meta or {}).get("round") or 1),
         "acquire_started_at": acq_started,
+        "online_since": slot_online_since,
         "deploy_substage": deploy_substage if st == "deploying" else "",
         "keepalive": keepalive_info if first_m else None,
         "quota_cap": False,
@@ -7616,6 +7675,18 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 runtime_meta["final_consumed_cu"] = frozen_val
                 patch_runtime_meta({"FINAL_CONSUMED_CU": f"{frozen_val:.2f}"})
                 round_usage = compute_round_usage(runtime_meta, usage, running=False)
+
+        # 独立保活接管（无正式调度与无单槽工作进程）时单独估算本轮保活消耗，绝不污染历史停机 meta 冻结值
+        if (
+            not effective_running
+            and has_managed_machine
+            and int((keepalive_info or {}).get("started_at") or 0) > 0
+        ):
+            ka_elapsed = max(0, int(time.time()) - int(keepalive_info["started_at"]))
+            if ka_elapsed > 0:
+                ka_ru = compute_round_usage({"used_seconds": ka_elapsed}, usage, running=True)
+                if ka_ru.get("available"):
+                    round_usage = ka_ru
 
         preflight = evaluate_preflight_gate(
             cfg, auth_health, usage, drive_scan_now, vps_tunnel, model_match, endpoint_info

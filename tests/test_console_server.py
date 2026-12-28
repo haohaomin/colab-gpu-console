@@ -4655,6 +4655,348 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             gw_srv.shutdown()
             gw_srv.server_close()
 
+    def test_keepalive_started_at_slot_online_since_and_standalone_round_usage(self):
+        """回归：跨机接管仅开独立保活时，精准解析保活起点 started_at、槽位 online_since 与估算消耗，停机时归零。"""
+        from datetime import datetime, timedelta
+
+        now_dt = datetime.now().replace(microsecond=0)
+        old_start = (now_dt - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+        cur_start_dt = now_dt - timedelta(minutes=6, seconds=15)
+        cur_start = cur_start_dt.strftime("%Y-%m-%d %H:%M:%S")
+        cur_beat = (now_dt - timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S")
+        expected_ts = int(cur_start_dt.timestamp())
+
+        ka_log = server.LOG_DIR / "keepalive-g4-ninfer.log"
+        ka_log.write_text(
+            f"{old_start} START 旧轮保活启动\n"
+            f"{cur_start} START 双保险真保活启动（内核每 120s + 轻量 Torch 每 300s）\n"
+            f"{cur_beat} ALIVE 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 rtt=24ms）\n",
+            encoding="utf-8",
+        )
+        ka_status = server.PRIVATE_DIR / "keepalive-g4-ninfer.status"
+        ka_status.write_text(
+            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 rtt=24ms）\n",
+            encoding="utf-8",
+        )
+
+        # 1) 独立保活进程存活（无调度 pid）时，started_at 必须精准命中最新 START，并透传到 slot_one.online_since
+        with mock.patch.object(server, "is_keepalive_running", return_value=True):
+            ka_info = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
+        self.assertEqual(ka_info["status"], "ONLINE")
+        self.assertEqual(ka_info["started_at"], expected_ts)
+        self.assertGreaterEqual(ka_info["elapsed_seconds"], 360)
+
+        fake_machine = [{"name": "g4-ninfer", "orphaned": False, "hardware": "G4", "endpoint": "m-s-g4"}]
+        cl = server.read_cluster_slots(None, {"gpuPool": ["g4"]}, None, fake_machine, {"ok": False}, ka_info)
+        self.assertEqual(cl["slots"][0]["online_since"], expected_ts)
+
+        # 2) 保活进程已停（STALE / GONE）时，started_at 与 elapsed_seconds 必须归零，绝不误继续走表
+        with mock.patch.object(server, "is_keepalive_running", return_value=False):
+            ka_stale = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
+        self.assertEqual(ka_stale["status"], "STALE")
+        self.assertEqual(ka_stale["started_at"], 0)
+        self.assertEqual(ka_stale["elapsed_seconds"], 0)
+
+        # 2b) 日志无 START 时，保活运行中可回退读取 PID 文件 mtime
+        ka_log.unlink()
+        pid_file = server.PRIVATE_DIR / "keepalive-g4-ninfer.pid"
+        pid_file.write_text("99999\n", encoding="utf-8")
+        pid_mtime = int(pid_file.stat().st_mtime)
+        with mock.patch.object(server, "is_keepalive_running", return_value=True):
+            ka_pid_fallback = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
+        self.assertEqual(ka_pid_fallback["started_at"], pid_mtime)
+        # 恢复含 START 日志供后续断言使用
+        ka_log.write_text(
+            f"{old_start} START 旧轮保活启动\n"
+            f"{cur_start} START 双保险真保活启动（内核每 120s + 轻量 Torch 每 300s）\n"
+            f"{cur_beat} ALIVE 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 rtt=24ms）\n",
+            encoding="utf-8",
+        )
+        # 2c) GONE 状态必须归零
+        ka_status.write_text(f"GONE {cur_beat} 会话已离线\n", encoding="utf-8")
+        with mock.patch.object(server, "is_keepalive_running", return_value=False):
+            ka_gone = server.parse_keepalive_info("g4-ninfer", None, {"interval": 120})
+        self.assertEqual(ka_gone["status"], "GONE")
+        self.assertEqual(ka_gone["started_at"], 0)
+        ka_status.write_text(
+            f"ALIVE {cur_beat} 第 1 次双保险真保活在线（mode=dual kernel=OK torch=skip_low_vram free=1.0G health=200 rtt=24ms）\n",
+            encoding="utf-8",
+        )
+
+        # 3) 真实 HTTP GET /api/status 接缝验证：独立保活接管 + 历史停机残留 daily-window.meta（未冻结且带旧 ONLINE_SINCE）
+        #    必须：① slot_one.online_since 采用当前保活起点而非历史残留；② 不得把独立保活临时估算误写进磁盘 FINAL_CONSUMED_CU；
+        #    ③ 返回当前活跃独立保活的估算消耗而非停机 0.00 / 历史冻结值。
+        stale_online_since = int((now_dt - timedelta(days=2)).timestamp())
+        server.META_FILE.write_text(
+            f"RUN_STARTED_AT={stale_online_since}\n"
+            f"RUN_STOPPED_AT={stale_online_since + 60}\n"
+            f"ONLINE_SINCE={stale_online_since}\n"
+            f"ACCUMULATED_USAGE_SECONDS=0\n",
+            encoding="utf-8",
+        )
+        server.STATUS_FILE.write_text("STOPPED 手动停止\n", encoding="utf-8")
+        fake_cloud = {
+            "known": True,
+            "items": fake_machine,
+            "names": ["g4-ninfer"],
+            "checked_at": "11:45:00",
+            "error": "",
+        }
+        fake_probes = {
+            "cloud": fake_cloud,
+            "usage": {"known": True, "balance": 2172.0, "rate": 12.0, "assignments": 1, "checked_at": "11:45:00", "error": ""},
+            "public_health": {"known": False, "ok": False, "code": None, "url": "http://127.0.0.1:18080/health", "error": "ConnectionRefusedError"},
+            "vps_tunnel": {"known": False, "ok": False, "latency_ms": None, "error": ""},
+        }
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={}), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True):
+            st, _, raw = self.request("GET", "/api/status")
+        self.assertEqual(st, 200)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(body["keepalive"]["started_at"], expected_ts)
+        self.assertEqual(body["cluster"]["slots"][0]["online_since"], expected_ts)
+        self.assertTrue(body["round_usage"]["available"])
+        self.assertEqual(body["round_usage"]["source"], "rate_estimate")
+        self.assertGreater(body["round_usage"]["consumed_cu"], 0)
+        # 确认磁盘 meta 写入的是历史停机的 0.20（60s*12/3600），绝不会被独立保活估算值（~1.25）污染
+        saved_meta = server.read_env_kv(server.META_FILE)
+        self.assertNotAlmostEqual(float(saved_meta.get("FINAL_CONSUMED_CU", "-1")), float(body["round_usage"]["consumed_cu"]), places=2)
+
+        # 3b) 历史停机 meta 已冻结（FINAL_CONSUMED_CU=9.99）时，独立保活仍优先展示当前活跃估算而非历史 9.99
+        server.patch_runtime_meta({"FINAL_CONSUMED_CU": "9.99"})
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={}), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True):
+            st2, _, raw2 = self.request("GET", "/api/status")
+        self.assertEqual(st2, 200)
+        body2 = json.loads(raw2.decode("utf-8"))
+        self.assertEqual(body2["round_usage"]["source"], "rate_estimate")
+        self.assertLess(body2["round_usage"]["consumed_cu"], 5.0)
+
+    def test_frontend_orb_live_clock_and_log_state_default_filter(self):
+        """回归：校验 web/index.html 全部脚本语法，并在 Node 沙箱真实执行灵动岛计时与日志按状态默认展开逻辑。"""
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("当前环境未安装 node，跳过前端脚本执行验证")
+
+        html_path = Path(__file__).resolve().parents[1] / "web" / "index.html"
+        self.assertTrue(html_path.is_file(), "缺少前端页面文件 web/index.html")
+        proc = subprocess.run(
+            [node_bin, "-e", _FRONTEND_ORB_LOG_HARNESS, str(html_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"前端脚本沙箱验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreaterEqual(res["script_count"], 2)
+        self.assertGreaterEqual(res["live_ka"], 184)
+        self.assertLessEqual(res["live_ka"], 195)
+        self.assertEqual(res["live_deploy"], 0)
+        self.assertGreaterEqual(res["live_fallback"], 24)
+        self.assertEqual(res["live_idle"], 0)
+        self.assertEqual(res["live_frozen"], 1234)
+        self.assertEqual(res["state_filters"], {
+            "keepalive": ["keepalive", "all"],
+            "acquire": ["acquire", "all"],
+            "deploy": ["deploy", "all"],
+            "stopping": ["window", "all"],
+            "ka_gone": ["all", "error"],
+            "circuit_open": ["all", "error"],
+            "idle": ["all", "all"],
+        })
+        self.assertEqual(res["drawer_auto_source"], "keepalive")
+        self.assertTrue(res["drawer_keepalive_pill_active"])
+        self.assertEqual(res["expand_preserved_source"], "window")
+        self.assertEqual(res["collapse_preview_calls"], 1)
+        self.assertEqual(res["explicit_open_source"], "deploy")
+
+
+_FRONTEND_ORB_LOG_HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const html = fs.readFileSync(process.argv[1], "utf8");
+const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1]);
+assert(scripts.length >= 2, "应包含主脚本");
+for (const s of scripts) {
+  new Function(s);
+}
+const mainScript = scripts.reduce((a, b) => (b.length > a.length ? b : a), "");
+
+const pillDefs = [
+  { source: "all", level: "all" },
+  { source: "acquire", level: "all" },
+  { source: "deploy", level: "all" },
+  { source: "keepalive", level: "all" },
+  { source: "window", level: "all" },
+  { source: "all", level: "error" },
+];
+const makeClassList = () => {
+  const set = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => set.add(x)),
+    remove: (...xs) => xs.forEach(x => set.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (set.has(x)) { set.delete(x); return false; } set.add(x); return true; }
+      if (force) set.add(x); else set.delete(x);
+      return Boolean(force);
+    },
+    contains: x => set.has(x),
+  };
+};
+const pills = pillDefs.map(d => ({ dataset: { ...d }, classList: makeClassList() }));
+const elMap = {
+  logDrawer: { classList: makeClassList() },
+  btnToggleLogDrawer: { textContent: "" },
+  btnExpandLog: { textContent: "", classList: makeClassList(), setAttribute() {} },
+  progressCard: { style: {}, getBoundingClientRect: () => ({ top: 100, height: 200 }) },
+};
+let fetchLogCalls = [];
+const sandbox = {
+  console, Math, Date, Number, String, Boolean, Array, Object, Set, Map, JSON, RegExp, Error, Promise, URLSearchParams,
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  requestAnimationFrame: () => 0,
+  location: { hostname: "127.0.0.1", protocol: "http:", host: "127.0.0.1:18888", origin: "http://127.0.0.1:18888", pathname: "/", search: "" },
+  navigator: {},
+  window: {
+    scrollY: 0,
+    scrollTo() {},
+    addEventListener() {},
+    location: { hostname: "127.0.0.1", protocol: "http:", host: "127.0.0.1:18888", origin: "http://127.0.0.1:18888", pathname: "/", search: "" },
+  },
+  document: {
+    body: { classList: makeClassList() },
+    documentElement: { style: { setProperty() {} } },
+    addEventListener() {},
+    getElementById: id => elMap[id] || null,
+    querySelector: () => null,
+    querySelectorAll: sel => (sel === "#logFilterPills .filter-pill" ? pills : []),
+  },
+  getComputedStyle: () => ({ position: "static" }),
+  sessionStorage: { getItem: () => "", setItem() {} },
+  localStorage: { getItem: () => "", setItem() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(mainScript, sandbox);
+
+vm.runInContext(`
+  globalThis.__App = App;
+  fetchLogs = async () => { __fetchLogCalls.push({ source: App.logSource, level: App.logLevel, open: App.logDrawerOpen }); };
+`, Object.assign(sandbox, { __fetchLogCalls: fetchLogCalls }));
+
+const App = sandbox.__App;
+const nowSec = Math.floor(Date.now() / 1000);
+
+// 1) 独立接管保活（含历史停机残留 usedSeconds=3600 不得压盖回跳）
+Object.assign(App, {
+  online: true, stopping: false, running: false, paused: false, acquiring: false, pos: 2,
+  hasMachine: true, hasOrphan: false, managedMachineNames: ["g4-ninfer"],
+  usedSeconds: 3600, usedSecondsSyncedAt: Date.now() - 5000, managedOnlineFallbackAt: 0,
+  runtimeMeta: { online_since: 0, used_seconds: 3600 },
+  publicHealth: { ok: false, code: null },
+  keepalive: { status: "ONLINE", process_running: true, started_at: nowSec - 185, elapsed_seconds: 185 },
+  cluster: { slots: [{ slot_id: 1, state: "idle", online_since: nowSec - 185, keepalive: { status: "ONLINE", process_running: true, started_at: nowSec - 185 } }] },
+});
+const liveKa = sandbox.getLiveUsedSeconds();
+
+// 1b) 正式调度部署阶段（online_since=0）不得误递增
+Object.assign(App, {
+  online: true, stopping: false, running: true, paused: false, acquiring: false, pos: 3,
+  hasMachine: true, hasOrphan: false, managedMachineNames: ["g4-ninfer"],
+  usedSeconds: 0, usedSecondsSyncedAt: Date.now() - 4000, managedOnlineFallbackAt: 0,
+  runtimeMeta: { online_since: 0, used_seconds: 0 },
+  publicHealth: { ok: false, code: null },
+  keepalive: { status: "IDLE", process_running: false, started_at: 0, elapsed_seconds: 0 },
+  cluster: { slots: [{ slot_id: 1, state: "deploying", online_since: 0, keepalive: null }] },
+});
+const liveDeploy = sandbox.getLiveUsedSeconds();
+
+// 2) 老服务端兜底
+Object.assign(App, {
+  running: false, pos: 2, hasMachine: true, hasOrphan: false, managedMachineNames: ["g4-ninfer"],
+  usedSeconds: 0, usedSecondsSyncedAt: Date.now(),
+  keepalive: { status: "ONLINE", process_running: true, started_at: 0, elapsed_seconds: 0 },
+  cluster: { slots: [{ slot_id: 1, state: "idle", online_since: 0 }] },
+  managedOnlineFallbackAt: Date.now() - 25000,
+});
+const liveFallback = sandbox.getLiveUsedSeconds();
+
+// 3) 空闲与停机冻结态
+Object.assign(App, {
+  running: false, hasMachine: false, hasOrphan: false, managedMachineNames: [],
+  usedSeconds: 0, usedSecondsSyncedAt: Date.now() - 10000, managedOnlineFallbackAt: 0,
+  keepalive: { status: "IDLE", process_running: false, started_at: 0 },
+  cluster: { slots: [] },
+});
+const liveIdle = sandbox.getLiveUsedSeconds();
+App.usedSeconds = 1234;
+const liveFrozen = sandbox.getLiveUsedSeconds();
+
+// 4) 各状态默认日志分组
+const evalFilter = patch => {
+  Object.assign(App, {
+    online: true, stopping: false, running: false, paused: false, acquiring: false, pos: 0,
+    schedulerStatus: "stopped", hasMachine: false, hasOrphan: false, managedMachineNames: [],
+    publicHealth: { ok: false }, keepalive: { status: "IDLE", process_running: false },
+    acquireAlert: { circuit_open: false }, cluster: { acquiring_count: 0, deploying_count: 0, online_count: 0, slots: [] },
+  }, patch);
+  const r = sandbox.resolveDefaultLogFilterForCurrentState();
+  return [r.source, r.level];
+};
+const stateFilters = {
+  keepalive: evalFilter({ hasMachine: true, managedMachineNames: ["g4-ninfer"], keepalive: { status: "ONLINE", process_running: true } }),
+  acquire: evalFilter({ running: true, acquiring: true, pos: 1 }),
+  deploy: evalFilter({ running: true, hasMachine: true, managedMachineNames: ["g4-ninfer"], pos: 3 }),
+  stopping: evalFilter({ stopping: true, schedulerStatus: "stopping" }),
+  ka_gone: evalFilter({ hasMachine: true, managedMachineNames: ["g4-ninfer"], keepalive: { status: "GONE", process_running: false } }),
+  circuit_open: evalFilter({ acquireAlert: { circuit_open: true } }),
+  idle: evalFilter({}),
+};
+
+// 5) 展开/放大/收起/显式指定分组交互流
+Object.assign(App, {
+  hasMachine: true, managedMachineNames: ["g4-ninfer"], keepalive: { status: "ONLINE", process_running: true },
+  logDrawerOpen: false, logExpanded: false, logSource: "all", logLevel: "all",
+});
+sandbox.toggleLogDrawer();
+const drawerAutoSource = App.logSource;
+const drawerKeepalivePillActive = pills.find(p => p.dataset.source === "keepalive").classList.contains("active");
+
+sandbox.setActiveLogFilter("window", "all");
+sandbox.setLogExpanded(true);
+const expandPreservedSource = App.logSource;
+
+fetchLogCalls.length = 0;
+sandbox.toggleLogDrawer(false);
+const collapsePreviewCalls = fetchLogCalls.filter(x => x.open === false).length;
+
+sandbox.openLogsWithFilter("deploy", "all", { expand: false });
+const explicitOpenSource = App.logSource;
+
+console.log(JSON.stringify({
+  script_count: scripts.length,
+  live_ka: liveKa,
+  live_deploy: liveDeploy,
+  live_fallback: liveFallback,
+  live_idle: liveIdle,
+  live_frozen: liveFrozen,
+  state_filters: stateFilters,
+  drawer_auto_source: drawerAutoSource,
+  drawer_keepalive_pill_active: drawerKeepalivePillActive,
+  expand_preserved_source: expandPreservedSource,
+  collapse_preview_calls: collapsePreviewCalls,
+  explicit_open_source: explicitOpenSource,
+}));
+"""
+
 
 if __name__ == "__main__":
     unittest.main()

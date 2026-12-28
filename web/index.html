@@ -4653,6 +4653,7 @@ const App = {
   round: 1,
   usedSeconds: 0,
   usedSecondsSyncedAt: 0,
+  managedOnlineFallbackAt: 0,
   elapsedSeconds: 0,
   maxUsageSeconds: 0,
   deploySubstage: "",
@@ -4918,6 +4919,11 @@ function hasManagedMachineForOrb() {
   return Boolean(App.hasMachine && !App.hasOrphan);
 }
 
+function isKeepaliveRunningForOrb() {
+  const st = String(App.keepalive?.status || "").toUpperCase();
+  return Boolean(App.keepalive?.process_running || st === "ONLINE" || st === "STARTING");
+}
+
 function hasAnyCloudMachineForOrb() {
   if (Array.isArray(App.machineItems) && App.machineItems.length > 0) return true;
   if (Array.isArray(App.machineNames) && App.machineNames.length > 0) return true;
@@ -5181,7 +5187,15 @@ function updateStatusOrbContent() {
   const stopSub = document.getElementById("orbStopPolicySub");
   if (stopSub) {
     const stText = stopPolicyText(effectivePolicy());
-    stopSub.textContent = deployingMode ? (App.deploySubstage || "正在拉起推理引擎与守护") : stText;
+    if (deployingMode) {
+      stopSub.textContent = App.deploySubstage || "正在拉起推理引擎与守护";
+    } else if (!App.running && hasManagedMachineForOrb()) {
+      stopSub.textContent = kaOk ? "独立保活护航中 · 手动释放" : "已纳管实例 · 未启用自动停";
+    } else if (!App.running && App.hasOrphan) {
+      stopSub.textContent = "未纳管实例 · 未启用自动停";
+    } else {
+      stopSub.textContent = stText;
+    }
     stopSub.title = stopSub.textContent;
   }
   const qTrack = document.getElementById("orbQuotaTrack");
@@ -5553,27 +5567,56 @@ function formatRoundedCu(val) {
 
 function getLiveUsedSeconds() {
   const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
-  const onlineSlots = slots.filter(s => s && s.state === "online" && Number(s.online_since || 0) > 0);
+  const hasManaged = hasManagedMachineForOrb();
+  const kaActive = isKeepaliveRunningForOrb();
+  const onlineSlots = slots.filter(s => {
+    if (!s) return false;
+    const since = Number(s.online_since || s.keepalive?.started_at || 0);
+    if (since <= 0) return false;
+    if (s.state === "online") return true;
+    const ska = String(s.keepalive?.status || "").toUpperCase();
+    return Boolean(hasManaged && (s.keepalive?.process_running || ska === "ONLINE" || ska === "STARTING"));
+  });
   const canTick = Boolean(App.online && !App.stopping);
   const refMs = canTick ? Date.now() : (App.usedSecondsSyncedAt || Date.now());
   const refSec = Math.floor(refMs / 1000);
+  const syncDelta = App.usedSecondsSyncedAt > 0 ? Math.max(0, Math.floor((refMs - App.usedSecondsSyncedAt) / 1000)) : 0;
   const slotMaxOnline = onlineSlots.reduce((mx, s) => {
-    const dur = Math.max(0, refSec - Number(s.online_since || 0));
+    const since = Number(s.online_since || s.keepalive?.started_at || 0);
+    const dur = Math.max(0, refSec - since);
     return dur > mx ? dur : mx;
   }, 0);
 
+  let keepaliveLive = 0;
+  if (canTick && hasManaged && (kaActive || Boolean(App.publicHealth?.ok))) {
+    const kaStarted = Number(App.keepalive?.started_at || 0);
+    const kaElapsed = Number(App.keepalive?.elapsed_seconds || 0);
+    const fromStarted = kaStarted > 0 ? Math.max(0, refSec - kaStarted) : 0;
+    const fromElapsed = kaElapsed > 0 ? (kaElapsed + syncDelta) : 0;
+    keepaliveLive = Math.max(fromStarted, fromElapsed);
+    if (keepaliveLive === 0 && App.managedOnlineFallbackAt > 0) {
+      keepaliveLive = Math.max(0, Math.floor((refMs - App.managedOnlineFallbackAt) / 1000));
+    }
+  }
+
+  // 独立保活/接管态（无正式调度运行）：避免混入上一轮已收盘正式调度的历史 usedSeconds 造成覆盖或每 2.5s 回跳
+  if (!App.running && hasManaged && (kaActive || Boolean(App.publicHealth?.ok))) {
+    return Math.max(slotMaxOnline, keepaliveLive);
+  }
+
   const base = Math.max(0, Number(App.usedSeconds || 0));
+  const metaOnlineSince = Number(App.runtimeMeta?.online_since || 0);
+  // 仅当服务端真正在计费在线（online_since > 0 或公网/pos=5 已上线）时才本地递增，避免部署期（pos=2..4）每 2.5s 回跳
   const activelyCounting = Boolean(
-    canTick && (
+    canTick && App.running && !App.paused && (
+      metaOnlineSince > 0 ||
       onlineSlots.length > 0 ||
-      (App.running && !App.paused && (App.pos === 5 || Boolean(App.publicHealth?.ok) || (App.managedMachineNames && App.managedMachineNames.length > 0)))
+      App.pos === 5 ||
+      Boolean(App.publicHealth?.ok)
     )
   );
-  let live = base;
-  if (activelyCounting && App.usedSecondsSyncedAt > 0) {
-    live = base + Math.max(0, Math.floor((Date.now() - App.usedSecondsSyncedAt) / 1000));
-  }
-  return Math.max(live, slotMaxOnline);
+  const live = activelyCounting ? (base + syncDelta) : base;
+  return Math.max(live, slotMaxOnline, keepaliveLive);
 }
 
 function formatDuration(sec) {
@@ -7977,18 +8020,7 @@ function renderCloudInstances() {
       const itemKey = `inst:${isOrphan ? `ep:${ep}` : `sess:${sess}`}`;
 
       if (act === "view_ka") {
-        App.logSource = "keepalive";
-        App.logLevel = "all";
-        document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
-          p.classList.toggle("active", p.dataset.source === "keepalive" && p.dataset.level === "all");
-        });
-        const drawer = document.getElementById("logDrawer");
-        if (drawer && !drawer.classList.contains("open")) {
-          document.getElementById("btnToggleLogDrawer")?.click();
-        } else {
-          fetchLogs().catch(() => {});
-        }
-        document.getElementById("progressCard")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        openLogsWithFilter("keepalive", "all", { expand: false, scroll: true });
         return;
       }
 
@@ -8444,9 +8476,11 @@ function renderLogs() {
     ? App.localEvents.slice(App.clearedLocalCount)
     : App.localEvents;
 
+  const effLogSource = App.logDrawerOpen ? App.logSource : "all";
+  const effLogLevel = App.logDrawerOpen ? App.logLevel : "all";
   const filteredLocal = localPool.filter(item => {
-    if (App.logSource !== "all" && item.source !== App.logSource) return false;
-    if (App.logLevel === "error" && !["ERROR", "WARN", "STOP", "RETRY"].includes(item.tag)) return false;
+    if (effLogSource !== "all" && item.source !== effLogSource) return false;
+    if (effLogLevel === "error" && !["ERROR", "WARN", "STOP", "RETRY"].includes(item.tag)) return false;
     return true;
   });
 
@@ -8482,8 +8516,8 @@ function renderLogs() {
     App.logEtag || "",
     App.clearedActive ? 1 : 0,
     App.logRawMode ? 1 : 0,
-    App.logSource,
-    App.logLevel,
+    effLogSource,
+    effLogLevel,
     q,
     firstItem ? logItemSig(firstItem) : "",
     lastRawItem ? logItemSig(lastRawItem) : "",
@@ -8518,7 +8552,7 @@ function renderLogs() {
   if (metaBar && metaText) {
     const showTrunc = Boolean(App.logMeta?.truncated && !App.logFull);
     const showCleared = Boolean(App.clearedActive);
-    const showFilesInfo = Boolean(files.length && App.logSource !== "all");
+    const showFilesInfo = Boolean(files.length && effLogSource !== "all");
     if (showTrunc || showCleared || showFilesInfo) {
       const parts = [];
       if (files.length) parts.push(`数据源：${files.join("、")}`);
@@ -8605,10 +8639,12 @@ async function fetchLogs(limitOverride) {
   const effLimit = limitOverride !== undefined
     ? (limitOverride === 0 ? 5000 : limitOverride)
     : (App.logFull ? 5000 : (App.logLimit || 200));
+  const effSource = App.logDrawerOpen ? App.logSource : "all";
+  const effLevel = App.logDrawerOpen ? App.logLevel : "all";
   const params = new URLSearchParams({
     limit: String(effLimit),
-    source: App.logSource,
-    level: App.logLevel,
+    source: effSource,
+    level: effLevel,
   });
   if (effFull) params.set("full", "1");
   if (App.logRawMode) params.set("raw", "1");
@@ -8637,6 +8673,117 @@ async function fetchLogs(limitOverride) {
     files: Array.isArray(data.files) ? data.files : [],
   };
   renderLogs();
+}
+
+function scrollCardIntoSafeView(cardId) {
+  const card = document.getElementById(cardId);
+  if (!card) return;
+  const dock = document.getElementById("stickyDock");
+  const topbar = document.querySelector("header.topbar");
+  let offset = 16;
+  if (dock && getComputedStyle(dock).position === "sticky") {
+    offset = Math.ceil(dock.getBoundingClientRect().height) + 12;
+    document.documentElement.style.setProperty("--sticky-dock-h", `${offset}px`);
+  } else if (topbar && getComputedStyle(topbar).position === "sticky") {
+    offset = Math.ceil(topbar.getBoundingClientRect().height) + 12;
+    document.documentElement.style.setProperty("--sticky-dock-h", `${offset}px`);
+  }
+  card.style.scrollMarginTop = `${offset}px`;
+  const targetTop = Math.max(0, window.scrollY + card.getBoundingClientRect().top - offset);
+  window.scrollTo({ top: targetTop, behavior: "smooth" });
+}
+
+function setActiveLogFilter(source = "all", level = "all") {
+  App.logSource = source || "all";
+  App.logLevel = level || "all";
+  document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
+    p.classList.toggle("active", p.dataset.source === App.logSource && p.dataset.level === App.logLevel);
+  });
+}
+
+function resolveDefaultLogFilterForCurrentState() {
+  const hasManaged = hasManagedMachineForOrb();
+  const kaActive = isKeepaliveRunningForOrb();
+  const kaStatus = String(App.keepalive?.status || "").toUpperCase();
+  const cl = App.cluster || {};
+  const acqCount = Number(cl.acquiring_count || 0);
+  const depCount = Number(cl.deploying_count || 0);
+  const onCount = Number(cl.online_count || 0);
+  if (App.stopping || App.paused || App.schedulerStatus === "stopping" || App.schedulerStatus === "stop_pending") {
+    return { source: "window", level: "all" };
+  }
+  if (isDeployingWithMachineForOrb() || depCount > 0 || (App.running && !App.paused && App.pos >= 2 && App.pos <= 4 && !kaActive)) {
+    return { source: "deploy", level: "all" };
+  }
+  if (App.acquiring || acqCount > 0 || (App.running && !App.paused && App.pos === 1 && !hasManaged)) {
+    return { source: "acquire", level: "all" };
+  }
+  if (hasManaged && (kaActive || isDeployedOnlineForOrb() || App.pos === 5 || onCount > 0)) {
+    return { source: "keepalive", level: "all" };
+  }
+  if (hasManaged && kaStatus === "GONE") {
+    return { source: "all", level: "error" };
+  }
+  if (App.acquireAlert?.circuit_open) {
+    return { source: "all", level: "error" };
+  }
+  if (hasManaged || App.hasOrphan || App.running) {
+    return { source: "window", level: "all" };
+  }
+  return { source: "all", level: "all" };
+}
+
+function setLogExpanded(expanded, opts = {}) {
+  const wasDrawerOpen = Boolean(App.logDrawerOpen);
+  App.logExpanded = Boolean(expanded);
+  document.body.classList.toggle("log-expanded", App.logExpanded);
+  const btnExp = document.getElementById("btnExpandLog");
+  if (btnExp) {
+    btnExp.textContent = App.logExpanded ? "⤡ 缩小日志" : "⤢ 放大日志";
+    btnExp.classList.toggle("btn-primary", App.logExpanded);
+    btnExp.setAttribute("aria-pressed", String(App.logExpanded));
+  }
+  if (App.logExpanded) {
+    if (!wasDrawerOpen && !opts.preserveFilter) {
+      const def = resolveDefaultLogFilterForCurrentState();
+      setActiveLogFilter(def.source, def.level);
+    }
+    App.logDrawerOpen = true;
+    document.getElementById("logDrawer").classList.add("open");
+    document.getElementById("btnToggleLogDrawer").textContent = "收起详细日志 ▴";
+    fetchLogs().catch(() => {});
+    requestAnimationFrame(() => scrollCardIntoSafeView("progressCard"));
+  }
+}
+
+function toggleLogDrawer(forceOpen, opts = {}) {
+  const wasOpen = Boolean(App.logDrawerOpen);
+  App.logDrawerOpen = typeof forceOpen === "boolean" ? forceOpen : !App.logDrawerOpen;
+  if (!App.logDrawerOpen && App.logExpanded) {
+    setLogExpanded(false);
+  }
+  if (App.logDrawerOpen && !wasOpen && !opts.preserveFilter) {
+    const def = resolveDefaultLogFilterForCurrentState();
+    setActiveLogFilter(def.source, def.level);
+  }
+  document.getElementById("logDrawer").classList.toggle("open", App.logDrawerOpen);
+  document.getElementById("btnToggleLogDrawer").textContent = App.logDrawerOpen ? "收起详细日志 ▴" : "展开详细日志 ▾";
+  if (App.logDrawerOpen) {
+    fetchLogs().catch(() => {});
+  } else if (wasOpen && (App.logSource !== "all" || App.logLevel !== "all")) {
+    // 收起抽屉时立即恢复底部全源最新单行预览，避免停留在空白/局部筛选结果
+    fetchLogs(50).catch(() => {});
+  }
+}
+
+function openLogsWithFilter(source = "all", level = "all", opts = {}) {
+  setActiveLogFilter(source, level);
+  if (opts.expand) {
+    setLogExpanded(true, { preserveFilter: true });
+  } else {
+    toggleLogDrawer(true, { preserveFilter: true });
+    if (opts.scroll) requestAnimationFrame(() => scrollCardIntoSafeView("progressCard"));
+  }
 }
 
 async function syncStatus() {
@@ -8714,6 +8861,11 @@ async function syncStatus() {
     App.authHealth = s.auth_health || null;
     App.preflight = s.preflight || null;
     App.keepalive = s.keepalive || null;
+    if (hasManagedMachineForOrb() && (isKeepaliveRunningForOrb() || Boolean(App.publicHealth?.ok))) {
+      if (!App.managedOnlineFallbackAt) App.managedOnlineFallbackAt = Date.now();
+    } else {
+      App.managedOnlineFallbackAt = 0;
+    }
     App.autoStart = s.auto_start || null;
     App.acquireMetrics = s.acquire_metrics || null;
     App.acquireAlert = s.acquire_alert || null;
@@ -9599,12 +9751,12 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   const openFullKeepaliveLogs = () => {
     closeStatusOrb(true);
-    App.logSource = "keepalive";
-    App.logLevel = "all";
-    document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
-      p.classList.toggle("active", p.dataset.source === "keepalive" && p.dataset.level === "all");
-    });
-    setLogExpanded(true);
+    openLogsWithFilter("keepalive", "all", { expand: true, scroll: true });
+  };
+  const openCurrentStateFullLogs = () => {
+    closeStatusOrb(true);
+    const def = resolveDefaultLogFilterForCurrentState();
+    openLogsWithFilter(def.source, def.level, { expand: true, scroll: true });
   };
   document.getElementById("islandBar").addEventListener("click", ev => {
     if (ev.target.closest("button, .island-bar-right")) return;
@@ -9622,12 +9774,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (isDeployingWithMachineForOrb()) {
       closeStatusOrb(true);
-      App.logSource = "deploy";
-      App.logLevel = "all";
-      document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
-        p.classList.toggle("active", p.dataset.source === "deploy" && p.dataset.level === "all");
-      });
-      setLogExpanded(true);
+      openLogsWithFilter("deploy", "all", { expand: true, scroll: true });
       return;
     }
     const kaOk = isOrbKeepaliveHealthy();
@@ -9640,7 +9787,7 @@ document.addEventListener("DOMContentLoaded", () => {
     openModal("selftestModal");
   };
   document.getElementById("btnOrbKeepaliveLog").onclick = openFullKeepaliveLogs;
-  document.getElementById("btnOrbKaOpenFull").onclick = openFullKeepaliveLogs;
+  document.getElementById("btnOrbKaOpenFull").onclick = openCurrentStateFullLogs;
   document.getElementById("btnOrbRemoteGpu").onclick = () => {
     closeStatusOrb(true);
     App.remoteKind = "gpu";
@@ -10328,59 +10475,11 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   // 日志抽屉、放大/缩小（放大时隐藏“选择想运行的模型”区）与进度轨联动
-  const scrollCardIntoSafeView = (cardId) => {
-    const card = document.getElementById(cardId);
-    if (!card) return;
-    const dock = document.getElementById("stickyDock");
-    const topbar = document.querySelector("header.topbar");
-    let offset = 16;
-    if (dock && getComputedStyle(dock).position === "sticky") {
-      offset = Math.ceil(dock.getBoundingClientRect().height) + 12;
-      document.documentElement.style.setProperty("--sticky-dock-h", `${offset}px`);
-    } else if (topbar && getComputedStyle(topbar).position === "sticky") {
-      offset = Math.ceil(topbar.getBoundingClientRect().height) + 12;
-      document.documentElement.style.setProperty("--sticky-dock-h", `${offset}px`);
-    }
-    card.style.scrollMarginTop = `${offset}px`;
-    const targetTop = Math.max(0, window.scrollY + card.getBoundingClientRect().top - offset);
-    window.scrollTo({ top: targetTop, behavior: "smooth" });
-  };
-  const setLogExpanded = expanded => {
-    App.logExpanded = Boolean(expanded);
-    document.body.classList.toggle("log-expanded", App.logExpanded);
-    const btnExp = document.getElementById("btnExpandLog");
-    if (btnExp) {
-      btnExp.textContent = App.logExpanded ? "⤡ 缩小日志" : "⤢ 放大日志";
-      btnExp.classList.toggle("btn-primary", App.logExpanded);
-      btnExp.setAttribute("aria-pressed", String(App.logExpanded));
-    }
-    if (App.logExpanded) {
-      App.logDrawerOpen = true;
-      document.getElementById("logDrawer").classList.add("open");
-      document.getElementById("btnToggleLogDrawer").textContent = "收起详细日志 ▴";
-      fetchLogs().catch(() => {});
-      requestAnimationFrame(() => scrollCardIntoSafeView("progressCard"));
-    }
-  };
-  const toggleLogDrawer = forceOpen => {
-    App.logDrawerOpen = typeof forceOpen === "boolean" ? forceOpen : !App.logDrawerOpen;
-    if (!App.logDrawerOpen && App.logExpanded) {
-      setLogExpanded(false);
-    }
-    document.getElementById("logDrawer").classList.toggle("open", App.logDrawerOpen);
-    document.getElementById("btnToggleLogDrawer").textContent = App.logDrawerOpen ? "收起详细日志 ▴" : "展开详细日志 ▾";
-    if (App.logDrawerOpen) fetchLogs().catch(() => {});
-  };
   document.getElementById("btnToggleLogDrawer").onclick = () => toggleLogDrawer();
   document.getElementById("btnExpandLog").onclick = () => setLogExpanded(!App.logExpanded);
   document.getElementById("logExpandedChip").onclick = () => setLogExpanded(false);
   document.getElementById("btnMilestoneFocusLog").onclick = () => {
-    App.logSource = "deploy";
-    App.logLevel = "all";
-    document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
-      p.classList.toggle("active", p.dataset.source === "deploy" && p.dataset.level === "all");
-    });
-    setLogExpanded(true);
+    openLogsWithFilter("deploy", "all", { expand: true, scroll: true });
   };
   document.querySelectorAll("#stepsInline .rail-step").forEach(tile => {
     tile.onclick = () => {
@@ -10388,20 +10487,12 @@ document.addEventListener("DOMContentLoaded", () => {
         refreshAllEnv(document.getElementById("btnEnvRefreshAll"));
         return;
       }
-      App.logSource = tile.dataset.logSrc || "all";
-      App.logLevel = "all";
-      document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
-        p.classList.toggle("active", p.dataset.source === App.logSource && p.dataset.level === "all");
-      });
-      toggleLogDrawer(true);
-      requestAnimationFrame(() => scrollCardIntoSafeView("progressCard"));
+      openLogsWithFilter(tile.dataset.logSrc || "all", "all", { expand: false, scroll: true });
     };
   });
   document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
     p.onclick = () => {
-      App.logSource = p.dataset.source;
-      App.logLevel = p.dataset.level;
-      document.querySelectorAll("#logFilterPills .filter-pill").forEach(x => x.classList.toggle("active", x === p));
+      setActiveLogFilter(p.dataset.source, p.dataset.level);
       fetchLogs().catch(() => {});
     };
   });
@@ -10582,13 +10673,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
   document.getElementById("heroKeepalivePill").onclick = () => {
-    App.logSource = "keepalive";
-    App.logLevel = "all";
-    document.querySelectorAll("#logFilterPills .filter-pill").forEach(p => {
-      p.classList.toggle("active", p.dataset.source === "keepalive" && p.dataset.level === "all");
-    });
-    toggleLogDrawer(true);
-    requestAnimationFrame(() => scrollCardIntoSafeView("progressCard"));
+    openLogsWithFilter("keepalive", "all", { expand: false, scroll: true });
   };
   document.getElementById("autoStartPill").onclick = () => {
     fillSettingsModal();
