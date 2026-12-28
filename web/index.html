@@ -3331,18 +3331,18 @@ body.config-drawer-open {
 /* ===== 在线版本提示与远程更新 ===== */
 .version-pill-btn {
   cursor: pointer;
-  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
-  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
-  font-family: var(--mono);
+  border: 1px solid var(--accent-border);
+  transition: transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+  font-family: var(--font-mono);
 }
 .version-pill-btn:hover {
   transform: translateY(-1px);
   border-color: var(--accent);
 }
 .version-pill-btn.has-update {
-  background: color-mix(in srgb, var(--ok) 16%, transparent);
-  color: var(--ok-text, var(--ok));
-  border-color: color-mix(in srgb, var(--ok) 48%, transparent);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  border-color: var(--ok-border);
 }
 .version-pill-btn .upd-dot {
   display: inline-block;
@@ -3351,7 +3351,7 @@ body.config-drawer-open {
   border-radius: 999px;
   background: var(--ok);
   margin-right: 4px;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 24%, transparent);
+  box-shadow: 0 0 0 3px var(--ok-bg);
 }
 .update-banner {
   display: none;
@@ -3360,9 +3360,9 @@ body.config-drawer-open {
   gap: 12px;
   margin-top: 8px;
   padding: 10px 14px;
-  border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--border));
-  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
+  border-radius: var(--radius-md);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-bg);
   color: var(--fg);
 }
 .update-banner.show {
@@ -3373,81 +3373,149 @@ body.config-drawer-open {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-  margin-bottom: 12px;
 }
 .update-meta-card {
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--panel-2, var(--bg));
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.update-meta-card.is-latest {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+.update-meta-card.is-has-update {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
 }
 .update-meta-label {
   font-size: 11px;
-  color: var(--dim);
-  margin-bottom: 4px;
+  font-weight: 600;
+  color: var(--muted);
 }
 .update-meta-val {
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 750;
   color: var(--fg);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
 }
-.update-notes-box {
-  max-height: 190px;
-  overflow: auto;
-  padding: 10px 12px;
+.update-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 2px;
+}
+.update-notes-wrap {
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--panel-2, var(--bg));
-  font-size: 12px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--muted);
-  margin: 10px 0;
+  background: var(--surface-subtle);
+  overflow: hidden;
 }
+.update-notes-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--surface);
+}
+.update-notes-box {
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 10px 13px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--muted);
+  word-break: break-word;
+}
+.update-notes-box h4 {
+  font-size: 12.5px;
+  font-weight: 750;
+  color: var(--fg);
+  margin: 8px 0 4px;
+}
+.update-notes-box h4:first-child { margin-top: 0; }
+.update-notes-box ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.update-notes-box ul:last-child { margin-bottom: 0; }
+.update-notes-box li { color: var(--muted); }
+.update-notes-box strong { color: var(--fg); font-weight: 700; }
+.update-notes-box code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+.update-notes-box p { margin: 4px 0; }
+.update-notes-box p:first-child { margin-top: 0; }
+.update-notes-box p:last-child { margin-bottom: 0; }
 .update-progress-box {
   display: none;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
-  background: color-mix(in srgb, var(--accent) 9%, var(--panel));
-  font-size: 12.5px;
-  color: var(--fg);
-  margin: 10px 0;
-  line-height: 1.5;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
+  font-size: 12px;
+  color: var(--accent-text);
+  line-height: 1.55;
 }
 .update-progress-box.show { display: block; }
 .update-progress-box.err {
-  border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
-  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
 }
 .update-progress-box.ok {
-  border-color: color-mix(in srgb, var(--ok) 48%, var(--border));
-  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
 }
 .update-cmd-row {
   display: none;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px dashed var(--border);
-  background: var(--panel-2, var(--bg));
-  margin-top: 8px;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-subtle);
   font-size: 12px;
+  color: var(--fg);
 }
 .update-cmd-row.show { display: flex; flex-wrap: wrap; }
 .update-auto-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
+  gap: 14px;
+  padding: 11px 13px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--panel-2, var(--bg));
-  margin-top: 10px;
+  background: var(--surface-subtle);
+}
+@media (max-width: 540px) {
+  .update-meta-grid { grid-template-columns: 1fr; }
 }
 
 /* ===== 悬浮灵动岛自由拖动 + 自动展开倒计时 ===== */
@@ -3765,7 +3833,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.2</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.3</button>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
         </div>
@@ -5193,9 +5261,9 @@ body.config-drawer-open {
 
   <!-- 在线版本检测与远程热更新弹窗 -->
   <div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
-    <div class="modal-panel" style="max-width:560px;">
-      <div class="modal-head">
-        <div>
+    <div class="modal-dialog" style="max-width:580px;">
+      <div class="modal-header">
+        <div style="min-width:0;">
           <div class="modal-title" id="updateModalTitle">版本检查与在线远程更新</div>
           <div style="font-size:12px; color:var(--muted); margin-top:2px;" id="updateModalSub">检查 GitHub 官方发布版本，支持自动备份、语法预检与不释放 GPU 的原地热重启</div>
         </div>
@@ -5205,17 +5273,17 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.2.2</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.2.3</div>
           </div>
-          <div class="update-meta-card">
+          <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
             <div class="update-meta-val mono" id="updateLatestVer">检查中…</div>
           </div>
         </div>
 
-        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:12px; color:var(--muted);">
+        <div class="update-meta-bar">
           <span id="updateMetaExtra">仓库：panda-z519/colab-gpu-console</span>
-          <a id="updateReleaseLink" href="https://github.com/panda-z519/colab-gpu-console/releases" target="_blank" rel="noopener noreferrer" style="color:var(--accent); text-decoration:none;">查看 GitHub Releases ↗</a>
+          <a id="updateReleaseLink" href="https://github.com/panda-z519/colab-gpu-console/releases" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:600; text-decoration:none;">查看 GitHub Releases ↗</a>
         </div>
 
         <div class="update-progress-box" id="updateProgressBox"></div>
@@ -5225,20 +5293,26 @@ body.config-drawer-open {
           <button type="button" class="btn btn-sm" id="btnCopyUpdateCmd">复制命令</button>
         </div>
 
-        <div class="update-notes-box" id="updateNotesBox">暂无更新说明</div>
+        <div class="update-notes-wrap">
+          <div class="update-notes-head">
+            <span>发布说明</span>
+            <span class="mono" id="updateNotesTag" style="font-weight:600;">-</span>
+          </div>
+          <div class="update-notes-box" id="updateNotesBox">暂无更新说明</div>
+        </div>
 
         <div class="update-auto-row">
           <div style="min-width:0;">
-            <div style="font-size:13px; font-weight:600; color:var(--fg);">发现兼容新版本时自动远程热更新</div>
+            <div style="font-size:13px; font-weight:700; color:var(--fg);">发现兼容新版本时自动远程热更新</div>
             <div style="font-size:11.5px; color:var(--muted); margin-top:2px; line-height:1.45;">仅在无抢卡/部署任务且 Python 依赖无变更时自动触发，更新过程保留运行中 GPU 实例并在失败时自动回滚。</div>
           </div>
-          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; flex-shrink:0; font-size:12px;">
-            <input type="checkbox" id="cfgAutoUpdateToggle">
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; flex-shrink:0; font-size:12px; font-weight:650; color:var(--fg);">
+            <input type="checkbox" id="cfgAutoUpdateToggle" style="width:16px; height:16px; accent-color:var(--accent);">
             <span id="cfgAutoUpdateLabel">关闭</span>
           </label>
         </div>
       </div>
-      <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+      <div class="modal-footer" style="justify-content:space-between;">
         <button type="button" class="btn btn-sm" id="btnCheckUpdateNow">🔄 立即检查更新</button>
         <div style="display:flex; gap:8px;">
           <button type="button" class="btn btn-sm btn-ghost" data-close-modal="updateModal">关闭</button>
@@ -5332,7 +5406,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.2.2",
+  version: "6.2.3",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -12097,6 +12171,44 @@ document.addEventListener("DOMContentLoaded", () => {
     try { localStorage.setItem(UPDATE_DISMISS_KEY, String(ver || "")); } catch (_) {}
   }
 
+  function formatReleaseNotesHtml(raw) {
+    const text = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!text) return "";
+    const formatInline = s => escapeHtml(s)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    const lines = text.split("\n");
+    const out = [];
+    let inList = false;
+    const closeList = () => { if (inList) { out.push("</ul>"); inList = false; } };
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) { closeList(); continue; }
+      const hMatch = line.match(/^#{1,4}\s+(.+)$/);
+      if (hMatch) {
+        closeList();
+        out.push(`<h4>${formatInline(hMatch[1])}</h4>`);
+        continue;
+      }
+      const liMatch = line.match(/^[-*•]\s+(.+)$/);
+      if (liMatch) {
+        if (!inList) { out.push("<ul>"); inList = true; }
+        out.push(`<li>${formatInline(liMatch[1])}</li>`);
+        continue;
+      }
+      const bqMatch = line.match(/^>\s*(.+)$/);
+      if (bqMatch) {
+        closeList();
+        out.push(`<p style="color:var(--accent-text);">${formatInline(bqMatch[1])}</p>`);
+        continue;
+      }
+      closeList();
+      out.push(`<p>${formatInline(line)}</p>`);
+    }
+    closeList();
+    return out.join("");
+  }
+
   window.renderUpdateUI = function renderUpdateUI() {
     const info = App.updateInfo || {};
     const curVer = String(info.current_version || App.version || "6.2.0");
@@ -12135,10 +12247,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const curEl = document.getElementById("updateCurVer");
+    const latestCard = document.getElementById("updateLatestCard");
     const latestEl = document.getElementById("updateLatestVer");
     const extraEl = document.getElementById("updateMetaExtra");
     const linkEl = document.getElementById("updateReleaseLink");
     const notesEl = document.getElementById("updateNotesBox");
+    const notesTag = document.getElementById("updateNotesTag");
     const progEl = document.getElementById("updateProgressBox");
     const cmdRow = document.getElementById("updateCmdRow");
     const cmdText = document.getElementById("updateCmdText");
@@ -12147,9 +12261,17 @@ document.addEventListener("DOMContentLoaded", () => {
     const autoLabel = document.getElementById("cfgAutoUpdateLabel");
 
     if (curEl) curEl.textContent = `v${curVer}`;
+    if (latestCard) {
+      latestCard.classList.toggle("is-latest", Boolean(latestVer && !hasUpdate));
+      latestCard.classList.toggle("is-has-update", hasUpdate);
+    }
     if (latestEl) {
       if (info.enabled === false) latestEl.textContent = "已禁用检查";
-      else if (latestVer) latestEl.textContent = hasUpdate ? `v${latestVer}（可更新）` : `v${latestVer}（已是最新）`;
+      else if (latestVer) {
+        latestEl.innerHTML = hasUpdate
+          ? `v${escapeHtml(latestVer)} <span class="pill accent">可更新</span>`
+          : `v${escapeHtml(latestVer)} <span class="pill ok">已是最新</span>`;
+      }
       else if (info.error) latestEl.textContent = "检查失败";
       else latestEl.textContent = "未检查";
     }
@@ -12161,8 +12283,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (linkEl && info.release_url && /^https:\/\/github\.com\//i.test(String(info.release_url))) {
       linkEl.href = String(info.release_url);
     }
+    if (notesTag) {
+      notesTag.textContent = latestVer ? `v${latestVer}` : `v${curVer}`;
+    }
     if (notesEl) {
-      if (info.release_notes) notesEl.textContent = info.release_notes;
+      if (info.release_notes) notesEl.innerHTML = formatReleaseNotesHtml(info.release_notes);
       else if (info.error) notesEl.textContent = info.error;
       else if (latestVer && !hasUpdate) notesEl.textContent = `当前已是最新正式版本 v${curVer}。`;
       else notesEl.textContent = "点击「立即检查更新」拉取 GitHub 最新发布日志。";
@@ -12187,7 +12312,7 @@ document.addEventListener("DOMContentLoaded", () => {
         msg = runtime.block_reason;
         cls += " show err";
       } else if (hasUpdate && runtime && runtime.is_docker) {
-        msg = "Docker 环境提示：容器内在线热更新会立即生效且不释放 GPU；若后续重建容器，建议同步在宿主机执行下方持久化升级命令。";
+        msg = "Docker 环境提示：点击右下角可立即原地热更新（不释放 GPU）；如需重建镜像持久化，可使用下方命令。";
         cls += " show";
       }
       progEl.className = cls;
@@ -12196,7 +12321,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (cmdRow && cmdText) {
       const cmd = apply.upgrade_cmd || (runtime && runtime.upgrade_cmd) || "";
-      const showCmd = Boolean(cmd && (apply.requires_rebuild || (runtime && (runtime.is_docker || !runtime.can_hot_update))));
+      const showCmd = Boolean(cmd && (apply.requires_rebuild || (hasUpdate && runtime && (runtime.is_docker || !runtime.can_hot_update))));
       cmdRow.classList.toggle("show", showCmd);
       if (cmd) cmdText.textContent = cmd;
     }

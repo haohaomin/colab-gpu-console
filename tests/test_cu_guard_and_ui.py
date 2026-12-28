@@ -283,6 +283,17 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
         self.assertIn("限耗 10 CU", res["stopTxt"])
         self.assertIn("保底 5 CU", res["stopTxt"])
 
+    def test_update_modal_uses_valid_tokens_and_dialog_structure(self):
+        """防回归守卫：版本更新弹窗必须使用统一 modal-dialog/modal-header 类与项目设计令牌，禁止未定义 --panel。"""
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('class="modal-panel"', html)
+        self.assertNotIn('class="modal-head"', html)
+        self.assertNotIn("var(--panel)", html)
+        self.assertNotIn("var(--panel-2", html)
+        self.assertNotIn("var(--mono)", html)
+        self.assertIn('id="updateModal"', html)
+        self.assertIn("function formatReleaseNotesHtml", html)
+
 
 _FRONTEND_SANDBOX_JS = r"""
 const fs = require("fs");

@@ -44,7 +44,7 @@ import gateway  # noqa: E402
 import model_catalog  # noqa: E402
 import updater  # noqa: E402
 
-APP_VERSION = "6.2.2"
+APP_VERSION = "6.2.3"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
