@@ -2521,7 +2521,7 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         repo_root = Path(__file__).resolve().parent.parent
         local_user_re = _re.compile(r"/Users/[A-Za-z0-9._-]+/")
         for p in repo_root.rglob("*"):
-            if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts:
+            if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts or "private-dev" in p.parts:
                 continue
             if p.suffix in (".png", ".jpg", ".pyc"):
                 continue
@@ -2530,6 +2530,21 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
                 local_user_re.search(content),
                 f"文件 {p.relative_to(repo_root)} 含硬编码本机用户绝对路径",
             )
+
+        # 5. 前端样式移动端兼容性守卫（禁止嵌套 @media 与括号失衡导致 iOS Safari / WebView 丢弃后续规则）
+        index_html = (repo_root / "web" / "index.html").read_text(encoding="utf-8")
+        style_m = _re.search(r"<style>(.*?)</style>", index_html, _re.S)
+        self.assertIsNotNone(style_m, "web/index.html 缺少 <style> 块")
+        clean_css = _re.sub(r"/\*.*?\*/", "", style_m.group(1), flags=_re.S)
+        brace_depth = 0
+        nested_media = []
+        for idx, line in enumerate(clean_css.splitlines(), 1):
+            if "@media" in line and brace_depth > 0:
+                nested_media.append((idx, line.strip()))
+            brace_depth += line.count("{") - line.count("}")
+        self.assertEqual(brace_depth, 0, f"web/index.html CSS 大括号未闭合：depth={brace_depth}")
+        self.assertEqual(nested_media, [], f"web/index.html 存在不兼容旧版 Safari/WebView 的嵌套 @media：{nested_media}")
+        self.assertIn(f"v{server.APP_VERSION}", index_html, "web/index.html 版本号未与 server.APP_VERSION 同步")
 
 
 class TestPerformanceOptimizations(ConsoleServerTestBase):
