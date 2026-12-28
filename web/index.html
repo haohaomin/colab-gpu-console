@@ -3814,6 +3814,16 @@ body.config-drawer-open {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 9px;
 }
+.btn-github-link {
+  text-decoration: none;
+  padding: 4px 8px;
+}
+.btn-github-link svg {
+  width: 15px;
+  height: 15px;
+  fill: currentColor;
+  flex-shrink: 0;
+}
 @media (max-width: 640px) {
   #settingsModal .modal-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px 10px; }
   .settings-live-strip { grid-template-columns: 1fr; gap: 6px; }
@@ -3833,7 +3843,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.3</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.4</button>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
         </div>
@@ -3862,6 +3872,10 @@ body.config-drawer-open {
           <span class="dirty-dot" id="settingsDirtyDot"></span>
         </button>
 
+        <a class="btn btn-sm btn-github-link" id="btnTopGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" title="打开 GitHub 开源仓库（查看源码、文档或点 Star）" aria-label="GitHub 开源仓库">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.18-.02-2.14-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11.04 11.04 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+        </a>
+
         <!-- 更多菜单：收纳主题、提示音、连通自检、远端日志，保持顶栏极简不折行 -->
         <div class="top-more-wrap" id="topMoreWrap">
           <button type="button" class="btn btn-sm" id="btnTopMore" aria-expanded="false" aria-haspopup="true" title="外观主题、提示音、连通自检与远端日志">⋯</button>
@@ -3886,6 +3900,7 @@ body.config-drawer-open {
             <button type="button" class="btn btn-sm" id="btnTopDiag" title="单次测试 Colab CPU/T4/G4 官方 API 连通性并自动释放">🩺 连通自检</button>
             <button type="button" class="btn btn-sm" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">📟 远端日志</button>
             <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" title="检查 GitHub 远程最新版本或一键在线热更新">🔄 检查更新</button>
+            <a class="btn btn-sm" id="btnMenuGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">⭐ GitHub 开源仓库 ↗</a>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuOrb">🏝️ 展开/收起灵动岛</button>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSettings">⚙ 高级设置</button>
           </div>
@@ -4718,6 +4733,22 @@ body.config-drawer-open {
           </div>
 
           <div class="settings-group-card">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">🔄 版本自动检测与在线热更新</div>
+                <div class="settings-group-sub">默认每 30 分钟按 ETag 304 零配额自动检测 GitHub 新版本，发现新版后顶栏版本号自动亮绿提示。</div>
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfgUpdateCheckInterval">自动检测新版本频率</label>
+              <select class="form-select" id="cfgUpdateCheckInterval">
+                <option value="900">每 15 分钟自动检测</option>
+                <option value="1800">每 30 分钟自动检测（推荐）</option>
+                <option value="3600">每 1 小时自动检测</option>
+                <option value="21600">每 6 小时自动检测</option>
+                <option value="0">仅手动点击检查</option>
+              </select>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="cfgSettingsAutoUpdate">
               <div>
@@ -5273,7 +5304,7 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.2.3</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.2.4</div>
           </div>
           <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
@@ -5283,7 +5314,10 @@ body.config-drawer-open {
 
         <div class="update-meta-bar">
           <span id="updateMetaExtra">仓库：panda-z519/colab-gpu-console</span>
-          <a id="updateReleaseLink" href="https://github.com/panda-z519/colab-gpu-console/releases" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:600; text-decoration:none;">查看 GitHub Releases ↗</a>
+          <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <a id="updateRepoLink" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:600; text-decoration:none;">GitHub 仓库 ↗</a>
+            <a id="updateReleaseLink" href="https://github.com/panda-z519/colab-gpu-console/releases" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:600; text-decoration:none;">Releases ↗</a>
+          </div>
         </div>
 
         <div class="update-progress-box" id="updateProgressBox"></div>
@@ -5406,7 +5440,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.2.3",
+  version: "6.2.4",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -5445,7 +5479,7 @@ const App = {
     keepaliveMode: "dual", keepaliveTorchEnabled: true, keepaliveTorchInterval: 300,
     stopMode: "at", stopDay: "today", stopHour: "20", stopMinute: "00", stopDuration: 120,
     maxConsumedCu: 0, minRemainingCu: 0,
-    browserNotify: false, webhookUrl: "", autoUpdate: false,
+    browserNotify: false, webhookUrl: "", autoUpdate: false, updateCheckIntervalSec: 1800,
   },
 
   // 主舞台草稿态（与已保存配置解耦，未运行时自动保存或一键开抢同步保存）
@@ -10425,6 +10459,17 @@ function fillSettingsModal() {
   document.getElementById("cfgWebhookUrl").value = p.webhookUrl || "";
   const autoUpdChk = document.getElementById("cfgSettingsAutoUpdate");
   if (autoUpdChk) autoUpdChk.checked = Boolean(p.autoUpdate);
+  const updIvSel = document.getElementById("cfgUpdateCheckInterval");
+  if (updIvSel) {
+    const ivStr = String(p.updateCheckIntervalSec ?? 1800);
+    if (![...updIvSel.options].some(o => o.value === ivStr)) {
+      const opt = document.createElement("option");
+      opt.value = ivStr;
+      opt.textContent = Number(ivStr) > 0 ? `每 ${Math.round(Number(ivStr) / 60)} 分钟自动检测` : "仅手动点击检查";
+      updIvSel.appendChild(opt);
+    }
+    updIvSel.value = ivStr;
+  }
   updateSettingsLiveCuStrip();
   updateSettingsCuPreview();
   toggleStopFields();
@@ -10476,6 +10521,12 @@ function collectSettingsModal() {
     browserNotify: document.getElementById("cfgBrowserNotify").checked,
     webhookUrl: document.getElementById("cfgWebhookUrl").value.trim(),
     autoUpdate: autoUpdEl ? Boolean(autoUpdEl.checked) : Boolean(App.policy?.autoUpdate),
+    updateCheckIntervalSec: (() => {
+      const el = document.getElementById("cfgUpdateCheckInterval");
+      if (!el) return Number(App.policy?.updateCheckIntervalSec ?? 1800);
+      const n = Number(el.value);
+      return Number.isFinite(n) && n >= 0 ? n : 1800;
+    })(),
   };
 }
 
@@ -12277,9 +12328,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (extraEl) {
       const envTag = runtime ? (runtime.is_docker ? "Docker 容器" : (runtime.is_git_repo ? "本机 Git 仓库" : "本机源码目录")) : "检测中";
-      const checkedPart = info.checked_at ? ` · 上次检查 ${info.checked_at}` : "";
-      extraEl.textContent = `仓库：${info.repo || "panda-z519/colab-gpu-console"} · 环境：${envTag}${checkedPart}`;
+      const ivSec = Number(info.check_interval_sec ?? App.policy?.updateCheckIntervalSec ?? 1800);
+      const ivTag = ivSec <= 0 ? "仅手动检查" : (ivSec >= 3600 ? `每 ${Math.round(ivSec / 3600)} 小时自动检测` : `每 ${Math.round(ivSec / 60)} 分钟自动检测`);
+      const checkedPart = info.checked_at ? ` · 上次 ${info.checked_at}` : "";
+      extraEl.textContent = `环境：${envTag} · ${ivTag}${checkedPart}`;
     }
+    const repoSafe = /^[A-Za-z0-9._-]{1,80}\/[A-Za-z0-9._-]{1,100}$/.test(String(info.repo || ""))
+      ? String(info.repo)
+      : "panda-z519/colab-gpu-console";
+    const repoUrl = `https://github.com/${repoSafe}`;
+    ["btnTopGithubRepo", "btnMenuGithubRepo", "updateRepoLink"].forEach(id => {
+      const a = document.getElementById(id);
+      if (a) a.href = repoUrl;
+    });
     if (linkEl && info.release_url && /^https:\/\/github\.com\//i.test(String(info.release_url))) {
       linkEl.href = String(info.release_url);
     }

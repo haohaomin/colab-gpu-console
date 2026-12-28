@@ -44,7 +44,7 @@ import gateway  # noqa: E402
 import model_catalog  # noqa: E402
 import updater  # noqa: E402
 
-APP_VERSION = "6.2.3"
+APP_VERSION = "6.2.4"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -593,6 +593,7 @@ DEFAULT_CONFIG = {
     "browserNotify": False,
     "webhookUrl": "",
     "autoUpdate": False,
+    "updateCheckIntervalSec": 1800,
 }
 
 
@@ -748,6 +749,13 @@ def normalize_config(raw):
         elif len(machines) == 1 and machines[0]["keepaliveOnly"]:
             selected_model = None
 
+    raw_upd_iv = src.get("updateCheckIntervalSec", DEFAULT_CONFIG["updateCheckIntervalSec"])
+    try:
+        upd_iv = int(float(raw_upd_iv))
+    except (TypeError, ValueError):
+        upd_iv = DEFAULT_CONFIG["updateCheckIntervalSec"]
+    upd_iv = 0 if upd_iv <= 0 else max(300, min(upd_iv, 7 * 86400))
+
     return {
         "mode": mode,
         "gpuPool": gpu_pool,
@@ -778,6 +786,7 @@ def normalize_config(raw):
         "browserNotify": bool(src.get("browserNotify", False)),
         "webhookUrl": webhook,
         "autoUpdate": bool(src.get("autoUpdate", False)),
+        "updateCheckIntervalSec": upd_iv,
     }
 
 
@@ -4279,20 +4288,41 @@ def get_update_manager():
         return _UPDATE_MANAGER
 
 
-def _update_check_daemon():
-    """后台非阻塞检查远端新版本；若用户开启自动更新则在安全空闲态自动热更新。"""
-    time.sleep(4.0)
-    while not _SERVER_REEXEC_REQUESTED.is_set():
+def _get_update_check_interval_sec(cfg=None):
+    """优先使用 console_config.json 中显式保存的 updateCheckIntervalSec；否则回退环境变量或默认 30 分钟。"""
+    explicit_set = False
+    if CONFIG_FILE.is_file():
         try:
-            auto_on = _is_auto_update_enabled()
-            mgr = get_update_manager()
-            if auto_on:
-                mgr.maybe_run_auto_update(auto_update_enabled=True)
-            else:
-                mgr.check_for_updates(force=False, auto_update_enabled=False)
+            raw_file = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw_file, dict) and "updateCheckIntervalSec" in raw_file:
+                explicit_set = True
         except Exception:
             pass
-        sleep_sec = max(300, min(updater.get_check_interval_sec(), 3600))
+    if explicit_set:
+        c = cfg if isinstance(cfg, dict) else load_config()
+        val = int(c.get("updateCheckIntervalSec", 1800))
+        return 0 if val <= 0 else max(300, min(val, 7 * 86400))
+    return updater.get_check_interval_sec()
+
+
+def _update_check_daemon():
+    """后台非阻塞检查远端新版本（默认每 30 分钟按 ETag 304 零配额检查）；若开启自动更新则在安全空闲态自动热更新。"""
+    time.sleep(4.0)
+    while not _SERVER_REEXEC_REQUESTED.is_set():
+        sleep_sec = 300
+        try:
+            cfg = load_config()
+            auto_on = _is_auto_update_enabled(cfg)
+            interval_sec = _get_update_check_interval_sec(cfg)
+            mgr = get_update_manager()
+            if interval_sec > 0:
+                if auto_on:
+                    mgr.maybe_run_auto_update(auto_update_enabled=True, interval_sec=interval_sec)
+                else:
+                    mgr.check_for_updates(force=False, auto_update_enabled=False, interval_sec=interval_sec)
+            sleep_sec = max(60, min(interval_sec if interval_sec > 0 else 300, 600))
+        except Exception:
+            pass
         for _ in range(int(sleep_sec // 5)):
             if _SERVER_REEXEC_REQUESTED.is_set():
                 return
@@ -6829,9 +6859,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/update/status":
             qs = urllib.parse.parse_qs(url.query)
             force = str((qs.get("force") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            cfg = load_config()
             snap = get_update_manager().check_for_updates(
                 force=force,
-                auto_update_enabled=_is_auto_update_enabled(),
+                auto_update_enabled=_is_auto_update_enabled(cfg),
+                interval_sec=_get_update_check_interval_sec(cfg),
             )
             self.send_json({"ok": True, "update": snap})
             return
@@ -8266,6 +8298,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "update": get_update_manager().get_snapshot(
                 auto_update_enabled=_is_auto_update_enabled(cfg),
                 include_runtime=False,
+                check_interval_sec=_get_update_check_interval_sec(cfg),
             ),
             "timestamp": datetime.now().strftime("%H:%M:%S"),
         })

@@ -30,7 +30,7 @@ DEFAULT_UPDATE_REPO = "panda-z519/colab-gpu-console"
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}/[A-Za-z0-9._-]{1,100}$")
 SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 
-DEFAULT_CHECK_INTERVAL_SEC = 6 * 3600
+DEFAULT_CHECK_INTERVAL_SEC = 1800
 AUTO_UPDATE_FAIL_COOLDOWN_SEC = 6 * 3600
 FORCE_CHECK_COOLDOWN_SEC = 10.0
 MAX_TARBALL_BYTES = 32 * 1024 * 1024
@@ -314,6 +314,36 @@ def _http_get_json(url, user_agent, timeout=10.0):
         return json.loads(raw.decode("utf-8", errors="replace"))
 
 
+_ORIG_HTTP_GET_JSON = _http_get_json
+
+
+def _http_get_json_with_etag(url, user_agent, timeout=10.0, etag=""):
+    """带 If-None-Match ETag 条件请求的 GitHub JSON 拉取（304 不消耗 GitHub API 限额）。"""
+    if _http_get_json is not _ORIG_HTTP_GET_JSON:
+        return _http_get_json(url, user_agent, timeout=timeout), "", False
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": user_agent,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if etag:
+        headers["If-None-Match"] = str(etag)
+    gh_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+    req = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            resp_etag = str(resp.headers.get("ETag") or "").strip()
+            raw = resp.read(2 * 1024 * 1024)
+            return json.loads(raw.decode("utf-8", errors="replace")), resp_etag, False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return None, str(etag or ""), True
+        raise
+
+
 def _download_tarball(url, repo, user_agent, dest_path, timeout=45.0, max_bytes=MAX_TARBALL_BYTES):
     if not is_trusted_download_url(url, repo):
         raise ValueError("拒绝从非信任来源下载更新包")
@@ -530,6 +560,8 @@ class UpdateManager:
         self._last_force_monotonic = 0.0
         self._last_failed_auto_version = ""
         self._last_failed_auto_monotonic = 0.0
+        self._last_etag = ""
+        self._last_etag_repo = ""
         self._state_file = self.private_dir / "update-state.json"
 
         self._cache = {
@@ -594,11 +626,13 @@ class UpdateManager:
         except OSError:
             pass
 
-    def _fetch_latest_release(self, repo):
+    def _fetch_latest_release(self, repo, cached_etag=""):
         ua = f"colab-gpu-console/{self.current_version}"
         rel_url = f"https://api.github.com/repos/{repo}/releases/latest"
         try:
-            data = _http_get_json(rel_url, ua, timeout=10.0)
+            data, resp_etag, not_modified = _http_get_json_with_etag(rel_url, ua, timeout=10.0, etag=cached_etag)
+            if not_modified:
+                return {"not_modified": True, "_etag": resp_etag or cached_etag}
             tag = str(data.get("tag_name") or "").strip()
             if tag and parse_semver(tag):
                 tarball = str(data.get("tarball_url") or "").strip()
@@ -612,6 +646,7 @@ class UpdateManager:
                     "release_url": sanitize_release_url(data.get("html_url"), repo, tag),
                     "tarball_url": tarball,
                     "published_at": str(data.get("published_at") or "").strip(),
+                    "_etag": resp_etag,
                 }
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
@@ -637,6 +672,7 @@ class UpdateManager:
                 "release_url": sanitize_release_url("", repo),
                 "tarball_url": "",
                 "published_at": "",
+                "_etag": "",
             }
         tag = str(best.get("name") or "").strip()
         tarball = str(best.get("tarball_url") or f"https://api.github.com/repos/{repo}/tarball/{urllib.parse.quote(tag)}").strip()
@@ -648,9 +684,10 @@ class UpdateManager:
             "release_url": sanitize_release_url("", repo, tag),
             "tarball_url": tarball,
             "published_at": "",
+            "_etag": "",
         }
 
-    def get_snapshot(self, auto_update_enabled=False, include_runtime=True):
+    def get_snapshot(self, auto_update_enabled=False, include_runtime=True, check_interval_sec=None):
         """零网络阻塞读取当前缓存的版本与更新进度摘要。"""
         with self._lock:
             cache_copy = dict(self._cache)
@@ -660,37 +697,50 @@ class UpdateManager:
         cache_copy["repo"] = get_update_repo()
         cache_copy["current_version"] = self.current_version
         cache_copy["auto_update_enabled"] = bool(auto_update_enabled)
+        cache_copy["check_interval_sec"] = (
+            int(check_interval_sec) if check_interval_sec is not None else get_check_interval_sec()
+        )
         cache_copy["apply_state"] = apply_copy
         if include_runtime:
             cache_copy["runtime"] = detect_runtime_environment(self.root_dir)
         return cache_copy
 
-    def check_for_updates(self, force=False, auto_update_enabled=False):
-        """检查远程最新版本（默认复用 6 小时缓存，force=True 时按短冷却强制请求）。"""
+    def check_for_updates(self, force=False, auto_update_enabled=False, interval_sec=None):
+        """检查远程最新版本（默认每 30 分钟按 ETag 304 零配额校验，force=True 时按短冷却强制请求）。"""
         if is_update_check_disabled():
             with self._lock:
                 self._cache["enabled"] = False
                 self._cache["error"] = ""
-            return self.get_snapshot(auto_update_enabled=auto_update_enabled)
+            return self.get_snapshot(auto_update_enabled=auto_update_enabled, check_interval_sec=interval_sec)
 
         repo = get_update_repo()
         now_mono = time.monotonic()
         with self._lock:
-            interval = get_check_interval_sec()
-            if not force and self._last_check_monotonic > 0 and (now_mono - self._last_check_monotonic) < interval:
+            if interval_sec is not None:
+                eff_interval = 0 if int(interval_sec) <= 0 else max(300, min(int(interval_sec), 7 * 86400))
+            else:
+                eff_interval = get_check_interval_sec()
+            if not force and eff_interval == 0:
+                need_fetch = False
+            elif not force and self._last_check_monotonic > 0 and (now_mono - self._last_check_monotonic) < eff_interval:
                 need_fetch = False
             elif force and self._last_force_monotonic > 0 and (now_mono - self._last_force_monotonic) < FORCE_CHECK_COOLDOWN_SEC:
                 need_fetch = False
             else:
                 need_fetch = True
+            cached_etag = (
+                self._last_etag
+                if (not force and self._last_etag and self._last_etag_repo == repo and self._cache.get("latest_version"))
+                else ""
+            )
 
         if not need_fetch:
-            return self.get_snapshot(auto_update_enabled=auto_update_enabled)
+            return self.get_snapshot(auto_update_enabled=auto_update_enabled, check_interval_sec=eff_interval)
 
         err_msg = ""
         info = None
         try:
-            info = self._fetch_latest_release(repo)
+            info = self._fetch_latest_release(repo, cached_etag=cached_etag)
         except Exception as exc:
             err_msg = f"检查远端版本失败：{exc}"
 
@@ -703,13 +753,22 @@ class UpdateManager:
             self._cache["current_version"] = self.current_version
             self._cache["checked_at"] = _now_str()
             if info:
-                self._cache.update(info)
-                self._cache["has_update"] = is_newer_version(info["latest_version"], self.current_version)
-                self._cache["error"] = ""
+                new_etag = str(info.pop("_etag", "") or "")
+                if info.get("not_modified"):
+                    self._cache["error"] = ""
+                    if new_etag:
+                        self._last_etag = new_etag
+                        self._last_etag_repo = repo
+                else:
+                    self._cache.update(info)
+                    self._cache["has_update"] = is_newer_version(info["latest_version"], self.current_version)
+                    self._cache["error"] = ""
+                    self._last_etag = new_etag
+                    self._last_etag_repo = repo if new_etag else ""
             else:
                 self._cache["error"] = err_msg
 
-        return self.get_snapshot(auto_update_enabled=auto_update_enabled)
+        return self.get_snapshot(auto_update_enabled=auto_update_enabled, check_interval_sec=eff_interval)
 
     def _set_apply_state(self, **kwargs):
         with self._lock:
@@ -870,11 +929,11 @@ class UpdateManager:
         code = 200 if ok else (409 if st.get("requires_rebuild") else 500)
         return ok, code, st.get("message") or ("更新完成" if ok else "更新失败"), snap
 
-    def maybe_run_auto_update(self, auto_update_enabled):
+    def maybe_run_auto_update(self, auto_update_enabled, interval_sec=None):
         """后台巡检触发：仅当用户开启自动更新、检测到新版本且系统处于安全空闲态时自动执行。"""
         if not auto_update_enabled or is_update_check_disabled():
             return False
-        snap = self.check_for_updates(force=False, auto_update_enabled=True)
+        snap = self.check_for_updates(force=False, auto_update_enabled=True, interval_sec=interval_sec)
         if not snap.get("has_update"):
             return False
         if snap.get("apply_state", {}).get("in_progress") or snap.get("apply_state", {}).get("requires_rebuild"):

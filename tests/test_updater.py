@@ -322,6 +322,52 @@ class UpdaterUnitTests(unittest.TestCase):
             # 刚失败的同版本在冷却期内不得被 maybe_run_auto_update 重复触发
             self.assertFalse(mgr.maybe_run_auto_update(auto_update_enabled=True))
 
+    def test_etag_304_preserves_cache_and_zero_interval_skips_auto_check(self):
+        self.assertEqual(updater.DEFAULT_CHECK_INTERVAL_SEC, 1800)
+        mgr = updater.UpdateManager(root_dir=self.root, private_dir=self.private, current_version="6.2.0")
+        calls = []
+
+        def fake_etag_get(url, _ua, timeout=10.0, etag=""):
+            calls.append((url, etag))
+            if not etag:
+                return (
+                    {
+                        "tag_name": "v6.8.0",
+                        "name": "v6.8.0 正式版",
+                        "body": "定时检测测试说明",
+                        "html_url": "https://github.com/panda-z519/colab-gpu-console/releases/tag/v6.8.0",
+                        "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.8.0",
+                    },
+                    'W/"etag-v680"',
+                    False,
+                )
+            return None, etag, True
+
+        with mock.patch.object(updater, "_http_get_json_with_etag", side_effect=fake_etag_get):
+            # interval_sec=0 表示仅手动检查，自动轮询不得触发网络请求
+            snap_manual = mgr.check_for_updates(force=False, interval_sec=0)
+            self.assertEqual(len(calls), 0)
+            self.assertEqual(snap_manual["check_interval_sec"], 0)
+
+            # 手动强制检查仍应发起请求并缓存 ETag
+            snap1 = mgr.check_for_updates(force=True, interval_sec=0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], "")
+            self.assertTrue(snap1["has_update"])
+            self.assertEqual(snap1["latest_version"], "6.8.0")
+            self.assertEqual(snap1["release_notes"], "定时检测测试说明")
+
+            # 模拟到达下一轮定时检查周期：应携带 If-None-Match 并在 304 时完整保留缓存
+            mgr._last_check_monotonic = 0.0
+            snap2 = mgr.check_for_updates(force=False, interval_sec=1800)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1], 'W/"etag-v680"')
+            self.assertTrue(snap2["has_update"])
+            self.assertEqual(snap2["latest_version"], "6.8.0")
+            self.assertEqual(snap2["release_notes"], "定时检测测试说明")
+            self.assertEqual(snap2["error"], "")
+            self.assertEqual(snap2["check_interval_sec"], 1800)
+
 
 class UpdaterServerIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -416,9 +462,17 @@ class UpdaterServerIntegrationTests(unittest.TestCase):
         self.assertEqual(st_cfg, 200)
         with mock.patch.dict(os.environ, {"COLAB_AUTO_UPDATE": "1"}):
             self.assertFalse(server._is_auto_update_enabled())
-        st_cfg2, cfg_res2 = self._req("POST", "/api/config", body=json.dumps({"autoUpdate": True}).encode("utf-8"), headers=hdrs)
+        st_cfg2, cfg_res2 = self._req("POST", "/api/config", body=json.dumps({"autoUpdate": True, "updateCheckIntervalSec": 900}).encode("utf-8"), headers=hdrs)
         self.assertEqual(st_cfg2, 200)
         self.assertTrue(cfg_res2["config"]["autoUpdate"])
+        self.assertEqual(cfg_res2["config"]["updateCheckIntervalSec"], 900)
+        st_interval, interval_res = self._req("GET", "/api/update/status")
+        self.assertEqual(st_interval, 200)
+        self.assertEqual(interval_res["update"]["check_interval_sec"], 900)
+
+        st_manual, manual_res = self._req("POST", "/api/config", body=json.dumps({"updateCheckIntervalSec": 0}).encode("utf-8"), headers=hdrs)
+        self.assertEqual(st_manual, 200)
+        self.assertEqual(manual_res["config"]["updateCheckIntervalSec"], 0)
 
         # 热重启窗口期写接口必须返回 503 拒流
         server._SERVER_REEXEC_REQUESTED.set()
@@ -428,9 +482,21 @@ class UpdaterServerIntegrationTests(unittest.TestCase):
         finally:
             server._SERVER_REEXEC_REQUESTED.clear()
 
-        # 前端页面必须包含更新提示横幅、弹窗和按钮钩子
+        # 前端页面必须包含更新提示横幅、弹窗、定时频率下拉和 GitHub 仓库直达入口
         html = (ROOT_DIR / "web" / "index.html").read_text(encoding="utf-8")
-        for token in ("btnVersionUpdate", "updateBanner", "updateModal", "btnApplyUpdateNow", "cfgAutoUpdateToggle", "/api/update/status", "/api/update/apply"):
+        for token in (
+            "btnVersionUpdate",
+            "updateBanner",
+            "updateModal",
+            "btnApplyUpdateNow",
+            "cfgAutoUpdateToggle",
+            "cfgUpdateCheckInterval",
+            "btnTopGithubRepo",
+            "btnMenuGithubRepo",
+            "updateRepoLink",
+            "/api/update/status",
+            "/api/update/apply",
+        ):
             self.assertIn(token, html)
 
 

@@ -1,6 +1,16 @@
+<div align="center">
+
 # Colab GPU Console
 
-> 面向 Google Colab GPU 算力实例的自动化调度、多机异构大模型部署、统一 OpenAI 路由网关、双保险保活与全链路可观测网页控制台（v6.2）。
+[![Release](https://img.shields.io/github/v/release/panda-z519/colab-gpu-console?style=flat-square&color=2563eb)](https://github.com/panda-z519/colab-gpu-console/releases)
+[![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
+[![Docker](https://img.shields.io/badge/Docker-Compose_Ready-0db7ed?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
+
+**面向 Google Colab GPU 算力实例的自动化调度、多机异构大模型部署、统一 OpenAI 路由网关、CU 算力止损保护、双保险保活与全链路可观测网页控制台（v6.2）**
+
+如果这个控制台帮你省下了守着抢卡和防回收的时间，欢迎点一颗 ⭐ **Star** 支持开源！
+
+</div>
 
 > [!WARNING]
 > **合规与免责声明（重要）**
@@ -19,8 +29,58 @@
   - **模式 C · 自建 VPS + FRP 公网穿透**：支持多机共享 FRP 负载均衡组与公网 `/health` 探活。
 - **原生 Google Drive API v3 缓存加速（零 `rclone` 入 Colab）**：本地容器仅提取短效 `access_token` 与文件清单，远端 Colab 容器纯 `curl` 直连 Drive API v3 拉取与后台异步回传模型缓存，不在 Colab 内安装或运行 `rclone`。
 - **双保险保活、已有实例纳管与热重启零释放**：支持内核 `colab exec` + 短命 CUDA 微计算双保险保活；自动识别云端已有或未纳管 `[?]` 孤儿实例，支持逐台接管保活、复用部署或止损释放；控制台热重启可无感接管运行中实例，并实时统计本轮算力消耗。
-- **底部悬浮灵动岛 + 安全纵深防御**：不遮挡背景页的底部悬浮状态岛（实时计时、余额/消耗、快捷复制入口与保活心跳）；内置白名单路由、写接口同源校验、控制台令牌（`COLAB_CONSOLE_AUTH_TOKEN`）、同端口 `/v1` Fail-Closed 鉴权、Webhook 防内网 SSRF、前后端统一日志脱敏与非 root 容器运行。
+- **算力（CU）自动止损与定时启停**：支持设置「本轮最大消耗 CU 上限」与「账号最低剩余 CU 保底」，提供前置开抢拦截、后台每 15 秒监测与二次强制实时复查余额防误杀机制，命中即自动停止释放所有受控显卡（覆盖调度、多槽与独立保活机）并推送 Webhook。
+- **底部可拖动灵动岛 + 安全纵深防御**：不遮挡背景页的悬浮状态岛（支持自由拖动、位置记忆、定时自动展开、快捷复制入口与实时保活心跳）；内置白名单路由、写接口同源校验、控制台令牌（`COLAB_CONSOLE_AUTH_TOKEN`）、同端口 `/v1` Fail-Closed 鉴权、Webhook 防内网 SSRF、前后端统一日志脱敏与非 root 容器运行。
 - **在线版本检测与安全远程热更新**：后台定时检查 GitHub Releases 新版本，在顶栏与顶部横幅主动提醒；支持网页一键（或开启空闲自动）拉取官方归档、执行路径安全校验与语法预检、自动备份旧版并完成**不释放运行中 GPU 的原地热重启**，失败自动回滚。
+
+---
+
+## 界面预览
+
+> 以下截图均由本地全脱敏演示环境生成（示例节点 ID `m-s-demo00000001`、示例余额与公开模型名称，不含任何真实账号、域名、IP 或密钥）。
+
+<div align="center">
+  <img src="docs/images/dashboard-dark-island.png" alt="主控驾驶舱与展开灵动状态岛" width="92%" /><br />
+  <sub><b>运行态主驾驶舱 + 悬浮灵动状态岛</b>：云端实例纳管、实时计时、CU 消耗、双保险保活心跳与一键复制入口</sub>
+</div>
+
+<br />
+
+<details>
+<summary>点击展开查看更多界面截图（浅色模式 / 模型显存匹配 / CU 止损设置 / 在线热更新 / 手机端适配）</summary>
+
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/dashboard-light.png" alt="主控驾驶舱（浅色主题）" /><br />
+      <sub><b>主控驾驶舱（浅色）</b>：云端实例接管、多机任务编排与底部悬浮胶囊</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/config-drawer.png" alt="模型与显卡显存严格匹配抽屉" /><br />
+      <sub><b>模型与显卡配置抽屉</b>：6 机型显存水位核算与免排队复用部署</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-cu-guard.png" alt="设置中心与 CU 算力自动止损保护" /><br />
+      <sub><b>设置中心 · CU 算力止损</b>：最大消耗上限、最低剩余保底与定时停止策略</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/update-modal.png" alt="在线版本检测与安全远程热更新弹窗" /><br />
+      <sub><b>在线版本检查与热更新</b>：格式化发布说明与不释放 GPU 的原地热重启</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/mobile-dashboard.png" alt="手机端原生 4-Tab 自适应" width="260" /><br />
+      <sub><b>手机端（390px）原生适配</b>：底部 4-Tab 导航与零横向溢出卡片</sub>
+    </td>
+  </tr>
+</table>
+
+</details>
 
 ---
 
@@ -229,6 +289,7 @@ colab-gpu-console/
 │   ├── keepalive.sh            双保险真保活与独立保活守护（配套 supervise.py / daily-window.sh）
 │   └── (兼容旧版脚本)          deploy-g4*.sh / deploy-a100*.sh / probe-a100.sh 等仅供历史兼容
 ├── docs/
+│   ├── images/                 脱敏展示截图（桌面深浅色、配置抽屉、CU 止损设置、热更新弹窗与移动端）
 │   ├── architecture.md         v6.2 系统架构、统一路由、缓存与保活机制深度说明
 │   └── nginx-proxy.conf.example 通用 Nginx 反代模板（含同域名 /v1 直连与 VPS+FRP 双方案）
 ├── tests/                      主服务端、网关、前端状态机与安全回归测试
@@ -247,3 +308,17 @@ colab-gpu-console/
 - 所有通过 Hugging Face 检索或预置示例引用的开源大模型权重均归属各自原作者并受对应模型协议约束；内置模型条目仅为社区公开演示样例，可在网页任意替换为官方或其他公开模型。
 
 更多架构原理请查阅 [docs/architecture.md](docs/architecture.md)，安全披露规范与信任边界请查阅 [SECURITY.md](SECURITY.md)，版本演进请查阅 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+<div align="center">
+
+### 开源社区与交流
+
+[![LINUX DO 社区](https://img.shields.io/badge/LINUX_DO-开源分享-1c1c1e?style=for-the-badge&logo=linux&logoColor=ffffff)](https://linux.do)
+
+**真诚 · 友善 · 团结 · 专业**
+
+本项目开源分享于 [**LINUX DO 社区（linux.do）**](https://linux.do)，欢迎各位佬友免费自部署，在 [GitHub Issues](https://github.com/panda-z519/colab-gpu-console/issues) 反馈交流或提交 PR 共建。
+
+</div>
