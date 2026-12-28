@@ -44,7 +44,7 @@ import gateway  # noqa: E402
 import model_catalog  # noqa: E402
 import updater  # noqa: E402
 
-APP_VERSION = "6.2.1"
+APP_VERSION = "6.2.2"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -588,6 +588,8 @@ DEFAULT_CONFIG = {
     "stopHour": "20",
     "stopMinute": "00",
     "stopDuration": 120,
+    "maxConsumedCu": 0.0,
+    "minRemainingCu": 0.0,
     "browserNotify": False,
     "webhookUrl": "",
     "autoUpdate": False,
@@ -600,6 +602,16 @@ def clamp_int(value, low, high, fallback):
     except (TypeError, ValueError):
         return fallback
     return max(low, min(high, num))
+
+
+def clamp_float(value, low, high, fallback, ndigits=2):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return float(fallback)
+    if not (num == num) or num in (float("inf"), float("-inf")):
+        return float(fallback)
+    return round(max(low, min(high, num)), ndigits)
 
 
 def _derive_mode_from_pool(pool):
@@ -761,6 +773,8 @@ def normalize_config(raw):
         "stopHour": stop_hour,
         "stopMinute": stop_minute,
         "stopDuration": clamp_int(src.get("stopDuration", 120), 10, 1440, 120),
+        "maxConsumedCu": clamp_float(src.get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0),
+        "minRemainingCu": clamp_float(src.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0),
         "browserNotify": bool(src.get("browserNotify", False)),
         "webhookUrl": webhook,
         "autoUpdate": bool(src.get("autoUpdate", False)),
@@ -1289,6 +1303,10 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
             return False, f"Colab 授权异常：{auth_now.get('msg') or '请先重新登录 Colab'}", 400
         if not usage_now.get("known") or float(usage_now.get("balance") or 0.0) <= 0:
             return False, f"Colab 算力余额未就绪：{usage_now.get('error') or '余额不足或尚未同步'}", 400
+        min_rem_cu = clamp_float(cfg.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+        cur_bal_val = float(usage_now.get("balance") or 0.0)
+        if min_rem_cu > 0 and cur_bal_val <= min_rem_cu + 1e-6:
+            return False, f"当前算力余额 {cur_bal_val:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU，请调低保护线或充值后再启动", 400
 
         # 非纯保活槽位按需校验云盘
         if not nm["keepaliveOnly"] and nm["selectedModel"]:
@@ -1408,6 +1426,7 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
         (PRIVATE_DIR / f"slot-{sid}.status.json").write_text(
             json.dumps(init_status, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        _clear_cu_guard_alert()
         pool_txt = "/".join(g.upper() for g in nm["gpuPool"])
         target_txt = "仅保活" if nm["keepaliveOnly"] else ((nm["selectedModel"] or {}).get("name") or "模型")
         return True, f"已独立启动 {nm['label']}（PID {proc.pid}，机型 {pool_txt} → {target_txt}），不影响其他机器", 200
@@ -3647,6 +3666,7 @@ def evaluate_preflight_gate(cfg, auth_health, usage, drive_scan, vps_tunnel, mod
         balance = float((usage or {}).get("balance") or 0.0)
     except (TypeError, ValueError):
         balance = 0.0
+    min_rem_cu = clamp_float((cfg or {}).get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
     if not (auth_health or {}).get("ok", True):
         colab_ok = False
         colab_detail = (auth_health or {}).get("msg") or "Colab 登录授权异常"
@@ -3656,6 +3676,9 @@ def evaluate_preflight_gate(cfg, auth_health, usage, drive_scan, vps_tunnel, mod
     elif balance <= 0:
         colab_ok = False
         colab_detail = "Colab 算力余额为 0 CU，无法申请 GPU"
+    elif min_rem_cu > 0 and balance <= min_rem_cu + 1e-6:
+        colab_ok = False
+        colab_detail = f"当前余额 {balance:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU（可在设置中调低保护线）"
     else:
         colab_ok = True
         colab_detail = f"账号已连接，余额 {balance:.1f} CU"
@@ -4022,6 +4045,7 @@ def start_window_with_config(cfg):
         if PAUSE_FILE.exists():
             PAUSE_FILE.unlink(missing_ok=True)
         if resident_pid:
+            _clear_cu_guard_alert()
             desc_end = (
                 f"累计在线 {max_usage_seconds // 60} 分钟"
                 if max_usage_seconds > 0
@@ -4275,6 +4299,266 @@ def _update_check_daemon():
             time.sleep(5)
 
 
+CU_GUARD_LOCK = threading.Lock()
+
+
+def _cu_guard_last_path():
+    return PRIVATE_DIR / "cu-guard.last.json"
+
+
+def _cu_guard_baseline_path():
+    return PRIVATE_DIR / "cu-guard.baseline.json"
+
+
+def _read_cu_guard_alert():
+    p = _cu_guard_last_path()
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_cu_guard_alert(payload):
+    try:
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        p = _cu_guard_last_path()
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def _clear_cu_guard_alert():
+    try:
+        _cu_guard_last_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def dismiss_cu_guard_alert():
+    with CU_GUARD_LOCK:
+        cur = _read_cu_guard_alert()
+        if cur:
+            cur["dismissed"] = True
+            cur["dismissed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _write_cu_guard_alert(cur)
+        return {"ok": True, "msg": "已忽略 CU 止损提醒"}
+
+
+def _read_cu_guard_baseline():
+    p = _cu_guard_baseline_path()
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_cu_guard_baseline(payload):
+    try:
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        p = _cu_guard_baseline_path()
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def _clear_cu_guard_baseline():
+    try:
+        _cu_guard_baseline_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _compute_cu_guard_consumed(pid, runtime_meta, usage):
+    """为 CU 止损守卫计算当前活跃运行期的真实已消耗 CU（兼容传统调度、多槽与独立保活，跨抢卡/上线/扩容保留累计基线）。"""
+    cur_bal = usage.get("balance") if (isinstance(usage, dict) and usage.get("known") and usage.get("balance") is not None) else None
+    if pid:
+        ru = compute_round_usage(runtime_meta, usage, running=True)
+        if ru.get("available") and ru.get("consumed_cu") is not None:
+            return float(ru["consumed_cu"]), ru.get("source") or "runtime_meta"
+        return None, "none"
+
+    if cur_bal is None:
+        return None, "none"
+    cur_bal_f = float(cur_bal)
+    base = _read_cu_guard_baseline()
+    if not base or base.get("start_balance") is None:
+        _write_cu_guard_baseline({
+            "start_balance": round(cur_bal_f, 4),
+            "recorded_at": int(time.time()),
+        })
+        return 0.0, "baseline_init"
+    start_bal_f = float(base["start_balance"])
+    if cur_bal_f > start_bal_f + 0.05:
+        # 检测到中途充值，刷新起点防止误判或负消耗
+        _write_cu_guard_baseline({
+            "start_balance": round(cur_bal_f, 4),
+            "recorded_at": int(time.time()),
+        })
+        return 0.0, "recharged_reset"
+    return round(max(0.0, start_bal_f - cur_bal_f), 2), "baseline_diff"
+
+
+def get_cu_guard_status(cfg, round_usage=None, usage=None):
+    """构建前端展示用的 CU 算力止损状态摘要。"""
+    max_cons = clamp_float((cfg or {}).get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0)
+    min_rem = clamp_float((cfg or {}).get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+    alert = _read_cu_guard_alert()
+    if alert and alert.get("dismissed"):
+        alert = None
+    cur_bal = None
+    if isinstance(usage, dict) and usage.get("known") and usage.get("balance") is not None:
+        try:
+            cur_bal = round(float(usage["balance"]), 2)
+        except (TypeError, ValueError):
+            cur_bal = None
+    consumed = None
+    if isinstance(round_usage, dict) and round_usage.get("available") and round_usage.get("consumed_cu") is not None:
+        try:
+            consumed = round(float(round_usage["consumed_cu"]), 2)
+        except (TypeError, ValueError):
+            consumed = None
+    baseline = _read_cu_guard_baseline()
+    if consumed is None and cur_bal is not None and baseline and baseline.get("start_balance") is not None:
+        diff = float(baseline["start_balance"]) - cur_bal
+        if diff >= -0.05:
+            consumed = round(max(0.0, diff), 2)
+    return {
+        "enabled": bool(max_cons > 0 or min_rem > 0),
+        "max_consumed_cu": max_cons,
+        "min_remaining_cu": min_rem,
+        "current_balance": cur_bal,
+        "current_consumed": consumed,
+        "last_trigger": alert,
+    }
+
+
+def _execute_cu_guard_stop(cfg, kind, reason, cur_bal, consumed_cu):
+    """命中 CU 止损阈值后统一停机并释放全部受控算力（覆盖传统调度、独立单槽与独立保活实例）。"""
+    max_cons = clamp_float(cfg.get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0)
+    min_rem = clamp_float(cfg.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+    with STOP_LOCK:
+        if is_stopping():
+            return {"status": "already_stopping", "reason": reason}
+        pid, _ = get_running_process()
+        active_slots = list_active_slot_workers()
+        if active_slots:
+            stop_all_independent_slots()
+
+        cloud_now = get_cloud_sessions(force=True)
+        managed_items = [it for it in (cloud_now.get("items") or []) if not it.get("orphaned")] if cloud_now.get("known") else []
+
+        if pid is not None or WINNER_FILE.exists():
+            wake_paused_process(pid)
+            if consumed_cu is not None:
+                try:
+                    patch_runtime_meta({"FINAL_CONSUMED_CU": f"{float(consumed_cu):.2f}"})
+                except Exception:
+                    pass
+            _write_explicit_stop_marker(f"action=cu_guard kind={kind} pid={pid or '-'}")
+            RESUME_FILE.unlink(missing_ok=True)
+            STOPPING_FILE.write_text(
+                f"{datetime.now().isoformat(timespec='seconds')} cu_guard pid={pid or '-'}",
+                encoding="utf-8",
+            )
+            stop_script = str(ROOT / "scripts" / "ninfer" / "daily-window.sh")
+            proc = subprocess.Popen(
+                ["bash", stop_script, "stop"],
+                cwd=str(ROOT),
+                start_new_session=True,
+            )
+            threading.Thread(target=watch_stop_process, args=(proc,), daemon=True).start()
+        elif managed_items:
+            for item in managed_items:
+                sname = str(item.get("name") or "").strip()
+                ep = str(item.get("endpoint") or "").strip()
+                if sname:
+                    stop_session_keepalive(sname)
+                stop_single_instance(session_name=sname, endpoint=ep)
+
+        if PAUSE_FILE.exists():
+            PAUSE_FILE.unlink(missing_ok=True)
+
+    _clear_cu_guard_baseline()
+    payload = {
+        "triggered_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "kind": kind,
+        "reason": reason,
+        "balance": round(float(cur_bal), 2) if cur_bal is not None else None,
+        "consumed_cu": round(float(consumed_cu), 2) if consumed_cu is not None else None,
+        "max_consumed_cu": max_cons,
+        "min_remaining_cu": min_rem,
+        "dismissed": False,
+    }
+    _write_cu_guard_alert(payload)
+    _append_window_log(f"【CU 止损保护】{reason}，已自动停止并释放显卡")
+    wh = str(cfg.get("webhookUrl") or "").strip()
+    if wh:
+        send_webhook_async(wh, "CU 算力止损保护已触发", f"{reason}。系统已自动停止调度并释放云端显卡以防继续扣费。")
+    return {"status": "triggered", "kind": kind, "reason": reason}
+
+
+def maybe_enforce_cu_guard():
+    """后台周期核查 CU 消耗上限与最低剩余保底线；首次命中后强制实时复查余额再止损，防缓存误杀。"""
+    if not CU_GUARD_LOCK.acquire(blocking=False):
+        return {"status": "busy"}
+    try:
+        cfg = load_config()
+        max_cons = clamp_float(cfg.get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0)
+        min_rem = clamp_float(cfg.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+        if max_cons <= 0 and min_rem <= 0:
+            return {"status": "disabled"}
+        if is_stopping() or _is_explicit_stop_active():
+            return {"status": "stopping"}
+
+        pid, _ = get_running_process()
+        active_slots = list_active_slot_workers()
+        cloud = get_cloud_sessions(force=False)
+        managed_items = [it for it in (cloud.get("items") or []) if not it.get("orphaned")] if cloud.get("known") else []
+        if not pid and not active_slots and not managed_items:
+            _clear_cu_guard_baseline()
+            return {"status": "idle"}
+
+        usage = get_colab_usage(force=False)
+        if not usage.get("known") or usage.get("balance") is None:
+            return {"status": "usage_unknown"}
+
+        runtime_meta = read_runtime_meta(running=bool(pid)) if pid else None
+        cur_bal = float(usage["balance"])
+        consumed_cu, _ = _compute_cu_guard_consumed(pid, runtime_meta, usage)
+
+        hit_min = bool(min_rem > 0 and cur_bal <= min_rem + 1e-6)
+        hit_max = bool(max_cons > 0 and consumed_cu is not None and consumed_cu >= max_cons - 1e-6)
+        if not hit_min and not hit_max:
+            return {"status": "ok", "balance": cur_bal, "consumed_cu": consumed_cu}
+
+        # 二次强制实时复查余额，避免缓存延迟或瞬态错误导致误释放
+        fresh_usage = get_colab_usage(force=True)
+        if not fresh_usage.get("known") or fresh_usage.get("balance") is None:
+            return {"status": "recheck_unknown"}
+        fresh_bal = float(fresh_usage["balance"])
+        fresh_consumed, _ = _compute_cu_guard_consumed(pid, runtime_meta, fresh_usage)
+
+        if min_rem > 0 and fresh_bal <= min_rem + 1e-6:
+            reason = f"当前算力余额 {fresh_bal:.2f} CU 已降至最低剩余保护线 {min_rem:.2f} CU"
+            return _execute_cu_guard_stop(cfg, "min_remaining", reason, fresh_bal, fresh_consumed)
+        if max_cons > 0 and fresh_consumed is not None and fresh_consumed >= max_cons - 1e-6:
+            reason = f"本轮已消耗 {fresh_consumed:.2f} CU，已达到最大消耗上限 {max_cons:.2f} CU"
+            return _execute_cu_guard_stop(cfg, "max_consumed", reason, fresh_bal, fresh_consumed)
+        return {"status": "recheck_ok", "balance": fresh_bal, "consumed_cu": fresh_consumed}
+    finally:
+        CU_GUARD_LOCK.release()
+
+
 def _auto_start_daemon():
     last_rotate_mono = 0.0
     disabled_cfg_sig = None
@@ -4290,6 +4574,7 @@ def _auto_start_daemon():
                     disabled_cfg_sig = cur_sig
                 else:
                     disabled_cfg_sig = None
+            maybe_enforce_cu_guard()
             now_mono = time.monotonic()
             if now_mono - last_rotate_mono >= 600.0:
                 last_rotate_mono = now_mono
@@ -4715,12 +5000,13 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
     ka_online_since = ka_boot_at if ka_boot_at > 0 else ka_started_at
     # 正式调度运行中严格以 runtime_meta.online_since 为准（防止部署期提前走表）；仅独立接管态回退到保活/开机时间
     slot_online_since = (rm_online_since if pid else ka_online_since) if first_m else 0
-    if first_m and (pos >= 5 or public_health.get("ok")):
+    standalone_ka_on = bool(first_m and not pid and isinstance(first_ka, dict) and first_ka.get("process_running"))
+    if first_m and (pos >= 5 or public_health.get("ok") or standalone_ka_on):
         st = "online"
     elif first_m and pid:
         st = "deploying"
     elif first_m:
-        st = "online" if public_health.get("ok") else "idle"
+        st = "idle"
     elif pid:
         st = "acquiring"
     else:
@@ -4728,8 +5014,11 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
     slot_one = {
         "slot_id": 1,
         "state": st,
+        "standalone": bool(first_m and not pid),
         "session": first_m["name"] if first_m else "",
-        "gpu": (first_m.get("hardware") or "").lower() if first_m else ((cfg.get("gpuPool") or ["g4"])[0]),
+        "endpoint": (first_m.get("endpoint") or "") if first_m else "",
+        "gpu": (first_m.get("gpu_slug") or _infer_gpu_slug_from_item(first_m)) if first_m else ((cfg.get("gpuPool") or ["g4"])[0]),
+        "gpu_short": (first_m.get("gpu_short") or "") if first_m else "",
         "round": int((runtime_meta or {}).get("round") or 1),
         "acquire_started_at": acq_started,
         "online_since": slot_online_since,
@@ -7058,6 +7347,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         patch_runtime_meta({"FINAL_CONSUMED_CU": f"{float(ru_pre['consumed_cu']):.2f}"})
                 except Exception:
                     pass
+                _clear_cu_guard_baseline()
                 _write_explicit_stop_marker(f"action=stop pid={pid or '-'}")
                 RESUME_FILE.unlink(missing_ok=True)
                 STOPPING_FILE.write_text(
@@ -7399,6 +7689,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if action == "refresh_probes":
             fetch_status_probes(force=True)
             self.send_json({"ok": True, "msg": "已强制刷新会话、余额、VPS 隧道与公网健康探针"})
+            return
+
+        if action == "dismiss_cu_guard":
+            self.send_json(dismiss_cu_guard_alert())
             return
 
         if action == "test_webhook":
@@ -7944,6 +8238,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "external": external,
             "usage": usage,
             "round_usage": round_usage,
+            "cu_guard": get_cu_guard_status(cfg, round_usage, usage),
             "public_health": public_health,
             "vps_tunnel": vps_tunnel,
             "drive_cache": drive_cache,

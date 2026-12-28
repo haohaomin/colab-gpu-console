@@ -3449,6 +3449,308 @@ body.config-drawer-open {
   background: var(--panel-2, var(--bg));
   margin-top: 10px;
 }
+
+/* ===== 悬浮灵动岛自由拖动 + 自动展开倒计时 ===== */
+.orb-backdrop.is-dragged {
+  inset: 0;
+  bottom: 0;
+  padding: 0 !important;
+  display: none;
+  justify-content: flex-start;
+  align-items: flex-start;
+}
+.orb-backdrop.is-dragged.mounted {
+  display: block;
+}
+.orb-backdrop.is-dragged .status-orb {
+  position: fixed;
+  margin: 0;
+  animation: none;
+}
+.status-orb.is-dragging {
+  transition: none !important;
+  border-color: var(--accent) !important;
+  box-shadow: 0 22px 48px -10px rgba(37, 99, 235, 0.45) !important;
+  user-select: none;
+}
+.island-bar {
+  touch-action: none;
+  cursor: grab;
+}
+.status-orb.is-dragging .island-bar {
+  cursor: grabbing;
+}
+.island-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: -1.5px;
+  padding: 2px 3px 2px 0;
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+.island-bar:hover .island-drag-grip { color: #cbd5e1; }
+.island-reopen-cd {
+  display: none;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: #94a3b8;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.island-reopen-cd.show { display: inline-flex; }
+.orb-backdrop.open .island-reopen-cd { display: none !important; }
+.island-reset-pos {
+  display: none;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.island-reset-pos.show { display: inline-flex; align-items: center; }
+.island-reset-pos:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+
+/* ===== 设置弹窗功能分区优化 + CU 算力止损保护 ===== */
+#settingsModal .modal-dialog {
+  max-width: 680px;
+}
+#settingsModal .modal-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  padding: 9px 14px;
+  overflow-x: visible;
+}
+#settingsModal .modal-tab-btn {
+  border: 1px solid transparent;
+  border-bottom: 1px solid transparent;
+  border-radius: 9px;
+  padding: 8px 8px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 650;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+#settingsModal .modal-tab-btn:hover {
+  color: var(--fg);
+  background: var(--surface-hover);
+}
+#settingsModal .modal-tab-btn.active {
+  background: var(--surface);
+  color: var(--accent-text);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+.settings-live-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+}
+.settings-live-k {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.settings-live-v {
+  font-size: 14px;
+  font-weight: 750;
+  color: var(--fg);
+  margin-top: 2px;
+}
+.settings-group-card {
+  border: 1px solid var(--border);
+  border-left: 3.5px solid var(--border-strong);
+  border-radius: 11px;
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-group-card.is-cu { border-left-color: var(--warn); }
+.settings-group-card.is-time { border-left-color: var(--accent); }
+.settings-group-card.is-ka { border-left-color: var(--ok); }
+.settings-group-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-group-title {
+  font-size: 13px;
+  font-weight: 750;
+  color: var(--fg);
+}
+.settings-group-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+  margin-top: 2px;
+}
+.cu-inputs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.cu-field-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.cu-field-box label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.input-unit-wrap {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-input);
+  overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.input-unit-wrap:focus-within {
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-bg);
+}
+.input-unit-wrap input {
+  border: 0;
+  outline: none !important;
+  background: transparent;
+  color: var(--fg);
+  height: 34px;
+  padding: 0 10px;
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.input-unit-tag {
+  padding: 0 10px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  border-left: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.settings-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.settings-chip {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.settings-chip:hover { color: var(--fg); background: var(--surface-hover); }
+.settings-chip.active {
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+.cu-preview-box {
+  padding: 8px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+.cu-preview-box.is-off {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--muted);
+}
+.cu-preview-box.is-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+.stop-mode-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.stop-mode-card {
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  border-radius: 9px;
+  padding: 8px 10px;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  color: var(--fg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.stop-mode-card:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+.stop-mode-card.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  box-shadow: 0 0 0 2px var(--accent-bg);
+}
+.stop-mode-card strong { font-size: 12px; font-weight: 750; color: var(--fg); }
+.stop-mode-card.active strong { color: var(--accent-text); }
+.stop-mode-card span { font-size: 11px; color: var(--muted); }
+.settings-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.settings-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+@media (max-width: 640px) {
+  #settingsModal .modal-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px 10px; }
+  .settings-live-strip { grid-template-columns: 1fr; gap: 6px; }
+  .cu-inputs-grid, .stop-mode-cards, .settings-grid-2, .settings-grid-3 { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
@@ -3463,7 +3765,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.2</button>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
         </div>
@@ -3771,6 +4073,17 @@ body.config-drawer-open {
         </div>
         <button type="button" class="btn btn-sm" id="btnAlertOpenDiag">做一次连通性自检</button>
       </div>
+
+      <div class="alert-banner warn" id="cuGuardAlertBanner" role="alert">
+        <div>
+          <span class="alert-banner-title" id="cuGuardAlertTitle">CU 算力止损保护已自动停止并释放显卡</span>
+          <span id="cuGuardAlertDesc"></span>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
+          <button type="button" class="btn btn-sm" id="btnAlertOpenCuSettings">调整 CU 限额</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDismissCuGuardAlert">我知道了</button>
+        </div>
+      </div>
     </section>
 
     <!-- 3.5 云端已有实例管理面板（只要云端存在任意机器即出现，支持逐台接管保活/复用部署/看日志/单独释放） -->
@@ -4047,27 +4360,135 @@ body.config-drawer-open {
     </div>
   </div>
 
-  <!-- 弹窗 2：高级策略与通知设置 -->
+  <!-- 弹窗 2：高级策略、算力预算与运行设置 -->
   <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="modal-dialog">
       <div class="modal-header">
-        <div class="modal-title" id="settingsTitle">高级策略、自动停止与通知设置</div>
-        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="settingsModal">✕</button>
+        <div class="modal-title" id="settingsTitle">
+          高级策略、算力预算与运行设置
+          <span class="pill ok" style="font-size:10.5px;">CU 止损实时生效</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="settingsModal" aria-label="关闭设置">✕</button>
       </div>
-      <div class="modal-tabs" id="settingsTabs">
-        <button type="button" class="modal-tab-btn active" data-pane="paneStop">1. 定时启停</button>
-        <button type="button" class="modal-tab-btn" data-pane="paneRetry">2. 重试与回收</button>
-        <button type="button" class="modal-tab-btn" data-pane="paneKeepalive">3. 保活监测</button>
-        <button type="button" class="modal-tab-btn" data-pane="paneNotify">4. 消息通知</button>
+      <div class="modal-tabs" id="settingsTabs" role="tablist" aria-label="设置功能分类">
+        <button type="button" class="modal-tab-btn active" data-pane="paneStop" role="tab" aria-selected="true">⏱ 定时与预算</button>
+        <button type="button" class="modal-tab-btn" data-pane="paneKeepalive" role="tab" aria-selected="false">🛡️ 保活与胶囊</button>
+        <button type="button" class="modal-tab-btn" data-pane="paneRetry" role="tab" aria-selected="false">🔄 抢卡与容错</button>
+        <button type="button" class="modal-tab-btn" data-pane="paneNotify" role="tab" aria-selected="false">🔔 通知与更新</button>
       </div>
       <div class="modal-body">
+        <!-- Tab 1: 定时与预算（CU 止损 + 停止策略 + 每日开抢） -->
         <div class="tab-pane active" id="paneStop">
-          <div class="settings-card-box">
+          <div class="settings-live-strip mono">
+            <div>
+              <div class="settings-live-k">当前账号余额</div>
+              <div class="settings-live-v" id="settingsCuBalanceVal">待同步</div>
+            </div>
+            <div>
+              <div class="settings-live-k">当前消耗速率</div>
+              <div class="settings-live-v" id="settingsCuRateVal">-- CU/hr</div>
+            </div>
+            <div>
+              <div class="settings-live-k">本轮已消耗</div>
+              <div class="settings-live-v" id="settingsCuConsumedVal">0.00 CU</div>
+            </div>
+          </div>
+
+          <div class="settings-group-card is-cu">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">💰 算力（CU）自动止损保护</div>
+                <div class="settings-group-sub">保存后实时生效（无需重启显卡）；后台每 15 秒监测并二次强制核验余额，命中任一阈值即自动停机并释放所有受控显卡（含独立保活机）。</div>
+              </div>
+              <span class="pill warn">实时护航</span>
+            </div>
+
+            <div class="cu-inputs-grid">
+              <div class="cu-field-box">
+                <label for="cfgMaxConsumedCu">本轮最大消耗 CU 上限（0 = 不限）</label>
+                <div class="input-unit-wrap">
+                  <input type="number" id="cfgMaxConsumedCu" min="0" max="10000" step="0.5" value="0" placeholder="0 表示不限制">
+                  <span class="input-unit-tag mono">CU</span>
+                </div>
+                <div class="settings-chip-row" data-cu-preset="cfgMaxConsumedCu">
+                  <button type="button" class="settings-chip" data-val="0">不限</button>
+                  <button type="button" class="settings-chip" data-val="5">5 CU</button>
+                  <button type="button" class="settings-chip" data-val="10">10 CU</button>
+                  <button type="button" class="settings-chip" data-val="20">20 CU</button>
+                  <button type="button" class="settings-chip" data-val="50">50 CU</button>
+                </div>
+              </div>
+
+              <div class="cu-field-box">
+                <label for="cfgMinRemainingCu">账号最低剩余 CU 保底（0 = 不限）</label>
+                <div class="input-unit-wrap">
+                  <input type="number" id="cfgMinRemainingCu" min="0" max="10000" step="0.5" value="0" placeholder="0 表示不限制">
+                  <span class="input-unit-tag mono">CU</span>
+                </div>
+                <div class="settings-chip-row" data-cu-preset="cfgMinRemainingCu">
+                  <button type="button" class="settings-chip" data-val="0">不限</button>
+                  <button type="button" class="settings-chip" data-val="5">5 CU</button>
+                  <button type="button" class="settings-chip" data-val="10">10 CU</button>
+                  <button type="button" class="settings-chip" data-val="30">30 CU</button>
+                  <button type="button" class="settings-chip" data-val="50">50 CU</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="cu-preview-box is-off" id="settingsCuPreviewBox">当前未设置 CU 止损上限（仅按下方时间策略或手动停止）。</div>
+          </div>
+
+          <div class="settings-group-card is-time">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">⏰ 自动停止时间策略</div>
+                <div class="settings-group-sub">与上方 CU 止损叠加生效，先达到任一条件即自动停止并释放显卡。</div>
+              </div>
+            </div>
+            <select class="form-select" id="cfgStopMode" style="display:none;" aria-hidden="true" tabindex="-1">
+              <option value="at">到指定时间点自动释放（支持今天 / 次日）</option>
+              <option value="duration">累计在线用满指定分钟后释放（排队等待不计时）</option>
+              <option value="forever">不自动停止（一直运行直到我手动点停止）</option>
+            </select>
+            <div class="stop-mode-cards" id="stopModeCards" role="radiogroup" aria-label="自动停止时间策略">
+              <button type="button" class="stop-mode-card active" data-stop-mode="at" role="radio" aria-checked="true">
+                <strong>指定时刻停止</strong>
+                <span>到今天或次日某时自动释放</span>
+              </button>
+              <button type="button" class="stop-mode-card" data-stop-mode="duration" role="radio" aria-checked="false">
+                <strong>累计在线时长</strong>
+                <span>仅抢到上线后计时，排队不扣</span>
+              </button>
+              <button type="button" class="stop-mode-card" data-stop-mode="forever" role="radio" aria-checked="false">
+                <strong>不按时间停</strong>
+                <span>手动停止或仅按 CU 止损</span>
+              </button>
+            </div>
+            <div class="form-group" id="groupStopAt">
+              <label class="form-label">自动停止时刻（24 小时制）</label>
+              <div class="time-row">
+                <select class="form-select" id="cfgStopDay">
+                  <option value="today">今天</option>
+                  <option value="tomorrow">次日</option>
+                </select>
+                <select class="form-select" id="cfgStopHour"></select>
+                <select class="form-select" id="cfgStopMinute"></select>
+              </div>
+              <span class="form-helper">若选「今天」但该时刻已过，系统会自动顺延至次日同一时刻。</span>
+            </div>
+            <div class="form-group" id="groupStopDuration" style="display:none;">
+              <label class="form-label" for="cfgStopDuration">累计在线时长上限（分钟）</label>
+              <input type="number" class="form-control" id="cfgStopDuration" min="10" max="1440" value="120">
+              <span class="form-helper">仅在抢到显卡并上线后计入时长，排队与部署不扣时长。</span>
+            </div>
+          </div>
+
+          <div class="settings-group-card">
             <label class="checkbox-row">
               <input type="checkbox" id="cfgAutoStartEnabled">
               <div>
                 <div style="font-weight:700;">开启每日定时自动启动抢卡</div>
-                <div class="form-helper">到达设定时刻后自动执行环境与模型自检并开抢；可随时取消勾选关闭。</div>
+                <div class="form-helper">到达设定时刻后自动执行环境与余额自检并开抢；可随时取消勾选关闭。</div>
               </div>
             </label>
             <div class="form-group" id="groupAutoStartTime" style="display:none;">
@@ -4076,131 +4497,166 @@ body.config-drawer-open {
                 <select class="form-select" id="cfgAutoStartHour"></select>
                 <select class="form-select" id="cfgAutoStartMinute"></select>
               </div>
-              <span class="form-helper" id="autoStartHint">每天到点仅触发一次；若当时已在运行或已有在线显卡会自动略过。</span>
+              <span class="form-helper" id="autoStartHint">每天到点仅触发一次；若当时已在运行、已有在线显卡或余额低于保底线会自动略过。</span>
             </div>
-          </div>
-
-          <hr class="settings-divider">
-
-          <div class="form-group">
-            <label class="form-label" for="cfgStopMode">什么时候自动停止并释放显卡？</label>
-            <select class="form-select" id="cfgStopMode">
-              <option value="at">到指定时间点自动释放（支持今天 / 次日）</option>
-              <option value="duration">累计在线用满指定分钟后释放（排队等待不计时）</option>
-              <option value="forever">不自动停止（一直运行直到我手动点停止）</option>
-            </select>
-          </div>
-          <div class="form-group" id="groupStopAt">
-            <label class="form-label">自动停止时刻（24 小时制）</label>
-            <div class="time-row">
-              <select class="form-select" id="cfgStopDay">
-                <option value="today">今天</option>
-                <option value="tomorrow">次日</option>
-              </select>
-              <select class="form-select" id="cfgStopHour"></select>
-              <select class="form-select" id="cfgStopMinute"></select>
-            </div>
-            <span class="form-helper">若选「今天」但该时刻已过，系统会自动顺延至次日同一时刻。</span>
-          </div>
-          <div class="form-group" id="groupStopDuration" style="display:none;">
-            <label class="form-label" for="cfgStopDuration">累计在线时长上限（分钟）</label>
-            <input type="number" class="form-control" id="cfgStopDuration" min="10" max="1440" value="120">
-            <span class="form-helper">仅在抢到显卡并上线后计入时长，排队与部署不扣时长。</span>
           </div>
         </div>
 
-        <div class="tab-pane" id="paneRetry">
-          <div class="form-group">
-            <label class="form-label" for="cfgRetry">抢卡失败初始等待（秒）</label>
-            <input type="number" class="form-control" id="cfgRetry" min="5" max="600" value="90">
-            <span class="form-helper">前 3 次按该间隔重试；第 4 次起每连败 3 次自动拉长等待直到上限。</span>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cfgMaxRetry">最长退避等待上限（秒）</label>
-            <input type="number" class="form-control" id="cfgMaxRetry" min="30" max="1800" value="600">
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cfgCircuitBreaker">连续失败自动停止阈值（0 表示不熔断）</label>
-            <input type="number" class="form-control" id="cfgCircuitBreaker" min="0" max="200" value="20">
-            <span class="form-helper">连败达到该次数自动停止并发通知，避免长时间无货白撞。</span>
-          </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="cfgReapply" checked>
-            <div>
-              <div style="font-weight:650;">运行中显卡被平台回收后，自动重新排队抢卡</div>
-              <div class="form-helper">仅在确认会话下线后重抢，状态未知时绝不误杀机器。</div>
-            </div>
-          </label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="cfgReapplyOnDeployRecycle" checked>
-            <div>
-              <div style="font-weight:650;">部署途中显卡被平台回收时，自动回退状态并重新抢占</div>
-              <div class="form-helper">部署监控检测到会话意外消失时，自动退出部署并将进度回退为「排队抢卡」重新开抢；取消勾选则直接停止窗口。</div>
-            </div>
-          </label>
-        </div>
-
+        <!-- Tab 2: 保活与胶囊 -->
         <div class="tab-pane" id="paneKeepalive">
-          <div class="form-group">
-            <label class="form-label" for="cfgKeepaliveMode">保活引擎模式</label>
-            <select class="form-select" id="cfgKeepaliveMode">
-              <option value="dual">双保险真保活：Jupyter 内核执行 + 官方通道续刷（推荐，防 20 分钟空闲回收）</option>
-              <option value="readonly">仅只读查岗：只查云端会话列表，不触达虚拟机</option>
-            </select>
-            <span class="form-helper">双保险模式每周期通过短连接 colab exec 刷新内核活跃态与代理 Token，断网偶发超时绝不误杀机器。</span>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cfgInterval">内核心跳 / 巡检间隔（秒）</label>
-            <input type="number" class="form-control" id="cfgInterval" min="10" max="1800" value="120">
-            <span class="form-helper">推荐 120 秒（每 2 分钟一次），暂停调度时独立保活进程仍继续护航。</span>
-          </div>
-          <label class="checkbox-row" id="rowKeepaliveTorch">
-            <input type="checkbox" id="cfgKeepaliveTorchEnabled" checked>
-            <div>
-              <div style="font-weight:650;">开启周期性轻量 Torch CUDA 微计算（防空闲回收增强）</div>
-              <div class="form-helper">仅空闲显存 ≥ 1536 MiB（约 1.5 GiB）时执行一次 256×256 FP16 小矩阵乘（占 &lt; 2 MiB、约 2ms 即刻释放），绝不 OOM 影响推理服务；可随时关闭。</div>
+          <div class="settings-group-card is-ka">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">🛡️ 双保险防回收保活引擎</div>
+                <div class="settings-group-sub">每周期通过短连接刷新内核活跃态与代理 Token，断网偶发超时绝不误杀机器。</div>
+              </div>
+              <span class="pill ok">防 20 分钟空闲回收</span>
             </div>
-          </label>
-          <div class="form-group" id="groupTorchInterval">
-            <label class="form-label" for="cfgKeepaliveTorchInterval">轻量 Torch 计算频率</label>
-            <select class="form-select" id="cfgKeepaliveTorchInterval">
-              <option value="120">每 2 分钟执行一次</option>
-              <option value="300">每 5 分钟执行一次（推荐）</option>
-              <option value="600">每 10 分钟执行一次</option>
-            </select>
+            <div class="settings-grid-2">
+              <div class="form-group">
+                <label class="form-label" for="cfgKeepaliveMode">保活模式</label>
+                <select class="form-select" id="cfgKeepaliveMode">
+                  <option value="dual">双保险真保活（推荐）</option>
+                  <option value="readonly">仅只读查岗（不触达虚拟机）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="cfgInterval">内核心跳 / 巡检间隔（秒）</label>
+                <input type="number" class="form-control mono" id="cfgInterval" min="10" max="1800" value="120">
+              </div>
+            </div>
+            <label class="checkbox-row" id="rowKeepaliveTorch">
+              <input type="checkbox" id="cfgKeepaliveTorchEnabled" checked>
+              <div>
+                <div style="font-weight:650;">开启周期性轻量 Torch CUDA 微计算（防空闲回收增强）</div>
+                <div class="form-helper">仅空闲显存 ≥ 1536 MiB 时执行一次 256×256 FP16 小矩阵乘（约 2ms 即刻释放），绝不 OOM 影响推理服务。</div>
+              </div>
+            </label>
+            <div class="form-group" id="groupTorchInterval">
+              <label class="form-label" for="cfgKeepaliveTorchInterval">轻量 Torch 计算频率</label>
+              <select class="form-select" id="cfgKeepaliveTorchInterval">
+                <option value="120">每 2 分钟执行一次</option>
+                <option value="300">每 5 分钟执行一次（推荐）</option>
+                <option value="600">每 10 分钟执行一次</option>
+              </select>
+            </div>
           </div>
-          <hr class="settings-divider">
-          <div class="form-group">
-            <label class="form-label" for="cfgOrbReopenSec">部署上线后「悬浮灵动岛」收起后的自动展开间隔</label>
-            <select class="form-select" id="cfgOrbReopenSec">
+
+          <div class="settings-group-card is-time">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">🏝️ 悬浮灵动岛胶囊</div>
+                <div class="settings-group-sub">支持按住胶囊自由拖动到屏幕任意位置并记忆；收起态到点会自动温和展开提醒（输入或拖动中自动顺延）。</div>
+              </div>
+              <button type="button" class="btn btn-sm" id="btnSettingsResetOrbPos">复位胶囊位置</button>
+            </div>
+            <select class="form-select" id="cfgOrbReopenSec" style="display:none;" aria-hidden="true" tabindex="-1">
               <option value="30">30 秒后自动展开提醒</option>
               <option value="60">60 秒后自动展开提醒（推荐）</option>
               <option value="180">3 分钟后自动展开提醒</option>
               <option value="300">5 分钟后自动展开提醒</option>
               <option value="0">关闭自动展开（底部常驻一行灵动胶囊，点击随时展开）</option>
             </select>
-            <span class="form-helper">灵动岛悬浮于底部且不设全屏遮罩，完全不挡主控台与日志；保活或模型异常时会自动亮红展开提醒。</span>
+            <div class="form-group">
+              <label class="form-label">收起态自动展开间隔（实时生效）</label>
+              <div class="settings-chip-row" id="settingsOrbIntervalChips">
+                <button type="button" class="settings-chip" data-orb-sec="0">仅常驻胶囊</button>
+                <button type="button" class="settings-chip" data-orb-sec="30">30 秒展开</button>
+                <button type="button" class="settings-chip" data-orb-sec="60">60 秒展开（推荐）</button>
+                <button type="button" class="settings-chip" data-orb-sec="180">3 分钟展开</button>
+                <button type="button" class="settings-chip" data-orb-sec="300">5 分钟展开</button>
+              </div>
+              <span class="form-helper">无论处于调度在线、独立保活还是部署状态，收起后都会按此间隔倒计时自动展开；保活或模型异常时将立即亮红展开。</span>
+            </div>
           </div>
         </div>
 
-        <div class="tab-pane" id="paneNotify">
-          <label class="checkbox-row">
-            <input type="checkbox" id="cfgBrowserNotify">
-            <div>
-              <div style="font-weight:650;">开启浏览器桌面弹窗提醒</div>
-              <div class="form-helper" id="notifyPermHint">在抢到显卡、模型上线、会话下线或自动熔断时提醒你（页面内同时自带强提示横幅与清脆提示音）。</div>
+        <!-- Tab 3: 抢卡与容错 -->
+        <div class="tab-pane" id="paneRetry">
+          <div class="settings-group-card is-time">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">🔄 抢卡重试退避与连败熔断</div>
+                <div class="settings-group-sub">前 3 次按初始间隔重试，第 4 次起每连败 3 次自动拉长等待，达到熔断次数即自动停机避峰。</div>
+              </div>
             </div>
-          </label>
-          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <button type="button" class="btn btn-sm" id="btnTestTone">🔊 试听抢卡成功提示音</button>
-            <button type="button" class="btn btn-sm" id="btnReqNotifyPerm">开启桌面通知权限</button>
+            <div class="settings-grid-3">
+              <div class="form-group">
+                <label class="form-label" for="cfgRetry">初始等待（秒）</label>
+                <input type="number" class="form-control mono" id="cfgRetry" min="5" max="600" value="90">
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="cfgMaxRetry">退避上限（秒）</label>
+                <input type="number" class="form-control mono" id="cfgMaxRetry" min="30" max="1800" value="600">
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="cfgCircuitBreaker">连败熔断（0=不熔断）</label>
+                <input type="number" class="form-control mono" id="cfgCircuitBreaker" min="0" max="200" value="20">
+              </div>
+            </div>
           </div>
-          <div class="form-group">
-            <label class="form-label" for="cfgWebhookUrl">Webhook 推送地址（可选，支持飞书 / 钉钉 / 通用 JSON）</label>
+
+          <div class="settings-group-card is-ka">
+            <div class="settings-group-head">
+              <div class="settings-group-title">♻️ 平台回收自动恢复</div>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfgReapply" checked>
+              <div>
+                <div style="font-weight:650;">运行中显卡被平台回收后，自动重新排队抢卡</div>
+                <div class="form-helper">仅在确认云端会话已下线后重抢，网络抖动导致状态未知时绝不误杀机器。</div>
+              </div>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfgReapplyOnDeployRecycle" checked>
+              <div>
+                <div style="font-weight:650;">部署途中显卡被平台回收时，自动回退状态并重新抢占</div>
+                <div class="form-helper">部署监控检测到会话意外消失时自动退出部署并回退「排队抢卡」；取消勾选则直接停止窗口。</div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <!-- Tab 4: 通知与更新 -->
+        <div class="tab-pane" id="paneNotify">
+          <div class="settings-group-card is-time">
+            <div class="settings-group-head">
+              <div class="settings-group-title">🔔 浏览器提醒与提示音</div>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfgBrowserNotify">
+              <div>
+                <div style="font-weight:650;">开启浏览器桌面弹窗提醒</div>
+                <div class="form-helper" id="notifyPermHint">在抢到显卡、模型上线、会话下线、CU 止损或自动熔断时提醒你（页面内自带横幅与提示音）。</div>
+              </div>
+            </label>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="btnTestTone">🔊 试听抢卡成功提示音</button>
+              <button type="button" class="btn btn-sm" id="btnReqNotifyPerm">开启桌面通知权限</button>
+            </div>
+          </div>
+
+          <div class="settings-group-card is-ka">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title">📨 Webhook 远程推送</div>
+                <div class="settings-group-sub">支持飞书 / 钉钉 / 企业微信 / 通用 JSON；CU 止损自动释放、抢卡成功和异常熔断均会自动推送。</div>
+              </div>
+            </div>
             <div style="display:flex; gap:8px;">
               <input type="url" class="form-control" id="cfgWebhookUrl" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
               <button type="button" class="btn" id="btnTestWebhook">发一条测试</button>
             </div>
+          </div>
+
+          <div class="settings-group-card">
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfgSettingsAutoUpdate">
+              <div>
+                <div style="font-weight:650;">空闲时自动热更新控制台版本</div>
+                <div class="form-helper">仅在无抢卡/部署任务且无 Python 依赖变更时自动备份并原地热重启，绝不释放运行中的 Colab 显卡。</div>
+              </div>
+            </label>
           </div>
         </div>
       </div>
@@ -4305,13 +4761,15 @@ body.config-drawer-open {
   <!-- 底部悬浮灵动状态岛（取消全屏黑遮罩，默认底部 44px 胶囊，点击原地展开详情与实时保活流水） -->
   <aside class="orb-backdrop" id="statusOrbModal" role="region" aria-label="在线运行灵动状态岛">
     <div class="status-orb" id="statusOrbCard">
-      <div class="island-bar" id="islandBar">
+      <div class="island-bar" id="islandBar" title="按住可自由拖动胶囊位置，轻点展开/缩回（双击抓手复位）">
         <div class="island-bar-left">
+          <span class="island-drag-grip" id="islandDragGrip" aria-hidden="true" title="拖动调整位置，双击复位到底部居中">⋮⋮</span>
           <span class="island-live-dot is-pulsing" id="islandLiveDot" aria-hidden="true"></span>
           <div class="island-summary">
             <span class="orb-main-title" id="orbMainTitle">G4 在线</span>
             <span class="island-compact-meta mono" id="islandCompactClock">00:00:00</span>
             <span class="island-compact-meta island-compact-bal mono" id="islandCompactBal"></span>
+            <span class="island-reopen-cd mono" id="islandReopenCountdown" title="距离自动展开剩余时间"></span>
           </div>
         </div>
         <div class="island-bar-right">
@@ -4388,6 +4846,7 @@ body.config-drawer-open {
             <button type="button" class="island-btn" id="btnOrbKeepaliveLog">完整保活日志</button>
           </div>
           <div class="island-foot-right">
+            <button type="button" class="island-reset-pos" id="btnOrbResetPos" title="将胶囊复位回默认底部居中位置">复位位置</button>
             <select class="orb-reopen-select" id="orbQuickReopenSec" aria-label="自动展开间隔" title="缩回胶囊后的自动展开间隔">
               <option value="0">仅常驻胶囊</option>
               <option value="30">30s 展开</option>
@@ -4746,7 +5205,7 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.2.1</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.2.2</div>
           </div>
           <div class="update-meta-card">
             <div class="update-meta-label">远程最新版本</div>
@@ -4859,6 +5318,7 @@ const App = {
 
   usage: null,
   roundUsage: null,
+  cuGuard: null,
   publicHealth: null,
   vpsTunnel: null,
   driveCache: null,
@@ -4872,7 +5332,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.2.1",
+  version: "6.2.2",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -4910,7 +5370,8 @@ const App = {
     interval: 120,
     keepaliveMode: "dual", keepaliveTorchEnabled: true, keepaliveTorchInterval: 300,
     stopMode: "at", stopDay: "today", stopHour: "20", stopMinute: "00", stopDuration: 120,
-    browserNotify: false, webhookUrl: "",
+    maxConsumedCu: 0, minRemainingCu: 0,
+    browserNotify: false, webhookUrl: "", autoUpdate: false,
   },
 
   // 主舞台草稿态（与已保存配置解耦，未运行时自动保存或一键开抢同步保存）
@@ -4950,6 +5411,19 @@ const App = {
   acquiredAtMs: 0,
   orbOpen: false,
   orbDismissedAt: 0,
+  orbDragging: false,
+  orbSuppressClickUntil: 0,
+  orbCustomPos: (() => {
+    try {
+      const raw = localStorage.getItem("colab_console_orb_pos");
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (obj && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y))) {
+        return { x: Number(obj.x), y: Number(obj.y) };
+      }
+    } catch (_) {}
+    return null;
+  })(),
   orbSeenOnlineKey: "",
   orbLastHealthyPair: { modelOk: true, kaOk: true },
   orbPendingDegraded: false,
@@ -5331,13 +5805,13 @@ function renderOrbKaDrawer(force = false) {
   let nextHtml = "";
   let sig = `${App.orbKaState}:${App.orbKaError}:`;
   if (App.orbKaState === "loading" && !App.orbKaLogs.length) {
-    nextHtml = '<div style="color:#94a3b8;">正在拉取最新保活心跳记录…</div>';
+    nextHtml = '<div style="color:#cbd5e1;">正在拉取最新保活心跳记录…</div>';
   } else if (App.orbKaState === "error" && !App.orbKaLogs.length) {
     nextHtml = `<div class="orb-ka-txt-err">拉取保活日志失败：${escapeHtml(App.orbKaError || "请稍后重试")}</div>`;
   } else if (!App.orbKaLogs.length) {
     nextHtml = (!hasAnyCloudMachineForOrb() && !App.running)
-      ? '<div style="color:#94a3b8;">当前为待命预览态，启动多机申请后这里实时显示双保险保活心跳。</div>'
-      : '<div style="color:#94a3b8;">暂无保活日志（刚抢到卡后首次心跳将在 10~30 秒内写入）。</div>';
+      ? '<div style="color:#cbd5e1;">当前为待命预览态，启动多机申请后这里实时显示双保险保活心跳。</div>'
+      : '<div style="color:#cbd5e1;">暂无保活日志（刚抢到卡后首次心跳将在 10~30 秒内写入）。</div>';
   } else {
     const recent = App.orbKaLogs.slice(-3).reverse();
     sig += recent.map(it => `${it.full_time || it.time}|${it.session || ""}|${it.text || ""}`).join("\n");
@@ -5534,9 +6008,16 @@ function updateStatusOrbContent() {
   }
   const qTrack = document.getElementById("orbQuotaTrack");
   const qFill = document.getElementById("orbQuotaFill");
+  const effP = effectivePolicy();
+  const maxConsCu = Math.max(0, Number(effP.maxConsumedCu || 0));
+  const minRemCu = Math.max(0, Number(effP.minRemainingCu || 0));
   if (qTrack && qFill) {
     if (App.running && App.maxUsageSeconds > 0 && !deployingMode) {
       const pct = Math.min(100, Math.max(2, Math.round((getLiveUsedSeconds() / App.maxUsageSeconds) * 100)));
+      qTrack.classList.add("show");
+      qFill.style.width = `${pct}%`;
+    } else if (maxConsCu > 0 && ruHasVal) {
+      const pct = Math.min(100, Math.max(2, Math.round((Number(ru.consumed_cu) / maxConsCu) * 100)));
       qTrack.classList.add("show");
       qFill.style.width = `${pct}%`;
     } else {
@@ -5547,10 +6028,18 @@ function updateStatusOrbContent() {
   const roundCuVal = document.getElementById("orbRoundCuVal");
   const roundCuWrap = document.getElementById("orbRoundCuWrap");
   if (roundCuVal) {
-    roundCuVal.textContent = ruHasVal ? ruShortStr : "待统计";
+    if (ruHasVal) {
+      roundCuVal.textContent = maxConsCu > 0 ? `${ruShortStr} / ${maxConsCu}` : ruShortStr;
+    } else {
+      roundCuVal.textContent = maxConsCu > 0 ? `0 / ${maxConsCu} CU` : "待统计";
+    }
   }
   if (roundCuWrap) {
-    roundCuWrap.title = ru?.detail || "统计本轮累计消耗的 Colab 算力（CU）";
+    const guardTips = [];
+    if (maxConsCu > 0) guardTips.push(`上限 ${maxConsCu} CU`);
+    if (minRemCu > 0) guardTips.push(`保底 ${minRemCu} CU`);
+    const baseTip = ru?.detail || "统计本轮累计消耗的 Colab 算力（CU）";
+    roundCuWrap.title = guardTips.length ? `${baseTip} · CU 止损：${guardTips.join(" / ")}` : baseTip;
   }
 
   const balVal = document.getElementById("orbBalanceVal");
@@ -5712,7 +6201,16 @@ function updateStatusOrbContent() {
   }
 
   const quickSel = document.getElementById("orbQuickReopenSec");
-  if (quickSel) quickSel.value = String(App.orbReopenSec);
+  if (quickSel) {
+    const valStr = String(App.orbReopenSec);
+    if (quickSel.options && ![...quickSel.options].some(o => o.value === valStr) && typeof document.createElement === "function") {
+      const opt = document.createElement("option");
+      opt.value = valStr;
+      opt.textContent = App.orbReopenSec > 0 ? `${App.orbReopenSec}s 展开` : "仅常驻胶囊";
+      quickSel.appendChild(opt);
+    }
+    quickSel.value = valStr;
+  }
 
   const extActive = Boolean(App.external?.available && App.external?.active);
   const btnRestart = document.getElementById("btnOrbRestartSup");
@@ -5728,6 +6226,185 @@ function updateStatusOrbContent() {
   }
 }
 
+function getOrbViewportPadding() {
+  const isMobile = window.innerWidth <= 768;
+  return {
+    left: 10,
+    right: 10,
+    top: isMobile ? 54 : 58,
+    bottom: isMobile ? 68 : 12,
+  };
+}
+
+function clampOrbPositionValues(x, y) {
+  const card = document.getElementById("statusOrbCard");
+  const pad = getOrbViewportPadding();
+  const rect = card ? card.getBoundingClientRect() : { width: 320, height: 48 };
+  const w = Math.max(180, rect.width || 320);
+  const h = Math.max(40, rect.height || 48);
+  const maxX = Math.max(pad.left, window.innerWidth - w - pad.right);
+  const maxY = Math.max(pad.top, window.innerHeight - h - pad.bottom);
+  return {
+    x: Math.round(Math.min(Math.max(pad.left, x), maxX)),
+    y: Math.round(Math.min(Math.max(pad.top, y), maxY)),
+  };
+}
+
+function applyOrbCustomPosition(pos = App.orbCustomPos, persist = false) {
+  const backdrop = document.getElementById("statusOrbModal");
+  const card = document.getElementById("statusOrbCard");
+  const resetBtn = document.getElementById("btnOrbResetPos");
+  if (!backdrop || !card) return;
+  if (!pos || !Number.isFinite(Number(pos.x)) || !Number.isFinite(Number(pos.y))) {
+    backdrop.classList.remove("is-dragged");
+    card.style.left = "";
+    card.style.top = "";
+    if (resetBtn) resetBtn.classList.remove("show");
+    if (persist) {
+      App.orbCustomPos = null;
+      try { localStorage.removeItem("colab_console_orb_pos"); } catch (_) {}
+    }
+    return;
+  }
+  backdrop.classList.add("is-dragged");
+  const clamped = clampOrbPositionValues(Number(pos.x), Number(pos.y));
+  card.style.left = `${clamped.x}px`;
+  card.style.top = `${clamped.y}px`;
+  if (resetBtn) resetBtn.classList.add("show");
+  App.orbCustomPos = clamped;
+  if (persist) {
+    try { localStorage.setItem("colab_console_orb_pos", JSON.stringify(clamped)); } catch (_) {}
+  }
+}
+
+function clampOrbIntoViewport() {
+  if (!App.orbCustomPos) return;
+  applyOrbCustomPosition(App.orbCustomPos, false);
+}
+
+function resetOrbCustomPosition(showFeedback = true) {
+  applyOrbCustomPosition(null, true);
+  if (showFeedback) showToast("灵动岛胶囊已复位到底部居中");
+}
+
+function armOrbAutoExpand(forceReset = false) {
+  if (App.orbOpen || App.orbReopenSec <= 0 || !canShowStatusOrb()) {
+    if (App.orbOpen || App.orbReopenSec <= 0) App.orbDismissedAt = 0;
+    updateOrbReopenCountdownUi();
+    return;
+  }
+  if (forceReset || !App.orbDismissedAt) {
+    App.orbDismissedAt = Date.now();
+  }
+  updateOrbReopenCountdownUi();
+}
+
+function updateOrbReopenCountdownUi() {
+  const cdEl = document.getElementById("islandReopenCountdown");
+  if (!cdEl) return;
+  if (!App.orbOpen && App.orbReopenSec > 0 && App.orbDismissedAt > 0 && canShowStatusOrb()) {
+    const rem = Math.max(0, Math.ceil(App.orbReopenSec - (Date.now() - App.orbDismissedAt) / 1000));
+    cdEl.classList.add("show");
+    setTextIfChanged(cdEl, `${rem}s后展开`);
+  } else {
+    cdEl.classList.remove("show");
+  }
+}
+
+function checkOrbAutoExpandTick() {
+  const modal = document.getElementById("statusOrbModal");
+  if (!modal || !modal.classList.contains("mounted") || !canShowStatusOrb()) {
+    updateOrbReopenCountdownUi();
+    return;
+  }
+  if (App.orbOpen || App.orbReopenSec <= 0) {
+    updateOrbReopenCountdownUi();
+    return;
+  }
+  if (!App.orbDismissedAt) {
+    App.orbDismissedAt = Date.now();
+  }
+  const elapsedSec = (Date.now() - App.orbDismissedAt) / 1000;
+  updateOrbReopenCountdownUi();
+  if (elapsedSec < App.orbReopenSec) return;
+
+  const otherModalOpen = Boolean(document.querySelector(".modal-backdrop.open")) || Boolean(App.configDrawerOpen);
+  const activeEl = document.activeElement;
+  const activeTag = (activeEl?.tagName || "").toUpperCase();
+  const userTyping = activeTag === "INPUT" || activeTag === "TEXTAREA" || Boolean(activeEl?.isContentEditable);
+  if (otherModalOpen || userTyping || App.orbDragging) {
+    App.orbDismissedAt = Date.now() - Math.max(0, (App.orbReopenSec - 10) * 1000);
+    updateOrbReopenCountdownUi();
+    return;
+  }
+  openStatusOrb();
+}
+
+function initOrbDragHandlers() {
+  const bar = document.getElementById("islandBar");
+  const card = document.getElementById("statusOrbCard");
+  const grip = document.getElementById("islandDragGrip");
+  if (!bar || !card) return;
+
+  let activePtrId = null;
+  let startX = 0;
+  let startY = 0;
+  let origLeft = 0;
+  let origTop = 0;
+  let hasMoved = false;
+
+  bar.addEventListener("pointerdown", ev => {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    if (ev.target.closest("button, select, a, input")) return;
+    const rect = card.getBoundingClientRect();
+    activePtrId = ev.pointerId;
+    startX = ev.clientX;
+    startY = ev.clientY;
+    origLeft = rect.left;
+    origTop = rect.top;
+    hasMoved = false;
+    try { bar.setPointerCapture(ev.pointerId); } catch (_) {}
+  });
+
+  bar.addEventListener("pointermove", ev => {
+    if (activePtrId === null || ev.pointerId !== activePtrId) return;
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    if (!hasMoved && Math.hypot(dx, dy) < 5) return;
+    if (!hasMoved) {
+      hasMoved = true;
+      App.orbDragging = true;
+      card.classList.add("is-dragging");
+    }
+    applyOrbCustomPosition({ x: origLeft + dx, y: origTop + dy }, false);
+  });
+
+  const endDrag = ev => {
+    if (activePtrId === null || (ev && ev.pointerId !== undefined && ev.pointerId !== activePtrId)) return;
+    try { bar.releasePointerCapture(activePtrId); } catch (_) {}
+    activePtrId = null;
+    card.classList.remove("is-dragging");
+    if (hasMoved) {
+      App.orbDragging = false;
+      App.orbSuppressClickUntil = Date.now() + 260;
+      if (App.orbCustomPos) applyOrbCustomPosition(App.orbCustomPos, true);
+    }
+    hasMoved = false;
+  };
+  bar.addEventListener("pointerup", endDrag);
+  bar.addEventListener("pointercancel", endDrag);
+
+  if (grip) {
+    grip.addEventListener("dblclick", ev => {
+      ev.stopPropagation();
+      resetOrbCustomPosition(true);
+    });
+  }
+  window.addEventListener("resize", () => {
+    if (App.orbCustomPos) clampOrbIntoViewport();
+  });
+}
+
 function openStatusOrb() {
   const modal = document.getElementById("statusOrbModal");
   if (!modal) return;
@@ -5735,10 +6412,15 @@ function openStatusOrb() {
   document.body.classList.add("island-mounted");
   App.orbOpen = true;
   App.orbKaOpen = true;
+  App.orbDismissedAt = 0;
   if (isDeployedOnlineForOrb()) {
     App.orbSeenOnlineKey = `${App.session}:${App.round}`;
   }
   updateStatusOrbContent();
+  updateOrbReopenCountdownUi();
+  if (App.orbCustomPos) {
+    requestAnimationFrame(() => clampOrbIntoViewport());
+  }
   renderOrbKaDrawer(true);
   loadOrbKeepaliveLogs();
 }
@@ -5752,12 +6434,16 @@ function closeStatusOrb(markCooldown = true) {
   App.orbOpen = false;
   App.orbKaOpen = false;
   if (markCooldown) {
-    App.orbDismissedAt = Date.now();
+    App.orbDismissedAt = App.orbReopenSec > 0 ? Date.now() : 0;
     if (isDeployedOnlineForOrb()) {
       App.orbSeenOnlineKey = `${App.session}:${App.round}`;
     }
   }
   updateStatusOrbContent();
+  updateOrbReopenCountdownUi();
+  if (App.orbCustomPos) {
+    requestAnimationFrame(() => clampOrbIntoViewport());
+  }
   if (focusInsideExpand) {
     document.getElementById("btnOrbToggle")?.focus();
   }
@@ -5779,6 +6465,7 @@ function resetStatusOrbSessionState() {
   App.orbKaEtag = "";
   App.orbKaRenderSig = "";
   App.orbKaMeta = { total: 0, totalMatched: 0, files: [] };
+  updateOrbReopenCountdownUi();
 }
 
 function syncStatusOrbLifecycle() {
@@ -5791,6 +6478,7 @@ function syncStatusOrbLifecycle() {
     if (btnOrb) btnOrb.style.display = "none";
     App.orbOpen = false;
     App.orbKaOpen = false;
+    updateOrbReopenCountdownUi();
     return;
   }
 
@@ -5808,59 +6496,51 @@ function syncStatusOrbLifecycle() {
     return;
   }
 
-  // 有受控机（部署中或在线）即在底部挂载 44px 灵动胶囊，绝不遮挡底层页面
+  // 有受控机（部署中、独立保活或在线）即挂载灵动胶囊，并还原自定义拖拽位置
+  const wasMounted = Boolean(modal && modal.classList.contains("mounted"));
   if (modal) modal.classList.add("mounted");
   document.body.classList.add("island-mounted");
   updateStatusOrbContent();
+  if (!wasMounted && App.orbCustomPos) {
+    requestAnimationFrame(() => applyOrbCustomPosition(App.orbCustomPos, false));
+  }
 
-  // 部署中（含免释放重新部署）仅常驻收起态小胶囊，并复位已见上线标记以便重新上线后提醒
-  if (!onlineNow) {
+  // 只要处于收起态且配置了自动展开间隔，立刻武装倒计时（首次挂载、独立保活、部署中均生效）
+  if (!App.orbOpen && App.orbReopenSec > 0 && !App.orbDismissedAt) {
+    App.orbDismissedAt = Date.now();
+  }
+
+  if (onlineNow) {
+    const onlineKey = `${App.session}:${App.round}`;
+    const modelOk = Boolean(App.publicHealth?.ok);
+    const kaOk = isOrbKeepaliveHealthy();
+    const degradedNow = (App.orbLastHealthyPair.modelOk && !modelOk) || (App.orbLastHealthyPair.kaOk && !kaOk);
+    App.orbLastHealthyPair = { modelOk, kaOk };
+    if (degradedNow) App.orbPendingDegraded = true;
+    if (modelOk && kaOk) App.orbPendingDegraded = false;
+
+    const otherModalOpen = Boolean(document.querySelector(".modal-backdrop.open")) || Boolean(App.configDrawerOpen);
+    const activeEl = document.activeElement;
+    const activeTag = (activeEl?.tagName || "").toUpperCase();
+    const userTyping = activeTag === "INPUT" || activeTag === "TEXTAREA" || Boolean(activeEl?.isContentEditable);
+    const busyUi = otherModalOpen || userTyping || App.orbDragging;
+
+    if (App.orbSeenOnlineKey !== onlineKey) {
+      App.orbSeenOnlineKey = onlineKey;
+      App.orbPendingDegraded = false;
+      if (!App.orbOpen && App.orbReopenSec > 0) App.orbDismissedAt = Date.now();
+    } else if (App.orbPendingDegraded && !App.orbOpen && !busyUi) {
+      App.orbPendingDegraded = false;
+      openStatusOrb();
+      return;
+    }
+  } else {
     App.orbSeenOnlineKey = "";
     App.orbPendingDegraded = false;
     App.orbLastHealthyPair = { modelOk: true, kaOk: true };
-    return;
   }
 
-  const onlineKey = `${App.session}:${App.round}`;
-  const modelOk = Boolean(App.publicHealth?.ok);
-  const kaOk = isOrbKeepaliveHealthy();
-  const degradedNow = (App.orbLastHealthyPair.modelOk && !modelOk) || (App.orbLastHealthyPair.kaOk && !kaOk);
-  App.orbLastHealthyPair = { modelOk, kaOk };
-  if (degradedNow) App.orbPendingDegraded = true;
-  if (modelOk && kaOk) App.orbPendingDegraded = false;
-
-  const otherModalOpen = Boolean(document.querySelector(".modal-backdrop.open")) || Boolean(App.configDrawerOpen);
-  const activeEl = document.activeElement;
-  const activeTag = (activeEl?.tagName || "").toUpperCase();
-  const userTyping = activeTag === "INPUT" || activeTag === "TEXTAREA" || Boolean(activeEl?.isContentEditable);
-  const busyUi = otherModalOpen || userTyping;
-
-  // 1. 部署刚上线时保持底部 44px 迷你灵动胶囊常驻（绝不遮挡主舞台多机操作按钮，点击胶囊随时原地展开）
-  if (App.orbSeenOnlineKey !== onlineKey) {
-    App.orbSeenOnlineKey = onlineKey;
-    App.orbDismissedAt = 0;
-    App.orbPendingDegraded = false;
-    return;
-  }
-
-  // 2. 运行中模型或保活由正常变异常时立即展开亮红提醒
-  if (App.orbPendingDegraded && !App.orbOpen && !busyUi) {
-    App.orbPendingDegraded = false;
-    openStatusOrb();
-    return;
-  }
-
-  // 3. 用户缩回胶囊后，若配置了自动展开间隔则到点温和展开提醒
-  if (!App.orbOpen && App.orbReopenSec > 0 && App.orbDismissedAt > 0) {
-    const elapsedSec = (Date.now() - App.orbDismissedAt) / 1000;
-    if (elapsedSec >= App.orbReopenSec) {
-      if (busyUi) {
-        App.orbDismissedAt = Date.now() - Math.max(0, (App.orbReopenSec - 10) * 1000);
-      } else {
-        openStatusOrb();
-      }
-    }
-  }
+  checkOrbAutoExpandTick();
 }
 
 function escapeHtml(v) {
@@ -5983,10 +6663,19 @@ function effectivePolicy() {
 
 function stopPolicyText(p) {
   const sm = p.stopMode === "manual" ? "forever" : (p.stopMode || "at");
-  if (sm === "forever") return "手动停止";
-  if (sm === "duration") return `在线满 ${Number(p.stopDuration) || 120} 分钟自动停`;
-  const day = p.stopDay === "tomorrow" ? "次日" : "今天";
-  return `${day} ${String(p.stopHour ?? "20").padStart(2, "0")}:${String(p.stopMinute ?? "00").padStart(2, "0")} 自动停`;
+  let base = "手动停止";
+  if (sm === "duration") {
+    base = `在线满 ${Number(p.stopDuration) || 120} 分钟自动停`;
+  } else if (sm === "at") {
+    const day = p.stopDay === "tomorrow" ? "次日" : "今天";
+    base = `${day} ${String(p.stopHour ?? "20").padStart(2, "0")}:${String(p.stopMinute ?? "00").padStart(2, "0")} 自动停`;
+  }
+  const extras = [];
+  const maxCu = Number(p.maxConsumedCu || 0);
+  const minCu = Number(p.minRemainingCu || 0);
+  if (maxCu > 0) extras.push(`限耗 ${maxCu} CU`);
+  if (minCu > 0) extras.push(`保底 ${minCu} CU`);
+  return extras.length ? `${base} · ${extras.join(" · ")}` : base;
 }
 
 function getAuthHeaders(extra = {}) {
@@ -6850,7 +7539,7 @@ function setConfigDrawerTab(tab) {
 
 function updateConfigDrawerSummary() {
   const cur = (Array.isArray(App.draftMachines) && App.draftMachines[App.activeMachineIdx]) || null;
-  const slotId = App.activeMachineIdx + 1;
+  const slotId = getMachineSlotId(cur, App.activeMachineIdx);
   const slotLabel = cur?.label || `机器 #${slotId}`;
   const badgeEl = document.getElementById("configDrawerSlotBadge");
   const gpuTabBtn = document.getElementById("btnDrawerTabGpu");
@@ -6881,9 +7570,18 @@ function updateConfigDrawerSummary() {
   }
   if (startBtn) {
     const ls = getLiveSlotForId(slotId);
+    const standaloneOcc = isStandaloneOccupiedSlot(ls);
     const active = isLiveSlotActive(ls);
-    startBtn.style.display = active ? "none" : "inline-flex";
-    setTextIfChanged(startBtn, `▶ 保存并单独申请${slotLabel}`);
+    if (standaloneOcc) {
+      startBtn.style.display = hasMod ? "inline-flex" : "none";
+      setTextIfChanged(startBtn, `🔄 保存并复用部署到 ${ls.session}`);
+    } else if (active) {
+      startBtn.style.display = "none";
+    } else {
+      startBtn.style.display = "inline-flex";
+      const multi = Array.isArray(App.draftMachines) && App.draftMachines.length >= 2;
+      setTextIfChanged(startBtn, multi ? `▶ 保存并单独申请${slotLabel}` : `▶ 保存并开始申请${slotLabel}`);
+    }
   }
 }
 
@@ -7209,9 +7907,14 @@ function getLiveSlotForId(slotId) {
   return slots.find(s => Number(s.slot_id) === Number(slotId)) || null;
 }
 
+function isStandaloneOccupiedSlot(ls) {
+  return Boolean(ls && !ls.running && !App.running && ls.standalone && ls.session);
+}
+
 function isLiveSlotActive(ls) {
   if (!ls) return false;
   if (ls.running) return true;
+  if (isStandaloneOccupiedSlot(ls)) return true;
   return Boolean(App.running && ["online", "deploying", "acquiring", "paused", "quota_cap"].includes(ls.state));
 }
 
@@ -7366,9 +8069,11 @@ function renderMachineFleet() {
       m.selectedModel?.id || m.selectedModel?.name || "",
       m.keepaliveOnly ? 1 : 0,
       isLiveSlotActive(ls) ? 1 : 0,
+      isStandaloneOccupiedSlot(ls) ? 1 : 0,
       ls.state || "",
       ls.paused ? 1 : 0,
       ls.session || "",
+      ls.keepalive?.process_running ? 1 : 0,
       ls.keepalive?.count || 0,
       ls.deploy_substage || "",
     ].join(":");
@@ -7381,6 +8086,7 @@ function renderMachineFleet() {
     const slotId = getMachineSlotId(m, idx);
     const isEd = idx === App.activeMachineIdx;
     const ls = getLiveSlotForId(slotId);
+    const standaloneOcc = isStandaloneOccupiedSlot(ls);
     const active = isLiveSlotActive(ls);
     const isPausedSlot = Boolean(ls && (ls.paused || ls.state === "paused"));
     const isBusy = App.busyButtons.has(`fleet:${slotId}`);
@@ -7392,7 +8098,17 @@ function renderMachineFleet() {
       ? '<span class="pill ok">✓ 就绪</span>'
       : '<span class="pill warn">待选模型</span>';
     let cardStateCls = "";
-    if (active && ls) {
+    if (standaloneOcc && ls) {
+      const kaOn = Boolean(ls.keepalive?.process_running);
+      const kaCnt = Number(ls.keepalive?.count || 0);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const onSec = Number(ls.online_since || 0) > 0 ? Math.max(0, nowSec - Number(ls.online_since)) : 0;
+      const onClk = onSec > 0 ? ` · ${formatCompactClock(onSec)}` : "";
+      badgeHtml = kaOn
+        ? `<span class="pill ok"><span class="pill-dot is-pulsing"></span>在线 · ${escapeHtml(ls.session)}${kaCnt ? ` ♥#${kaCnt}` : ""}<span class="mono" data-fleet-clock="${slotId}" data-clock-kind="online">${onClk}</span></span>`
+        : `<span class="pill ok"><span class="pill-dot"></span>已纳管 · ${escapeHtml(ls.session)}</span>`;
+      cardStateCls = "is-running";
+    } else if (active && ls) {
       const nowSec = Math.floor(Date.now() / 1000);
       if (ls.state === "online") {
         const kaCnt = Number(ls.keepalive?.count || 0);
@@ -7417,22 +8133,40 @@ function renderMachineFleet() {
       }
     }
 
-    const modelLine = m.keepaliveOnly
-      ? `<div class="fleet-slot-model" style="color:var(--ok-text);">♥ 仅保活模式（不部署模型）</div>`
-      : (hasMod
-        ? `<div class="fleet-slot-model" title="${escapeHtml(m.selectedModel.name)}">${escapeHtml(m.selectedModel.name)}</div>`
-        : `<div class="fleet-slot-model is-empty">尚未选定模型 · 点「⚙ 配置」选模型与显卡</div>`);
-    const routeHint = (!m.keepaliveOnly && hasMod)
-      ? `<span class="mono" style="font-size:11px;color:var(--dim);">model: ${escapeHtml(m.selectedModel.model_id || m.selectedModel.id || m.selectedModel.name)}</span>`
-      : `<span style="font-size:11px;color:var(--dim);">${m.keepaliveOnly ? "抢到即开启双保险防回收" : "选好模型后自动匹配兼容卡"}</span>`;
-    const gpusHtml = (m.gpuPool || []).map(g => `<span class="pill mono">${escapeHtml(gpuShort(g))}</span>`).join("") || '<span class="pill danger">未选显卡</span>';
+    const standaloneGpu = ls?.gpu_short || (ls?.gpu ? gpuShort(ls.gpu) : "");
+    const modelLine = standaloneOcc
+      ? `<div class="fleet-slot-model" style="color:var(--ok-text);">${ls?.keepalive?.process_running ? "♥ 已绑定云端运行中实例 · 独立保活护航中" : "✓ 已绑定云端运行中实例（未开保活）"}${hasMod ? ` · 预设：${escapeHtml(m.selectedModel.name)}` : ""}</div>`
+      : (m.keepaliveOnly
+        ? `<div class="fleet-slot-model" style="color:var(--ok-text);">♥ 仅保活模式（不部署模型）</div>`
+        : (hasMod
+          ? `<div class="fleet-slot-model" title="${escapeHtml(m.selectedModel.name)}">${escapeHtml(m.selectedModel.name)}</div>`
+          : `<div class="fleet-slot-model is-empty">尚未选定模型 · 点「⚙ 配置」选模型与显卡</div>`));
+    const routeHint = standaloneOcc
+      ? `<span style="font-size:11px;color:var(--dim);">当前占用：${escapeHtml(ls.session)}${standaloneGpu ? ` (${escapeHtml(standaloneGpu)})` : ""} · 点「⚙ 配置/换模型」可直接免排队复用</span>`
+      : ((!m.keepaliveOnly && hasMod)
+        ? `<span class="mono" style="font-size:11px;color:var(--dim);">model: ${escapeHtml(m.selectedModel.model_id || m.selectedModel.id || m.selectedModel.name)}</span>`
+        : `<span style="font-size:11px;color:var(--dim);">${m.keepaliveOnly ? "抢到即开启双保险防回收" : "选好模型后自动匹配兼容卡"}</span>`);
+    const gpusHtml = standaloneOcc && standaloneGpu
+      ? `<span class="pill ok mono">${escapeHtml(standaloneGpu)}</span>`
+      : ((m.gpuPool || []).map(g => `<span class="pill mono">${escapeHtml(gpuShort(g))}</span>`).join("") || '<span class="pill danger">未选显卡</span>');
     const delBtn = (list.length > 1 && !active)
       ? `<button type="button" class="btn btn-ghost btn-sm" data-fleet-del="${idx}" title="移除此机器" style="min-height:24px;padding:2px 6px;">✕</button>`
       : "";
     if (!active && !ready) cardStateCls = "is-needs-model";
 
     let opsHtml = "";
-    if (active) {
+    if (standaloneOcc && ls) {
+      const kaOn = Boolean(ls.keepalive?.process_running);
+      const kaBtn = kaOn
+        ? ""
+        : `<button type="button" class="btn btn-sm btn-primary" data-fleet-start-ka="${idx}" ${isBusy ? "disabled" : ""} title="为当前云端实例开启双保险防回收保活">♥ 开启保活</button>`;
+      opsHtml = `
+        <button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，更换或复用部署模型到 ${escapeHtml(ls.session)}">⚙ 配置/换模型</button>
+        ${kaBtn}
+        <button type="button" class="btn btn-sm" data-fleet-gpu="${idx}">GPU / 日志</button>
+        <button type="button" class="btn btn-sm btn-danger" data-fleet-stop-standalone="${idx}" ${isBusy ? "disabled" : ""} title="停止保活并释放云端实例 ${escapeHtml(ls.session)}">⏹ 释放此台</button>
+      `;
+    } else if (active) {
       const pauseBtn = `<button type="button" class="btn btn-sm ${isPausedSlot ? "btn-ok" : "btn-warn"}" data-fleet-pause="${idx}" ${isBusy ? "disabled" : ""}>${isPausedSlot ? "▶ 恢复" : "⏸ 暂停"}</button>`;
       const cfgBtn = `<button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="查看或调整该机器的模型与显卡配置">⚙ 配置</button>`;
       const logBtn = ls?.session
@@ -7441,8 +8175,9 @@ function renderMachineFleet() {
       const stopBtn = `<button type="button" class="btn btn-sm btn-danger" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他槽位">⏹ 仅停止此台</button>`;
       opsHtml = `${cfgBtn}${pauseBtn}${logBtn}${stopBtn}`;
     } else {
+      const startBtnLabel = list.length >= 2 ? "▶ 单独申请此台" : "▶ 开始申请此台";
       opsHtml = `
-        <button type="button" class="btn btn-sm btn-primary" data-fleet-start="${idx}" ${isBusy ? "disabled" : ""} title="单独启动申请这 1 台机器，不影响其他正在运行的机器">▶ 单独申请此台</button>
+        <button type="button" class="btn btn-sm btn-primary" data-fleet-start="${idx}" ${isBusy ? "disabled" : ""} title="${list.length >= 2 ? "单独启动申请这 1 台机器，不影响其他正在运行的机器" : "启动申请这台机器并自动部署上线"}">${startBtnLabel}</button>
         <button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">⚙ 配置模型/显卡</button>
         <label class="fleet-ka-toggle" data-fleet-ka-wrap="${idx}" style="margin-left:auto;">
           <input type="checkbox" data-fleet-ka="${idx}" ${m.keepaliveOnly ? "checked" : ""}>
@@ -7481,8 +8216,42 @@ function renderMachineFleet() {
 
   grid.querySelectorAll("[data-fleet-idx]").forEach(el => {
     el.onclick = ev => {
-      if (ev.target.closest("[data-fleet-del], [data-fleet-ka-wrap], [data-fleet-start], [data-fleet-stop], [data-fleet-pause], [data-fleet-gpu], [data-fleet-config]")) return;
+      if (ev.target.closest("[data-fleet-del], [data-fleet-ka-wrap], [data-fleet-start], [data-fleet-stop], [data-fleet-stop-standalone], [data-fleet-start-ka], [data-fleet-pause], [data-fleet-gpu], [data-fleet-config]")) return;
       openConfigDrawer(Number(el.dataset.fleetIdx), "model");
+    };
+  });
+  grid.querySelectorAll("[data-fleet-stop-standalone]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fleetStopStandalone);
+      const slotId = getMachineSlotId(App.draftMachines[idx], idx);
+      const ls = getLiveSlotForId(slotId);
+      if (!ls?.session) return;
+      openStopInstanceConfirm({
+        session: ls.session,
+        endpoint: ls.endpoint || "",
+        label: `${ls.gpu_short || gpuShort(ls.gpu || "g4")} (${ls.session})`,
+        isOrphan: false,
+      });
+    };
+  });
+  grid.querySelectorAll("[data-fleet-start-ka]").forEach(btn => {
+    btn.onclick = async ev => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fleetStartKa);
+      const slotId = getMachineSlotId(App.draftMachines[idx], idx);
+      const ls = getLiveSlotForId(slotId);
+      if (!ls?.session) return;
+      const busyKey = `fleet:${slotId}`;
+      if (App.busyButtons.has(busyKey)) return;
+      App.busyButtons.add(busyKey);
+      renderMachineFleet();
+      try {
+        await sendAction("start_keepalive", { session: ls.session }, `已为 ${ls.session} 开启防回收保活`);
+      } finally {
+        App.busyButtons.delete(busyKey);
+        renderMachineFleet();
+      }
     };
   });
   grid.querySelectorAll("[data-fleet-config]").forEach(btn => {
@@ -8644,7 +9413,8 @@ function updateDynamicStepTick() {
   }
   updateStepTimers(acquiringLoading, deployLoading);
   updateRealtimeClocks();
-  if (App.cluster && (Number(App.cluster.target_machines || 1) > 1 || (App.cluster.slots?.length || 0) > 1)) {
+  checkOrbAutoExpandTick();
+  if (App.cluster && Array.isArray(App.cluster.slots) && App.cluster.slots.length > 0) {
     updateClusterSlotClocks();
   }
 }
@@ -8764,6 +9534,20 @@ function updateHealthHubAndBanners() {
       orphanB.classList.add("show");
     } else {
       orphanB.classList.remove("show");
+    }
+  }
+
+  const cuB = document.getElementById("cuGuardAlertBanner");
+  if (cuB) {
+    const trig = App.cuGuard?.last_trigger;
+    if (trig && !trig.dismissed && trig.reason) {
+      document.getElementById("cuGuardAlertTitle").textContent =
+        `CU 算力止损保护已触发（${trig.triggered_at || "刚刚"}）`;
+      document.getElementById("cuGuardAlertDesc").textContent =
+        `${trig.reason}；系统已自动停止调度并释放受控显卡以防继续扣费。`;
+      cuB.classList.add("show");
+    } else {
+      cuB.classList.remove("show");
     }
   }
 
@@ -9206,6 +9990,11 @@ async function syncStatus() {
     App.maxUsageSeconds = Number(s.runtime_meta?.max_usage_seconds || 0);
     App.usage = s.usage || null;
     App.roundUsage = s.round_usage || null;
+    App.cuGuard = s.cu_guard || null;
+    if (document.getElementById("settingsModal")?.classList.contains("open")) {
+      updateSettingsLiveCuStrip();
+      updateSettingsCuPreview();
+    }
     App.publicHealth = s.public_health || null;
     App.vpsTunnel = s.vps_tunnel || null;
     App.driveCache = s.drive_cache || null;
@@ -9426,6 +10215,94 @@ function initTimeSelectors() {
   }
 }
 
+function updateSettingsLiveCuStrip() {
+  const balEl = document.getElementById("settingsCuBalanceVal");
+  const rateEl = document.getElementById("settingsCuRateVal");
+  const consEl = document.getElementById("settingsCuConsumedVal");
+  if (balEl) {
+    balEl.textContent = App.usage?.known && App.usage.balance != null
+      ? `${Number(App.usage.balance).toFixed(2)} CU`
+      : "待同步";
+  }
+  if (rateEl) {
+    rateEl.textContent = App.usage?.known && Number(App.usage.rate) > 0
+      ? `${Number(App.usage.rate).toFixed(2)} CU/hr`
+      : "-- CU/hr";
+  }
+  if (consEl) {
+    const ru = App.roundUsage;
+    const cuVal = (ru && ru.available && ru.consumed_cu != null)
+      ? Number(ru.consumed_cu)
+      : (App.cuGuard?.current_consumed != null ? Number(App.cuGuard.current_consumed) : 0);
+    consEl.textContent = `${cuVal.toFixed(2)} CU`;
+  }
+}
+
+function updateSettingsCuPreview() {
+  const maxInp = document.getElementById("cfgMaxConsumedCu");
+  const minInp = document.getElementById("cfgMinRemainingCu");
+  const box = document.getElementById("settingsCuPreviewBox");
+  if (!maxInp || !minInp || !box) return;
+  const maxV = Math.max(0, Number(maxInp.value) || 0);
+  const minV = Math.max(0, Number(minInp.value) || 0);
+
+  document.querySelectorAll('[data-cu-preset="cfgMaxConsumedCu"] .settings-chip').forEach(btn => {
+    btn.classList.toggle("active", Math.abs(Number(btn.dataset.val) - maxV) < 0.001);
+  });
+  document.querySelectorAll('[data-cu-preset="cfgMinRemainingCu"] .settings-chip').forEach(btn => {
+    btn.classList.toggle("active", Math.abs(Number(btn.dataset.val) - minV) < 0.001);
+  });
+
+  const rate = App.usage?.known && Number(App.usage.rate) > 0 ? Number(App.usage.rate) : 0;
+  const curBal = App.usage?.known && App.usage.balance != null ? Number(App.usage.balance) : null;
+  const ru = App.roundUsage;
+  const curConsumed = (ru && ru.available && ru.consumed_cu != null)
+    ? Number(ru.consumed_cu)
+    : (App.cuGuard?.current_consumed != null ? Number(App.cuGuard.current_consumed) : 0);
+  if (minV > 0 && curBal !== null && curBal <= minV) {
+    box.className = "cu-preview-box is-danger";
+    box.textContent = `⚠ 注意：当前账号余额（${curBal.toFixed(2)} CU）已低于或等于设定的保底线（${minV.toFixed(2)} CU），保存后运行中的受控显卡将被立即自动停止释放！`;
+    return;
+  }
+  if (maxV > 0 && (App.running || App.hasMachine) && curConsumed >= maxV) {
+    box.className = "cu-preview-box is-danger";
+    box.textContent = `⚠ 注意：本轮已消耗（${curConsumed.toFixed(2)} CU）已达到或超过设定的上限（${maxV.toFixed(2)} CU），保存后运行中的受控显卡将被立即自动停止释放！`;
+    return;
+  }
+  const parts = [];
+  if (maxV > 0) {
+    const hrHint = rate > 0 ? `（按当前速率约 ${(maxV / rate).toFixed(1)} 小时）` : "";
+    parts.push(`本轮累计消耗达 ${maxV.toFixed(1)} CU${hrHint}`);
+  }
+  if (minV > 0) {
+    const availHint = (curBal !== null && curBal > minV) ? `（当前还可消耗约 ${(curBal - minV).toFixed(1)} CU）` : "";
+    parts.push(`账号余额降至 ≤ ${minV.toFixed(1)} CU${availHint}`);
+  }
+  if (!parts.length) {
+    box.className = "cu-preview-box is-off";
+    box.textContent = "当前未设置 CU 止损上限（仅按下方时间策略或手动停止）。";
+  } else {
+    box.className = "cu-preview-box";
+    box.textContent = `生效规则：当${parts.join("，或")}时，后台将自动停止并释放显卡。`;
+  }
+}
+
+function syncSettingsStopModeCards() {
+  const modeVal = document.getElementById("cfgStopMode")?.value || "at";
+  document.querySelectorAll("#stopModeCards .stop-mode-card").forEach(btn => {
+    const active = btn.dataset.stopMode === modeVal;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+}
+
+function syncSettingsOrbChips() {
+  const curSec = String(App.orbReopenSec);
+  document.querySelectorAll("#settingsOrbIntervalChips .settings-chip").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.orbSec === curSec);
+  });
+}
+
 function fillSettingsModal() {
   const p = App.policy;
   document.getElementById("cfgAutoStartEnabled").checked = Boolean(p.autoStartEnabled);
@@ -9441,9 +10318,11 @@ function fillSettingsModal() {
   if (asHint) {
     asHint.textContent = App.autoStart?.last_msg
       ? `最近记录：${App.autoStart.last_msg}`
-      : "每天到点仅触发一次；若当时已在运行或已有在线显卡会自动略过。";
+      : "每天到点仅触发一次；若当时已在运行、已有在线显卡或余额低于保底线会自动略过。";
   }
 
+  document.getElementById("cfgMaxConsumedCu").value = Number(p.maxConsumedCu || 0);
+  document.getElementById("cfgMinRemainingCu").value = Number(p.minRemainingCu || 0);
   document.getElementById("cfgStopMode").value = p.stopMode === "manual" ? "forever" : (p.stopMode || "at");
   document.getElementById("cfgStopDay").value = p.stopDay || "today";
   document.getElementById("cfgStopHour").value = String(p.stopHour ?? "20").padStart(2, "0");
@@ -9467,13 +10346,19 @@ function fillSettingsModal() {
   if (torchSel) torchSel.value = torchIv;
   const orbSel = document.getElementById("cfgOrbReopenSec");
   if (orbSel) orbSel.value = String(App.orbReopenSec);
+  syncSettingsOrbChips();
   document.getElementById("cfgBrowserNotify").checked = Boolean(p.browserNotify);
   document.getElementById("cfgWebhookUrl").value = p.webhookUrl || "";
+  const autoUpdChk = document.getElementById("cfgSettingsAutoUpdate");
+  if (autoUpdChk) autoUpdChk.checked = Boolean(p.autoUpdate);
+  updateSettingsLiveCuStrip();
+  updateSettingsCuPreview();
   toggleStopFields();
 }
 
 function toggleStopFields() {
   const v = document.getElementById("cfgStopMode").value;
+  syncSettingsStopModeCards();
   document.getElementById("groupStopAt").style.display = v === "at" ? "flex" : "none";
   document.getElementById("groupStopDuration").style.display = v === "duration" ? "flex" : "none";
   const asOn = document.getElementById("cfgAutoStartEnabled").checked;
@@ -9487,6 +10372,9 @@ function toggleStopFields() {
 function collectSettingsModal() {
   const cbStr = document.getElementById("cfgCircuitBreaker").value.trim();
   const cbVal = cbStr === "" ? 20 : Number(cbStr);
+  const maxCuRaw = Math.max(0, Math.min(10000, Number(document.getElementById("cfgMaxConsumedCu").value) || 0));
+  const minCuRaw = Math.max(0, Math.min(10000, Number(document.getElementById("cfgMinRemainingCu").value) || 0));
+  const autoUpdEl = document.getElementById("cfgSettingsAutoUpdate");
   return {
     gpuPool: App.draftPool.length ? App.draftPool : getPoolOf(App.policy),
     targetMachines: App.draftTargetMachines || Number(App.policy.targetMachines || 1),
@@ -9500,6 +10388,8 @@ function collectSettingsModal() {
     stopHour: document.getElementById("cfgStopHour").value,
     stopMinute: document.getElementById("cfgStopMinute").value,
     stopDuration: Number(document.getElementById("cfgStopDuration").value) || 120,
+    maxConsumedCu: Math.round(maxCuRaw * 100) / 100,
+    minRemainingCu: Math.round(minCuRaw * 100) / 100,
     retryWait: Number(document.getElementById("cfgRetry").value) || 90,
     maxRetryWait: Number(document.getElementById("cfgMaxRetry").value) || 600,
     circuitBreaker: Number.isNaN(cbVal) ? 20 : cbVal,
@@ -9511,7 +10401,7 @@ function collectSettingsModal() {
     keepaliveTorchInterval: Number(document.getElementById("cfgKeepaliveTorchInterval").value) || 300,
     browserNotify: document.getElementById("cfgBrowserNotify").checked,
     webhookUrl: document.getElementById("cfgWebhookUrl").value.trim(),
-    autoUpdate: Boolean(App.policy?.autoUpdate),
+    autoUpdate: autoUpdEl ? Boolean(autoUpdEl.checked) : Boolean(App.policy?.autoUpdate),
   };
 }
 
@@ -10054,8 +10944,22 @@ document.addEventListener("DOMContentLoaded", () => {
     const idx = App.activeMachineIdx;
     syncCurrentDraftToActiveMachine();
     const m = App.draftMachines[idx];
+    const slotId = getMachineSlotId(m, idx);
+    const ls = getLiveSlotForId(slotId);
     const hasPool = Boolean(m && Array.isArray(m.gpuPool) && m.gpuPool.length);
     const hasMod = Boolean(m && m.selectedModel && (m.selectedModel.id || m.selectedModel.file || m.selectedModel.name));
+    if (isStandaloneOccupiedSlot(ls)) {
+      if (!hasMod) {
+        setConfigDrawerTab("model");
+        showToast("请先选择一个兼容模型再复用部署");
+        return;
+      }
+      const saved = await persistDraftConfig(true);
+      if (!saved) return;
+      closeConfigDrawer();
+      await sendAction("redeploy", { session: ls.session }, `已触发复用部署到 ${ls.session}`);
+      return;
+    }
     if (!hasPool) {
       setConfigDrawerTab("gpu");
       showToast("请先至少选择 1 张兼容显卡");
@@ -10094,7 +10998,8 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => setMobileTab(btn.dataset.mobTab));
   });
 
-  // 底部悬浮灵动状态岛交互：点击胶囊原地展开/缩回，无全屏遮罩零打扰
+  // 底部悬浮灵动状态岛交互：自由拖动 + 点击胶囊原地展开/缩回 + 准确倒计时展开
+  initOrbDragHandlers();
   const applyOrbReopenSec = rawVal => {
     const v = Number(rawVal);
     App.orbReopenSec = Number.isFinite(v) && v >= 0 && v <= 600 ? v : 60;
@@ -10103,8 +11008,56 @@ document.addEventListener("DOMContentLoaded", () => {
     if (cfgSel) cfgSel.value = String(App.orbReopenSec);
     const quickSel = document.getElementById("orbQuickReopenSec");
     if (quickSel) quickSel.value = String(App.orbReopenSec);
+    syncSettingsOrbChips();
+    armOrbAutoExpand(true);
     updateStatusOrbContent();
   };
+  document.getElementById("btnOrbResetPos")?.addEventListener("click", ev => {
+    ev.stopPropagation();
+    resetOrbCustomPosition(true);
+  });
+  document.getElementById("btnSettingsResetOrbPos")?.addEventListener("click", () => {
+    resetOrbCustomPosition(true);
+  });
+  document.querySelectorAll("#settingsOrbIntervalChips .settings-chip").forEach(btn => {
+    btn.addEventListener("click", () => {
+      applyOrbReopenSec(btn.dataset.orbSec);
+      showToast(App.orbReopenSec > 0 ? `已设为收起后 ${formatOrbIntervalLabel(App.orbReopenSec)}` : "已关闭自动展开（仅常驻胶囊）");
+    });
+  });
+  document.querySelectorAll("#stopModeCards .stop-mode-card").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const sel = document.getElementById("cfgStopMode");
+      if (sel) sel.value = btn.dataset.stopMode || "at";
+      toggleStopFields();
+    });
+  });
+  document.querySelectorAll("[data-cu-preset] .settings-chip").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const row = btn.closest("[data-cu-preset]");
+      const inp = document.getElementById(row?.dataset?.cuPreset || "");
+      if (inp) {
+        inp.value = btn.dataset.val || "0";
+        updateSettingsCuPreview();
+      }
+    });
+  });
+  ["cfgMaxConsumedCu", "cfgMinRemainingCu"].forEach(id => {
+    document.getElementById(id)?.addEventListener("input", updateSettingsCuPreview);
+  });
+  document.getElementById("btnAlertOpenCuSettings")?.addEventListener("click", () => {
+    fillSettingsModal();
+    document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
+      const active = b.dataset.pane === "paneStop";
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll("#settingsModal .tab-pane").forEach(p => p.classList.toggle("active", p.id === "paneStop"));
+    openModal("settingsModal");
+  });
+  document.getElementById("btnDismissCuGuardAlert")?.addEventListener("click", async () => {
+    await sendAction("dismiss_cu_guard", {}, "已关闭 CU 止损提醒");
+  });
   const toggleIslandOpen = () => {
     if (App.orbOpen) {
       closeStatusOrb(true);
@@ -10138,6 +11091,7 @@ document.addEventListener("DOMContentLoaded", () => {
     openLogsWithFilter(def.source, def.level, { expand: true, scroll: true });
   };
   document.getElementById("islandBar").addEventListener("click", ev => {
+    if (Date.now() < App.orbSuppressClickUntil) return;
     if (ev.target.closest("button, .island-bar-right")) return;
     toggleIslandOpen();
   });
@@ -11083,10 +12037,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("cfgStopMode").onchange = toggleStopFields;
   document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(btn => {
     btn.onclick = () => {
-      document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => b.classList.remove("active"));
-      document.querySelectorAll("#settingsModal .tab-pane").forEach(p => p.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById(btn.dataset.pane)?.classList.add("active");
+      document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      document.querySelectorAll("#settingsModal .tab-pane").forEach(p => p.classList.toggle("active", p.id === btn.dataset.pane));
     };
   });
   document.getElementById("btnTestWebhook").onclick = async ev => {
