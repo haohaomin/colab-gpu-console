@@ -3328,6 +3328,127 @@ body.config-drawer-open {
   .pill-dot.is-pulsing::after, .island-live-dot.is-pulsing::after { display: none !important; }
   .rail-step.is-loading::after { width: 100%; transform: none !important; animation: none !important; }
 }
+/* ===== 在线版本提示与远程更新 ===== */
+.version-pill-btn {
+  cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+  font-family: var(--mono);
+}
+.version-pill-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}
+.version-pill-btn.has-update {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok-text, var(--ok));
+  border-color: color-mix(in srgb, var(--ok) 48%, transparent);
+}
+.version-pill-btn .upd-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+  margin-right: 4px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 24%, transparent);
+}
+.update-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
+  color: var(--fg);
+}
+.update-banner.show {
+  display: flex;
+  flex-wrap: wrap;
+}
+.update-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.update-meta-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2, var(--bg));
+}
+.update-meta-label {
+  font-size: 11px;
+  color: var(--dim);
+  margin-bottom: 4px;
+}
+.update-meta-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.update-notes-box {
+  max-height: 190px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2, var(--bg));
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--muted);
+  margin: 10px 0;
+}
+.update-progress-box {
+  display: none;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 9%, var(--panel));
+  font-size: 12.5px;
+  color: var(--fg);
+  margin: 10px 0;
+  line-height: 1.5;
+}
+.update-progress-box.show { display: block; }
+.update-progress-box.err {
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+}
+.update-progress-box.ok {
+  border-color: color-mix(in srgb, var(--ok) 48%, var(--border));
+  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
+}
+.update-cmd-row {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--panel-2, var(--bg));
+  margin-top: 8px;
+  font-size: 12px;
+}
+.update-cmd-row.show { display: flex; flex-wrap: wrap; }
+.update-auto-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2, var(--bg));
+  margin-top: 10px;
+}
 </style>
 </head>
 <body>
@@ -3342,7 +3463,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <span class="pill accent">v6.2</span>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.2.1</button>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
         </div>
@@ -3394,6 +3515,7 @@ body.config-drawer-open {
             <button type="button" class="btn btn-sm" id="btnSoundToggle" title="抢到显卡、模型上线或异常熔断时播放清脆提示音">🔔 提示音: 开</button>
             <button type="button" class="btn btn-sm" id="btnTopDiag" title="单次测试 Colab CPU/T4/G4 官方 API 连通性并自动释放">🩺 连通自检</button>
             <button type="button" class="btn btn-sm" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">📟 远端日志</button>
+            <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" title="检查 GitHub 远程最新版本或一键在线热更新">🔄 检查更新</button>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuOrb">🏝️ 展开/收起灵动岛</button>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSettings">⚙ 高级设置</button>
           </div>
@@ -3450,6 +3572,18 @@ body.config-drawer-open {
         <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
           <button type="button" class="btn btn-sm btn-primary" id="btnBannerAdoptOrphan">一键认领</button>
           <button type="button" class="btn btn-sm btn-danger" id="btnBannerStopOrphan">强制释放止损</button>
+        </div>
+      </section>
+
+      <!-- 远端新版本升级提醒条（仅发现更新版本且未静音时展示） -->
+      <section class="update-banner" id="updateBanner" role="status" aria-live="polite">
+        <div style="min-width:0;">
+          <strong id="updateBannerTitle">发现新版本可用</strong>
+          <div id="updateBannerDesc" style="font-size:12px; color:var(--muted); margin-top:2px;">支持自动备份与原地热重启，运行中的 Colab 显卡实例不会释放。</div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
+          <button type="button" class="btn btn-sm btn-ok" id="btnBannerOpenUpdate">查看并在线更新</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnBannerDismissUpdate">暂不提醒</button>
         </div>
       </section>
 
@@ -4598,6 +4732,63 @@ body.config-drawer-open {
     </div>
   </div>
 
+  <!-- 在线版本检测与远程热更新弹窗 -->
+  <div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+    <div class="modal-panel" style="max-width:560px;">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title" id="updateModalTitle">版本检查与在线远程更新</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;" id="updateModalSub">检查 GitHub 官方发布版本，支持自动备份、语法预检与不释放 GPU 的原地热重启</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="updateModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="update-meta-grid">
+          <div class="update-meta-card">
+            <div class="update-meta-label">当前运行版本</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.2.1</div>
+          </div>
+          <div class="update-meta-card">
+            <div class="update-meta-label">远程最新版本</div>
+            <div class="update-meta-val mono" id="updateLatestVer">检查中…</div>
+          </div>
+        </div>
+
+        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:12px; color:var(--muted);">
+          <span id="updateMetaExtra">仓库：panda-z519/colab-gpu-console</span>
+          <a id="updateReleaseLink" href="https://github.com/panda-z519/colab-gpu-console/releases" target="_blank" rel="noopener noreferrer" style="color:var(--accent); text-decoration:none;">查看 GitHub Releases ↗</a>
+        </div>
+
+        <div class="update-progress-box" id="updateProgressBox"></div>
+
+        <div class="update-cmd-row" id="updateCmdRow">
+          <code class="mono" id="updateCmdText" style="word-break:break-all;">git pull &amp;&amp; docker compose up -d --build</code>
+          <button type="button" class="btn btn-sm" id="btnCopyUpdateCmd">复制命令</button>
+        </div>
+
+        <div class="update-notes-box" id="updateNotesBox">暂无更新说明</div>
+
+        <div class="update-auto-row">
+          <div style="min-width:0;">
+            <div style="font-size:13px; font-weight:600; color:var(--fg);">发现兼容新版本时自动远程热更新</div>
+            <div style="font-size:11.5px; color:var(--muted); margin-top:2px; line-height:1.45;">仅在无抢卡/部署任务且 Python 依赖无变更时自动触发，更新过程保留运行中 GPU 实例并在失败时自动回滚。</div>
+          </div>
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; flex-shrink:0; font-size:12px;">
+            <input type="checkbox" id="cfgAutoUpdateToggle">
+            <span id="cfgAutoUpdateLabel">关闭</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" id="btnCheckUpdateNow">🔄 立即检查更新</button>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn btn-sm btn-ghost" data-close-modal="updateModal">关闭</button>
+          <button type="button" class="btn btn-sm btn-ok" id="btnApplyUpdateNow" disabled>立即在线更新</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <!-- 手机端底部原生 4-Tab 导航栏（仅 <= 768px 展示，自动适配刘海/安全区） -->
@@ -4681,6 +4872,10 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
+  version: "6.2.1",
+  updateInfo: null,
+  updatePollTimer: 0,
+  updateRestartWatchTimer: 0,
   endpoint: {
     base_url: `http://${window.location.hostname || "127.0.0.1"}:18080`,
     display_host: window.location.hostname || "127.0.0.1",
@@ -9032,6 +9227,12 @@ async function syncStatus() {
     App.acquireMetrics = s.acquire_metrics || null;
     App.acquireAlert = s.acquire_alert || null;
     App.external = s.external || null;
+    if (s.version) App.version = String(s.version);
+    if (s.update && typeof s.update === "object") {
+      const prevRuntime = App.updateInfo && App.updateInfo.runtime ? App.updateInfo.runtime : null;
+      App.updateInfo = { ...s.update, runtime: s.update.runtime || prevRuntime };
+      if (typeof renderUpdateUI === "function") renderUpdateUI();
+    }
     if (s.endpoint) App.endpoint = resolveDisplayEndpoint(s.endpoint);
 
     // 多通道强感知提醒（冻结横幅 + 清脆提示音 + 页签标题 + 桌面通知）
@@ -9310,6 +9511,7 @@ function collectSettingsModal() {
     keepaliveTorchInterval: Number(document.getElementById("cfgKeepaliveTorchInterval").value) || 300,
     browserNotify: document.getElementById("cfgBrowserNotify").checked,
     webhookUrl: document.getElementById("cfgWebhookUrl").value.trim(),
+    autoUpdate: Boolean(App.policy?.autoUpdate),
   };
 }
 
@@ -10929,6 +11131,299 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } finally { b.disabled = false; }
   };
+
+  // ===== 在线版本检查与远程热更新 =====
+  const UPDATE_DISMISS_KEY = "colab_dismissed_update_ver";
+  function getDismissedUpdateVer() {
+    try { return String(localStorage.getItem(UPDATE_DISMISS_KEY) || ""); } catch (_) { return ""; }
+  }
+  function setDismissedUpdateVer(ver) {
+    try { localStorage.setItem(UPDATE_DISMISS_KEY, String(ver || "")); } catch (_) {}
+  }
+
+  window.renderUpdateUI = function renderUpdateUI() {
+    const info = App.updateInfo || {};
+    const curVer = String(info.current_version || App.version || "6.2.0");
+    const latestVer = String(info.latest_version || "");
+    const hasUpdate = Boolean(info.has_update && latestVer);
+    const apply = info.apply_state || {};
+    const runtime = info.runtime || null;
+
+    const pillBtn = document.getElementById("btnVersionUpdate");
+    if (pillBtn) {
+      pillBtn.classList.toggle("has-update", hasUpdate);
+      if (hasUpdate) {
+        pillBtn.innerHTML = `<span class="upd-dot" aria-hidden="true"></span>v${escapeHtml(curVer)} → v${escapeHtml(latestVer)}`;
+        pillBtn.title = `发现新版本 v${latestVer}，点击查看更新说明并一键在线升级`;
+      } else {
+        pillBtn.textContent = `v${curVer}`;
+        pillBtn.title = `当前版本 v${curVer}，点击检查远程更新`;
+      }
+    }
+
+    const banner = document.getElementById("updateBanner");
+    if (banner) {
+      const dismissed = getDismissedUpdateVer();
+      const showBanner = hasUpdate && dismissed !== latestVer && !apply.in_progress;
+      banner.classList.toggle("show", showBanner);
+      if (showBanner) {
+        const titleEl = document.getElementById("updateBannerTitle");
+        const descEl = document.getElementById("updateBannerDesc");
+        if (titleEl) titleEl.textContent = `发现新版本 v${latestVer}（当前 v${curVer}）`;
+        if (descEl) {
+          descEl.textContent = info.release_name && info.release_name !== info.latest_tag
+            ? `${info.release_name} · 支持自动备份与原地热重启，运行中的 Colab 显卡实例不会释放。`
+            : "支持自动备份、语法预检与原地热重启，运行中的 Colab 显卡实例不会释放。";
+        }
+      }
+    }
+
+    const curEl = document.getElementById("updateCurVer");
+    const latestEl = document.getElementById("updateLatestVer");
+    const extraEl = document.getElementById("updateMetaExtra");
+    const linkEl = document.getElementById("updateReleaseLink");
+    const notesEl = document.getElementById("updateNotesBox");
+    const progEl = document.getElementById("updateProgressBox");
+    const cmdRow = document.getElementById("updateCmdRow");
+    const cmdText = document.getElementById("updateCmdText");
+    const applyBtn = document.getElementById("btnApplyUpdateNow");
+    const autoToggle = document.getElementById("cfgAutoUpdateToggle");
+    const autoLabel = document.getElementById("cfgAutoUpdateLabel");
+
+    if (curEl) curEl.textContent = `v${curVer}`;
+    if (latestEl) {
+      if (info.enabled === false) latestEl.textContent = "已禁用检查";
+      else if (latestVer) latestEl.textContent = hasUpdate ? `v${latestVer}（可更新）` : `v${latestVer}（已是最新）`;
+      else if (info.error) latestEl.textContent = "检查失败";
+      else latestEl.textContent = "未检查";
+    }
+    if (extraEl) {
+      const envTag = runtime ? (runtime.is_docker ? "Docker 容器" : (runtime.is_git_repo ? "本机 Git 仓库" : "本机源码目录")) : "检测中";
+      const checkedPart = info.checked_at ? ` · 上次检查 ${info.checked_at}` : "";
+      extraEl.textContent = `仓库：${info.repo || "panda-z519/colab-gpu-console"} · 环境：${envTag}${checkedPart}`;
+    }
+    if (linkEl && info.release_url && /^https:\/\/github\.com\//i.test(String(info.release_url))) {
+      linkEl.href = String(info.release_url);
+    }
+    if (notesEl) {
+      if (info.release_notes) notesEl.textContent = info.release_notes;
+      else if (info.error) notesEl.textContent = info.error;
+      else if (latestVer && !hasUpdate) notesEl.textContent = `当前已是最新正式版本 v${curVer}。`;
+      else notesEl.textContent = "点击「立即检查更新」拉取 GitHub 最新发布日志。";
+    }
+
+    if (progEl) {
+      let msg = "";
+      let cls = "update-progress-box";
+      if (apply.in_progress || apply.stage === "restarting") {
+        msg = apply.message || "正在执行在线远程更新…";
+        cls += " show";
+      } else if (apply.stage === "failed" || apply.stage === "requires_rebuild") {
+        msg = apply.message || apply.error || "更新未完成";
+        cls += " show err";
+      } else if (apply.stage === "done") {
+        msg = apply.message || "更新已完成";
+        cls += " show ok";
+      } else if (info.error) {
+        msg = info.error;
+        cls += " show err";
+      } else if (hasUpdate && runtime && !runtime.can_hot_update && runtime.block_reason) {
+        msg = runtime.block_reason;
+        cls += " show err";
+      } else if (hasUpdate && runtime && runtime.is_docker) {
+        msg = "Docker 环境提示：容器内在线热更新会立即生效且不释放 GPU；若后续重建容器，建议同步在宿主机执行下方持久化升级命令。";
+        cls += " show";
+      }
+      progEl.className = cls;
+      progEl.textContent = msg;
+    }
+
+    if (cmdRow && cmdText) {
+      const cmd = apply.upgrade_cmd || (runtime && runtime.upgrade_cmd) || "";
+      const showCmd = Boolean(cmd && (apply.requires_rebuild || (runtime && (runtime.is_docker || !runtime.can_hot_update))));
+      cmdRow.classList.toggle("show", showCmd);
+      if (cmd) cmdText.textContent = cmd;
+    }
+
+    if (autoToggle && autoLabel) {
+      const on = Boolean(info.auto_update_enabled ?? App.policy?.autoUpdate);
+      autoToggle.checked = on;
+      autoLabel.textContent = on ? "已开启" : "关闭";
+    }
+
+    if (applyBtn) {
+      const canClick = Boolean(
+        hasUpdate
+        && info.enabled !== false
+        && !apply.in_progress
+        && (!runtime || runtime.can_hot_update)
+      );
+      applyBtn.disabled = !canClick;
+      if (apply.in_progress || apply.stage === "restarting") {
+        applyBtn.textContent = apply.stage === "restarting" ? "热重启恢复中…" : "正在更新…";
+      } else if (hasUpdate) {
+        applyBtn.textContent = `立即更新至 v${latestVer}`;
+      } else {
+        applyBtn.textContent = "已是最新版本";
+      }
+    }
+  };
+
+  async function fetchUpdateStatus(force = false) {
+    const res = await apiRequest(`/api/update/status${force ? "?force=1" : ""}`);
+    if (res && res.update) {
+      App.updateInfo = res.update;
+      renderUpdateUI();
+    }
+    return res?.update || null;
+  }
+
+  function stopUpdatePolling() {
+    if (App.updatePollTimer) { clearInterval(App.updatePollTimer); App.updatePollTimer = 0; }
+    if (App.updateRestartWatchTimer) { clearInterval(App.updateRestartWatchTimer); App.updateRestartWatchTimer = 0; }
+  }
+
+  function watchServerRestartAfterUpdate(targetVer, prevVer) {
+    stopUpdatePolling();
+    const beforeVer = String(prevVer || App.version || "");
+    let tries = 0;
+    let sawDisconnect = false;
+    App.updateRestartWatchTimer = setInterval(async () => {
+      tries += 1;
+      try {
+        const resp = await fetch("/healthz", { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          const ver = String(data.version || "");
+          const versionChanged = Boolean((targetVer && ver === targetVer) || (ver && beforeVer && ver !== beforeVer));
+          if (versionChanged || (sawDisconnect && tries >= 2)) {
+            stopUpdatePolling();
+            showToast(`控制台已更新至 v${ver || targetVer}，正在刷新页面…`);
+            setTimeout(() => window.location.reload(), 900);
+          }
+        }
+      } catch (_) {
+        // 服务正在热重启短暂断连属于正常现象
+        sawDisconnect = true;
+      }
+      if (tries >= 45) {
+        stopUpdatePolling();
+        showToast("等待服务热重启超时，请手动刷新页面确认版本");
+      }
+    }, 1500);
+  }
+
+  function startUpdateProgressPolling(targetVer, prevVer) {
+    stopUpdatePolling();
+    const beforeVer = String(prevVer || App.version || "");
+    App.updatePollTimer = setInterval(async () => {
+      try {
+        const info = await fetchUpdateStatus(false);
+        const st = info?.apply_state || {};
+        if (st.stage === "restarting") {
+          watchServerRestartAfterUpdate(st.target_version || targetVer, beforeVer);
+        } else if (!st.in_progress) {
+          stopUpdatePolling();
+          if (st.stage === "failed" || st.stage === "requires_rebuild") {
+            showToast(st.message || "更新未完成，请查看弹窗说明");
+          } else if (st.stage === "done") {
+            showToast(st.message || "更新已完成");
+          }
+        }
+      } catch (err) {
+        // 仅在网络层断连（服务进入原地热重启）时切入重启监测；401/500 等明确业务错误停止轮询并提示
+        const msg = String(err?.message || "");
+        if (/HTTP\s+[45]\d\d|未授权/i.test(msg)) {
+          stopUpdatePolling();
+          showToast(`更新进度查询失败：${msg}`);
+        } else {
+          watchServerRestartAfterUpdate(targetVer, beforeVer);
+        }
+      }
+    }, 1200);
+  }
+
+  async function openUpdateModal(force = false) {
+    openModal("updateModal");
+    renderUpdateUI();
+    try {
+      const info = await fetchUpdateStatus(force);
+      const st = info?.apply_state || {};
+      if (st.stage === "restarting") {
+        watchServerRestartAfterUpdate(st.target_version || info?.latest_version || "", info?.current_version || App.version);
+      } else if (st.in_progress) {
+        startUpdateProgressPolling(st.target_version || info?.latest_version || "", info?.current_version || App.version);
+      }
+    } catch (err) {
+      showToast(`检查更新失败：${err.message}`);
+    }
+  }
+
+  document.getElementById("btnVersionUpdate")?.addEventListener("click", () => openUpdateModal(false));
+  document.getElementById("btnTopCheckUpdate")?.addEventListener("click", () => {
+    document.getElementById("topMoreMenu")?.classList.remove("open");
+    openUpdateModal(true);
+  });
+  document.getElementById("btnBannerOpenUpdate")?.addEventListener("click", () => openUpdateModal(false));
+  document.getElementById("btnBannerDismissUpdate")?.addEventListener("click", () => {
+    const ver = App.updateInfo?.latest_version || "";
+    if (ver) setDismissedUpdateVer(ver);
+    document.getElementById("updateBanner")?.classList.remove("show");
+  });
+  document.getElementById("btnCheckUpdateNow")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const info = await fetchUpdateStatus(true);
+      if (info?.error) showToast(info.error);
+      else if (info?.has_update) showToast(`发现新版本 v${info.latest_version}`);
+      else showToast(`当前已是最新版本 v${info?.current_version || App.version}`);
+    } catch (err) {
+      showToast(`检查更新失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("btnCopyUpdateCmd")?.addEventListener("click", async () => {
+    const txt = document.getElementById("updateCmdText")?.textContent?.trim() || "";
+    if (!txt) return;
+    await copyToClipboard(txt, "升级命令");
+  });
+  document.getElementById("cfgAutoUpdateToggle")?.addEventListener("change", async ev => {
+    const checked = Boolean(ev.currentTarget.checked);
+    const label = document.getElementById("cfgAutoUpdateLabel");
+    if (label) label.textContent = checked ? "已开启" : "关闭";
+    try {
+      const res = await apiRequest("/api/config", { method: "POST", body: JSON.stringify({ autoUpdate: checked }) });
+      App.policy = { ...App.policy, ...(res.config || { autoUpdate: checked }) };
+      if (App.updateInfo) App.updateInfo.auto_update_enabled = checked;
+      showToast(checked ? "已开启空闲时自动远程热更新" : "已关闭自动远程热更新");
+    } catch (err) {
+      ev.currentTarget.checked = !checked;
+      if (label) label.textContent = !checked ? "已开启" : "关闭";
+      showToast(`保存自动更新设置失败：${err.message}`);
+    }
+  });
+  document.getElementById("btnApplyUpdateNow")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    const targetVer = App.updateInfo?.latest_version || "";
+    btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/update/apply", {
+        method: "POST",
+        body: JSON.stringify({ force_check: false }),
+      });
+      if (res && res.update) {
+        App.updateInfo = res.update;
+        renderUpdateUI();
+      }
+      showToast(res?.msg || "已启动在线远程更新");
+      startUpdateProgressPolling(targetVer, App.updateInfo?.current_version || App.version);
+    } catch (err) {
+      showToast(`启动更新失败：${err.message}`);
+      renderUpdateUI();
+    }
+  });
 });
 </script>
 </body>

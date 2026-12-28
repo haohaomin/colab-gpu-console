@@ -20,6 +20,7 @@
 - **原生 Google Drive API v3 缓存加速（零 `rclone` 入 Colab）**：本地容器仅提取短效 `access_token` 与文件清单，远端 Colab 容器纯 `curl` 直连 Drive API v3 拉取与后台异步回传模型缓存，不在 Colab 内安装或运行 `rclone`。
 - **双保险保活、已有实例纳管与热重启零释放**：支持内核 `colab exec` + 短命 CUDA 微计算双保险保活；自动识别云端已有或未纳管 `[?]` 孤儿实例，支持逐台接管保活、复用部署或止损释放；控制台热重启可无感接管运行中实例，并实时统计本轮算力消耗。
 - **底部悬浮灵动岛 + 安全纵深防御**：不遮挡背景页的底部悬浮状态岛（实时计时、余额/消耗、快捷复制入口与保活心跳）；内置白名单路由、写接口同源校验、控制台令牌（`COLAB_CONSOLE_AUTH_TOKEN`）、同端口 `/v1` Fail-Closed 鉴权、Webhook 防内网 SSRF、前后端统一日志脱敏与非 root 容器运行。
+- **在线版本检测与安全远程热更新**：后台定时检查 GitHub Releases 新版本，在顶栏与顶部横幅主动提醒；支持网页一键（或开启空闲自动）拉取官方归档、执行路径安全校验与语法预检、自动备份旧版并完成**不释放运行中 GPU 的原地热重启**，失败自动回滚。
 
 ---
 
@@ -156,6 +157,9 @@ COLAB_TRUST_PROXY_HEADERS=1
 | `LOCAL_FORWARD_BIND` | `127.0.0.1`（容器内 `0.0.0.0`） | 本机端口转发与统一网关监听地址；宿主机直跑默认仅回环 |
 | `VISION_MEMORY_BUDGET` | `1GiB` | NInfer 视觉模块显存预算（支持 `MiB` / `GiB`） |
 | `COLAB_API_PROJECT` | 空（自动发现） | 可选，显式指定调用官方 Colab API 时使用的 GCP 项目 ID |
+| `COLAB_UPDATE_REPO` | `panda-z519/colab-gpu-console` | 在线检查更新与远程拉取的 GitHub 仓库（`owner/repo`） |
+| `COLAB_UPDATE_CHECK_DISABLED` | 空（开启检查） | 设为 `1` 可彻底关闭远程版本检查与在线更新接口（适合离线或强隐私环境） |
+| `COLAB_AUTO_UPDATE` | 空（关闭） | 设为 `1`（或在网页更新弹窗打开开关）后，在无抢卡/部署且依赖未变更时自动远程热更新 |
 
 ---
 
@@ -212,6 +216,7 @@ colab-gpu-console/
 ├── app/
 │   ├── server.py               纯标准库 HTTP 服务、网页向导 API、同端口 /v1 代理、进程调度与安全防护
 │   ├── gateway.py              单端口统一 OpenAI 模型路由网关（按 model 路由与同名轮询负载均衡）
+│   ├── updater.py              在线版本检测（GitHub Releases）、归档安全校验与原地热更新回滚引擎
 │   └── model_catalog.py        6 机型显存匹配、Drive 异步索引扫描与 Hugging Face 公开检索
 ├── web/
 │   └── index.html              单页控制台前端（向导配置、多机编排、已有实例管理、灵动状态岛与日志）

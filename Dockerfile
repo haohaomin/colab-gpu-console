@@ -52,7 +52,7 @@ RUN chmod +x /app/colab.sh /app/scripts/ninfer/*.sh /app/scripts/ninfer/colab_ap
        /home/colab/.local/share/python_keyring \
        /home/colab/.ssh \
     && chmod 700 /home/colab/.ssh \
-    && chown -R colab:colab /app/private /home/colab
+    && chown -R colab:colab /app /home/colab
 
 USER colab
 WORKDIR /app

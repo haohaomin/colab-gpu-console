@@ -42,8 +42,9 @@ if _APP_DIR not in sys.path:
 
 import gateway  # noqa: E402
 import model_catalog  # noqa: E402
+import updater  # noqa: E402
 
-APP_VERSION = "6.2.0"
+APP_VERSION = "6.2.1"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -589,6 +590,7 @@ DEFAULT_CONFIG = {
     "stopDuration": 120,
     "browserNotify": False,
     "webhookUrl": "",
+    "autoUpdate": False,
 }
 
 
@@ -761,6 +763,7 @@ def normalize_config(raw):
         "stopDuration": clamp_int(src.get("stopDuration", 120), 10, 1440, 120),
         "browserNotify": bool(src.get("browserNotify", False)),
         "webhookUrl": webhook,
+        "autoUpdate": bool(src.get("autoUpdate", False)),
     }
 
 
@@ -4155,11 +4158,130 @@ def maybe_trigger_auto_start(now_dt=None):
             DIAG_LOCK.release()
 
 
+_ACTIVE_HTTPD = None
+_SERVER_REEXEC_REQUESTED = threading.Event()
+_UPDATE_MANAGER_LOCK = threading.Lock()
+_UPDATE_MANAGER = None
+_UPDATE_MANAGER_KEY = None
+
+
+def _is_auto_update_enabled(cfg=None):
+    """优先使用 console_config.json 中显式保存的 autoUpdate；若尚未显式写入该键，则回退 COLAB_AUTO_UPDATE 环境变量。"""
+    explicit_set = False
+    if CONFIG_FILE.is_file():
+        try:
+            raw_file = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw_file, dict) and "autoUpdate" in raw_file:
+                explicit_set = True
+        except Exception:
+            pass
+    c = cfg if isinstance(cfg, dict) else load_config()
+    if explicit_set:
+        return bool(c.get("autoUpdate", False))
+    env_flag = (os.environ.get("COLAB_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes", "on")
+    return bool(c.get("autoUpdate", False)) or env_flag
+
+
+def _is_safe_for_auto_update():
+    """仅当未处于抢卡、部署、自检或停止操作中时允许空闲自动热更新。"""
+    if is_stopping() or _is_explicit_stop_active():
+        return False
+    if ACTIVE_OP_STATE.get("kind"):
+        return False
+    pid, _ = get_running_process()
+    if pid and (has_child_process(pid, "acquire-gpu.sh") or has_child_process(pid, "deploy-unified.sh")):
+        return False
+    try:
+        if SLOTS_FILE.is_file():
+            slots_data = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+            for item in slots_data.get("slots") or []:
+                if str(item.get("state") or "") in ("acquiring", "deploying", "stopping"):
+                    return False
+    except Exception:
+        pass
+    return True
+
+
+def _request_process_hot_restart(target_version=""):
+    """延迟 0.6s 确保更新接口响应发完后立即拒流，再执行保留 GPU 的原地热重启。"""
+    def _worker():
+        time.sleep(0.6)
+        _SERVER_REEXEC_REQUESTED.set()
+        try:
+            stop_unified_gateway()
+        except Exception:
+            pass
+        try:
+            _prepare_hot_restart_detach()
+        except Exception:
+            pass
+        httpd = _ACTIVE_HTTPD
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True, name="console-hot-reexec").start()
+
+
+def _log_updater_event(message):
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        lf = LOG_DIR / "console-update.log"
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(lf, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {redact_secrets(message)}\n")
+    except OSError:
+        pass
+    print(f"[updater] {redact_secrets(message)}", flush=True)
+
+
+def get_update_manager():
+    """获取或按当前 ROOT/PRIVATE_DIR 重建线程安全的在线更新管理器。"""
+    global _UPDATE_MANAGER, _UPDATE_MANAGER_KEY
+    key = (str(ROOT), str(PRIVATE_DIR), str(APP_VERSION))
+    with _UPDATE_MANAGER_LOCK:
+        if _UPDATE_MANAGER is None or _UPDATE_MANAGER_KEY != key:
+            _UPDATE_MANAGER = updater.UpdateManager(
+                root_dir=ROOT,
+                private_dir=PRIVATE_DIR,
+                current_version=APP_VERSION,
+                restart_callback=_request_process_hot_restart,
+                can_auto_update_callback=_is_safe_for_auto_update,
+                log_callback=_log_updater_event,
+            )
+            _UPDATE_MANAGER_KEY = key
+        return _UPDATE_MANAGER
+
+
+def _update_check_daemon():
+    """后台非阻塞检查远端新版本；若用户开启自动更新则在安全空闲态自动热更新。"""
+    time.sleep(4.0)
+    while not _SERVER_REEXEC_REQUESTED.is_set():
+        try:
+            auto_on = _is_auto_update_enabled()
+            mgr = get_update_manager()
+            if auto_on:
+                mgr.maybe_run_auto_update(auto_update_enabled=True)
+            else:
+                mgr.check_for_updates(force=False, auto_update_enabled=False)
+        except Exception:
+            pass
+        sleep_sec = max(300, min(updater.get_check_interval_sec(), 3600))
+        for _ in range(int(sleep_sec // 5)):
+            if _SERVER_REEXEC_REQUESTED.is_set():
+                return
+            time.sleep(5)
+
+
 def _auto_start_daemon():
     last_rotate_mono = 0.0
     disabled_cfg_sig = None
-    while True:
+    while not _SERVER_REEXEC_REQUESTED.is_set():
         try:
+            if _SERVER_REEXEC_REQUESTED.is_set():
+                return
             cur_sig = _file_sig(CONFIG_FILE)
             # 配置未变化且上次已确认关闭定时启动时，直接跳过解析与锁竞争
             if disabled_cfg_sig is None or cur_sig != disabled_cfg_sig:
@@ -6283,6 +6405,9 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
     def validate_write_request(self):
         """写接口鉴权、CSRF 与内容类型防护；提前拒绝时关闭持久连接防止未消费请求体串包。"""
+        if _SERVER_REEXEC_REQUESTED.is_set():
+            self.send_json({"ok": False, "msg": "控制台正在执行在线更新热重启，请稍候重试"}, status=503, close_conn=True)
+            return False
         if not self.check_console_auth(close_on_fail=True):
             return False
         ctype = (self.headers.get("Content-Type") or "").lower()
@@ -6410,6 +6535,16 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/remote-logs":
             self.handle_api_remote_logs(url.query)
+            return
+
+        if path == "/api/update/status":
+            qs = urllib.parse.parse_qs(url.query)
+            force = str((qs.get("force") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            snap = get_update_manager().check_for_updates(
+                force=force,
+                auto_update_enabled=_is_auto_update_enabled(),
+            )
+            self.send_json({"ok": True, "update": snap})
             return
 
         # 严格 404，绝不回落到静态目录读取 private/credentials/* 等敏感文件
@@ -6591,6 +6726,16 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         if url.path == "/api/match-preview":
             self.handle_api_match_preview(data)
+            return
+
+        if url.path == "/api/update/apply":
+            force_check = bool(data.get("force_check", True))
+            ok, st_code, msg, snap = get_update_manager().start_update(
+                force_check=force_check,
+                async_run=True,
+                auto_update_enabled=_is_auto_update_enabled(),
+            )
+            self.send_json({"ok": ok, "msg": msg, "update": snap}, status=st_code)
             return
 
         if url.path == "/api/action":
@@ -7822,6 +7967,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "runtime_meta": runtime_meta,
             "config_dirty": is_policy_dirty(cfg, runtime_meta) if pid else False,
             "config": cfg,
+            "version": APP_VERSION,
+            "update": get_update_manager().get_snapshot(
+                auto_update_enabled=_is_auto_update_enabled(cfg),
+                include_runtime=False,
+            ),
             "timestamp": datetime.now().strftime("%H:%M:%S"),
         })
 
@@ -8144,6 +8294,8 @@ def ensure_ssh_keypair():
 if __name__ == "__main__":
     ensure_ssh_keypair()
     with ReusableThreadingTCPServer((HOST, PORT), ConsoleHandler) as httpd:
+        _ACTIVE_HTTPD = httpd
+
         def _on_sigterm(_signum, _frame):
             # 在独立后台线程执行热重启解绑、网关关闭与主服务退出，避免信号回调自死锁
             def _shutdown_worker():
@@ -8158,6 +8310,7 @@ if __name__ == "__main__":
         threading.Thread(target=fetch_status_probes, daemon=True).start()
         threading.Thread(target=model_catalog.scan_drive_files, args=(PRIVATE_DIR, True), daemon=True).start()
         threading.Thread(target=_auto_start_daemon, daemon=True).start()
+        threading.Thread(target=_update_check_daemon, daemon=True).start()
         print(f"Colab GPU Console v{APP_VERSION} 已启动: http://{HOST}:{PORT}", flush=True)
         if HOST not in ("127.0.0.1", "localhost", "::1") and not (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN):
             print("[安全提示] 当前监听非回环地址且未设置 COLAB_CONSOLE_AUTH_TOKEN，请确保仅通过宿主机 127.0.0.1 端口映射或带认证的反向代理访问。", flush=True)
@@ -8165,3 +8318,9 @@ if __name__ == "__main__":
             httpd.serve_forever()
         except KeyboardInterrupt:
             print("\n控制台已退出")
+        finally:
+            _ACTIVE_HTTPD = None
+
+    if _SERVER_REEXEC_REQUESTED.is_set():
+        print("[updater] 端口已释放，正在执行原地无感热重启以加载新版本...", flush=True)
+        os.execv(sys.executable, [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
