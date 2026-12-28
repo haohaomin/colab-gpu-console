@@ -4903,6 +4903,11 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         self.assertEqual(res["catalog_first_machine_pool"], ["g4", "h100", "a100"])
         self.assertEqual(res["status_hydrate_machine_model"], "qwen4-35b-a3b-uncensored")
         self.assertEqual(res["status_hydrate_machine_pool"], ["g4", "h100", "a100"])
+        self.assertEqual(res["route_displays"]["vps"]["topLabel"], "路由 llm.example.com/v1")
+        self.assertEqual(res["route_displays"]["vps"]["baseUrlV1"], "https://llm.example.com/v1")
+        self.assertEqual(res["route_displays"]["rev_proxy"]["topLabel"], "路由 colab.example.com/v1")
+        self.assertIn("colab.example.com/v1", res["route_displays"]["rev_proxy"]["fleetLabel"])
+        self.assertEqual(res["route_displays"]["local"]["topLabel"], "路由 :18080/v1")
 
 
 _FRONTEND_ORB_LOG_HARNESS = r"""
@@ -5175,6 +5180,13 @@ vm.runInContext(`
   const statusHydrateMachineModel = App.draftMachines[0]?.selectedModel?.model_id || "";
   const statusHydrateMachinePool = [...(App.draftMachines[0]?.gpuPool || [])];
 
+  // 8) 顶部/多机路由文案与三种入口模式实时同步
+  const routeDisplays = {
+    vps: sandbox.formatRouteDisplayInfo({ access_mode: "vps_frp", base_url: "https://llm.example.com", local_port: 18080 }),
+    rev_proxy: sandbox.formatRouteDisplayInfo({ access_mode: "local_forward", is_reverse_proxy: true, base_url: "https://colab.example.com", local_port: 18080 }),
+    local: sandbox.formatRouteDisplayInfo({ access_mode: "local_forward", is_reverse_proxy: false, base_url: "http://127.0.0.1:18080", local_port: 18080 }),
+  };
+
   console.log(JSON.stringify({
     script_count: scripts.length,
     live_ka: liveKa,
@@ -5196,6 +5208,7 @@ vm.runInContext(`
     catalog_first_machine_pool: catalogFirstMachinePool,
     status_hydrate_machine_model: statusHydrateMachineModel,
     status_hydrate_machine_pool: statusHydrateMachinePool,
+    route_displays: routeDisplays,
   }));
 })().catch(err => {
   console.error(err);

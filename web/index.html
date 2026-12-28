@@ -3352,7 +3352,7 @@ body.config-drawer-open {
       <div class="top-status-pills" id="topStatusPills" aria-label="实时状态摘要">
         <button type="button" class="top-pill" id="topPillColab" title="点击打开账号配置或连通自检">Colab: 检测中</button>
         <button type="button" class="top-pill" id="topPillDrive" title="点击刷新或配置 Google Drive 云盘">Drive: 检测中</button>
-        <button type="button" class="top-pill top-pill-route mono" id="topPillGateway" title="所有在线机器共用统一路由入口，点击实测对话或复制">:18080/v1</button>
+        <button type="button" class="top-pill top-pill-route mono" id="topPillGateway" title="点击一键复制统一模型路由入口（OpenAI Base URL）">:18080/v1</button>
       </div>
 
       <div class="top-controls">
@@ -3659,7 +3659,7 @@ body.config-drawer-open {
           <div class="fleet-title">
             <span>多机任务编排</span>
             <span class="pill accent mono" id="fleetCountPill">1 台计划</span>
-            <span class="pill ok mono" id="fleetGatewayPill" title="所有机器共用一个 :18080/v1 入口，按请求中的 model 字段自动路由分发">统一模型路由 :18080/v1</span>
+            <span class="pill ok mono" id="fleetGatewayPill" role="button" tabindex="0" style="cursor:pointer;" title="点击一键复制统一模型路由入口（按请求中的 model 字段自动路由分发）">统一模型路由 :18080/v1</span>
           </div>
           <span class="fleet-sub" id="fleetSubHint">每台独立启停与独立模型：点击「⚙ 配置」或「＋ 添加机器」滑出抽屉选模型和显卡，可先单独申请 1 台或一键同时申请多台。</span>
         </div>
@@ -5074,6 +5074,31 @@ function formatIslandClock(sec) {
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatRouteDisplayInfo(epOverride) {
+  const ep = epOverride || App.endpoint || {};
+  const port = Number(ep.local_port || 18080);
+  const isVps = ep.access_mode === "vps_frp";
+  const isRevProxy = !isVps && Boolean(ep.is_reverse_proxy);
+  const rawBase = String(ep.base_url || `http://127.0.0.1:${port}`).replace(/\/+$/, "");
+  const baseUrlV1 = `${rawBase}/v1`;
+  const hostShort = rawBase.replace(/^https?:\/\//, "");
+  const topLabel = (isVps || isRevProxy) ? `路由 ${hostShort}/v1` : `路由 :${port}/v1`;
+  const fleetLabel = isVps
+    ? `公网统一入口 ${hostShort}/v1（点此复制）`
+    : (isRevProxy
+      ? `同域名统一路由 ${hostShort}/v1（点此复制）`
+      : `统一模型路由 :${port}/v1（点此复制）`);
+  return { baseUrlV1, hostShort, topLabel, fleetLabel, isVps, isRevProxy, port };
+}
+
+async function copyEndpointBaseUrl(urlOverride) {
+  const target = String(urlOverride || formatRouteDisplayInfo().baseUrlV1).trim();
+  if (!target) return false;
+  const ok = await copyTextFallback(target);
+  showToast(ok ? `已复制推理入口：${target}` : `复制失败，请手动复制：${target}`);
+  return ok;
 }
 
 async function copyTextFallback(text) {
@@ -6766,15 +6791,21 @@ function syncTopStatusPills() {
   if (topDrive) { setClassIfChanged(topDrive, driveCls); setTextIfChanged(topDrive, driveTxt); }
   if (mobDrive) { setClassIfChanged(mobDrive, driveCls); setTextIfChanged(mobDrive, driveTxt); }
 
-  // 3. 统一路由入口
-  const port = App.endpoint?.local_port || 18080;
-  const isLocal = App.endpoint?.access_mode === "local_forward";
-  const hostShort = (App.endpoint?.base_url || `http://127.0.0.1:${port}`).replace(/^https?:\/\//, "");
+  // 3. 统一路由入口（与当前生效模式实时同步：VPS 公网 / 同域名反代 / 本机端口）
+  const routeInfo = formatRouteDisplayInfo();
   const gwOk = Boolean(App.publicHealth?.known && App.publicHealth.ok);
   const gwCls = gwOk ? "top-pill ok mono" : "top-pill accent mono";
-  const gwTxt = isLocal ? `路由 :${port}/v1` : hostShort;
-  if (topGw) { setClassIfChanged(topGw, `${gwCls} top-pill-route`); setTextIfChanged(topGw, gwTxt); }
-  if (mobGw) { setClassIfChanged(mobGw, gwCls); setTextIfChanged(mobGw, gwTxt); }
+  const gwTitle = `点击一键复制推理入口：${routeInfo.baseUrlV1}`;
+  if (topGw) {
+    setClassIfChanged(topGw, `${gwCls} top-pill-route`);
+    setTextIfChanged(topGw, routeInfo.topLabel);
+    topGw.title = gwTitle;
+  }
+  if (mobGw) {
+    setClassIfChanged(mobGw, gwCls);
+    setTextIfChanged(mobGw, routeInfo.topLabel);
+    mobGw.title = gwTitle;
+  }
 
   // 4. 手机保活状态
   if (mobKa) {
@@ -7097,14 +7128,9 @@ function renderMachineFleet() {
     setClassIfChanged(countPill, runningCnt > 0 ? "pill ok mono" : (isMulti ? "pill accent mono" : "pill mono"));
   }
   if (gwPill) {
-    const port = App.endpoint?.local_port || 18080;
-    const isLocal = App.endpoint?.access_mode === "local_forward";
-    setTextIfChanged(
-      gwPill,
-      isLocal
-        ? `统一模型路由 :${port}/v1（单入口按 model 分发）`
-        : `公网统一入口（${(App.endpoint?.base_url || "").replace(/^https?:\/\//, "")}）`
-    );
+    const routeInfo = formatRouteDisplayInfo();
+    setTextIfChanged(gwPill, routeInfo.fleetLabel);
+    gwPill.title = `点击一键复制推理入口：${routeInfo.baseUrlV1}（单入口按 model 自动路由分发）`;
   }
   const mobAddBtn = document.getElementById("btnMobileAddMachine");
   if (addBtn) {
@@ -9490,10 +9516,10 @@ function switchSetupVpsMode(mode) {
     const port = Number(document.getElementById("setupLocalPort")?.value) || 18080;
     const epPreview = resolveDisplayEndpoint({ access_mode: "local_forward", local_port: port });
     localHint.textContent = App.setup.vpsMode === "vps"
-      ? "VPS 公网模式下，通过 FRP 将推理服务暴露到固定公网域名，同时保留本地转发端口备用。"
+      ? "什么是 VPS + FRP？当控制台装在自己电脑上，或想使用独立固定域名（如 llm.example.com）供 AI 客户端长期连接时才需要；FRP 密钥与 VPS 上 frps.toml 里的 auth.token 一致，已配置时留空即可保持不变。"
       : (epPreview.is_reverse_proxy
-        ? `当前通过反代域名访问，对话入口直接复用同域名：${epPreview.base_url}/v1（内部自动转发到容器 127.0.0.1:${port}，无需对外暴露端口）`
-        : `免 VPS 模式下，对话入口自动按你当前访问控制台的地址展示：${epPreview.base_url}/v1`);
+        ? `当前已通过反代域名访问，无需配置 FRP：对话入口直接复用同域名 ${epPreview.base_url}/v1（内部自动转发到容器 :${port}，新部署机器即可直接使用）。`
+        : `免 VPS 模式无需配置 FRP：对话入口自动按你当前访问控制台的地址展示为 ${epPreview.base_url}/v1。`);
   }
 }
 
@@ -9656,7 +9682,12 @@ async function loadSetupStatus() {
       const modeTitle = v.mode === "vps"
         ? "VPS + FRP 固定公网域名"
         : (displayEp.is_reverse_proxy ? "免 VPS 同域名反代直连（无需暴露端口）" : "免 VPS 本机直连（按访问入口动态显示）");
-      vpsBox.innerHTML = `<strong>当前入口模式：${modeTitle}</strong><br>客户端 OpenAI Base URL：<code class="mono">${escapeHtml(displayEp.base_url)}/v1</code>`;
+      const baseV1 = `${displayEp.base_url}/v1`;
+      vpsBox.innerHTML = `<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">` +
+        `<div><strong>当前入口模式：${modeTitle}</strong><br>客户端 OpenAI Base URL：<code class="mono">${escapeHtml(baseV1)}</code></div>` +
+        `<button type="button" class="btn btn-sm" id="btnSetupCopyBaseUrl">复制入口</button></div>`;
+      const copyBtn = document.getElementById("btnSetupCopyBaseUrl");
+      if (copyBtn) copyBtn.onclick = () => copyEndpointBaseUrl(baseV1);
     }
   } catch (err) {
     if (colabBox) { colabBox.className = "result-box err"; colabBox.textContent = `加载配置状态失败：${err.message}`; }
@@ -9839,12 +9870,22 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnToggleSystemDetails")?.addEventListener("click", () => toggleSystemDetails());
   document.getElementById("topPillColab")?.addEventListener("click", () => openSetupModal("setupPaneColab"));
   document.getElementById("topPillDrive")?.addEventListener("click", () => openSetupModal("setupPaneDrive"));
-  document.getElementById("topPillGateway")?.addEventListener("click", () => openModal("selftestModal"));
+  document.getElementById("topPillGateway")?.addEventListener("click", () => copyEndpointBaseUrl());
   document.getElementById("mobTopBalancePill")?.addEventListener("click", () => openSetupModal("setupPaneColab"));
   document.getElementById("btnMobileAddMachine")?.addEventListener("click", () => addMachineSlot());
   document.getElementById("mobPillColab")?.addEventListener("click", () => openSetupModal("setupPaneColab"));
   document.getElementById("mobPillDrive")?.addEventListener("click", () => openSetupModal("setupPaneDrive"));
-  document.getElementById("mobPillGateway")?.addEventListener("click", () => openModal("selftestModal"));
+  document.getElementById("mobPillGateway")?.addEventListener("click", () => copyEndpointBaseUrl());
+  const fleetGwEl = document.getElementById("fleetGatewayPill");
+  if (fleetGwEl) {
+    fleetGwEl.addEventListener("click", () => copyEndpointBaseUrl());
+    fleetGwEl.addEventListener("keydown", ev => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        copyEndpointBaseUrl();
+      }
+    });
+  }
   document.getElementById("mobPillKeepalive")?.addEventListener("click", () => setMobileTab("logs"));
   document.getElementById("mobPillDetails")?.addEventListener("click", () => toggleSystemDetails());
   document.querySelectorAll("#mobileBottomNav .mob-tab-btn").forEach(btn => {
