@@ -5,6 +5,7 @@
 支持本机直接运行和 Docker 容器部署。
 """
 
+import atexit
 import base64
 import configparser
 import gzip
@@ -17,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -5100,7 +5102,9 @@ def setup_drive_save(data):
             return {"ok": False, "msg": f"Token JSON 格式无效（请粘贴 rclone authorize 输出的大括号 JSON）：{exc}"}
 
     if final_conf:
-        _write_private_file_0600(conf_path, final_conf)
+        _cancel_active_drive_quick_session()
+        with _DRIVE_CRED_WRITE_LOCK:
+            _write_private_file_0600(conf_path, final_conf)
     elif not conf_path.is_file():
         return {"ok": False, "msg": "请粘贴 rclone.conf 原文、上传文件或粘贴 Token JSON"}
 
@@ -5253,11 +5257,13 @@ def setup_drive_oauth_exchange(state_id, raw_code):
         client_id=entry["client_id"],
         client_secret=entry["client_secret"],
     )
-    _write_private_file_0600(PRIVATE_DIR / "credentials" / "rclone.conf", conf_text)
-    try:
-        model_catalog._drive_snapshot_file(PRIVATE_DIR).unlink(missing_ok=True)
-    except OSError:
-        pass
+    _cancel_active_drive_quick_session()
+    with _DRIVE_CRED_WRITE_LOCK:
+        _write_private_file_0600(PRIVATE_DIR / "credentials" / "rclone.conf", conf_text)
+        try:
+            model_catalog._drive_snapshot_file(PRIVATE_DIR).unlink(missing_ok=True)
+        except OSError:
+            pass
     with _OAUTH_FLOWS_LOCK:
         if sid in _DRIVE_OAUTH_FLOWS:
             _DRIVE_OAUTH_FLOWS[sid]["done"] = True
@@ -5280,15 +5286,432 @@ def setup_drive_oauth_exchange(state_id, raw_code):
     }
 
 
-def setup_drive_clear():
-    """解绑 Google Drive：移除本地 rclone.conf 与磁盘快照，恢复干净未连接态。"""
-    conf_path = PRIVATE_DIR / "credentials" / "rclone.conf"
-    snap_path = model_catalog._drive_snapshot_file(PRIVATE_DIR)
-    for p in (conf_path, snap_path):
+_DRIVE_QUICK_AUTH_LOCK = threading.Lock()
+_DRIVE_QUICK_START_LOCK = threading.Lock()
+_DRIVE_CRED_WRITE_LOCK = threading.Lock()
+_DRIVE_QUICK_AUTH_SESSION = None
+_DRIVE_QUICK_AUTH_TTL = 600
+
+
+def _close_proc_pipes(proc):
+    for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+
+def _stop_drive_quick_session(session, close_pipes=None):
+    """安全终止托管中的 rclone authorize 子进程，防止僵尸进程、端口残留与并发关管道竞态。"""
+    if not isinstance(session, dict):
+        return
+    with _DRIVE_QUICK_AUTH_LOCK:
+        session["cancelled"] = True
+        watched = bool(session.get("watched"))
+    proc = session.get("proc")
+    if proc is not None:
         try:
-            p.unlink(missing_ok=True)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
+        except Exception:
+            pass
+        # 仅当进程尚未移交给 watcher 线程时由调用方关闭管道；已移交时交由 watcher finally 统一关闭
+        should_close = (not watched) if close_pipes is None else bool(close_pipes)
+        if should_close:
+            _close_proc_pipes(proc)
+    ev = session.get("done_event")
+    if ev is not None:
+        ev.set()
+
+
+def _cancel_active_drive_quick_session():
+    """原子移除并终止当前活跃的一键 Drive 授权会话。"""
+    global _DRIVE_QUICK_AUTH_SESSION
+    with _DRIVE_QUICK_AUTH_LOCK:
+        old = _DRIVE_QUICK_AUTH_SESSION
+        _DRIVE_QUICK_AUTH_SESSION = None
+    if old is not None:
+        _stop_drive_quick_session(old)
+    return old is not None
+
+
+def _cleanup_drive_quick_auth():
+    _cancel_active_drive_quick_session()
+
+
+atexit.register(_cleanup_drive_quick_auth)
+
+
+def _extract_rclone_authorize_token(stdout_text):
+    """从 rclone authorize 的 stdout 中提取包含 access_token/refresh_token 的 JSON 对象。"""
+    text = str(stdout_text or "")
+    candidates = []
+    m = re.search(r"--->\s*(\{[\s\S]*?\})\s*<---", text)
+    if m:
+        candidates.append(m.group(1).strip())
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            candidates.append(s)
+    for raw in candidates:
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and (obj.get("access_token") or obj.get("refresh_token")):
+            return obj
+    return None
+
+
+def _finalize_drive_quick_token(session, tok_obj):
+    """把 rclone authorize 换取的 token 写入 0600 rclone.conf 并实时验证连通性（与解绑互斥并复核 cancelled）。"""
+    conf_text = _build_rclone_gdrive_conf(tok_obj)
+    with _DRIVE_CRED_WRITE_LOCK:
+        with _DRIVE_QUICK_AUTH_LOCK:
+            if session.get("cancelled"):
+                return False, False, "该授权会话已取消", None
+        _write_private_file_0600(PRIVATE_DIR / "credentials" / "rclone.conf", conf_text)
+        try:
+            model_catalog._drive_snapshot_file(PRIVATE_DIR).unlink(missing_ok=True)
         except OSError:
             pass
+    _reset_drive_cache_state()
+    scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=True)
+    drive_dir = session.get("drive_dir") or model_catalog._drive_models_dir(PRIVATE_DIR)
+    _append_window_log(f"已通过网页一键授权完成 Google Drive 绑定（目录 gdrive:{drive_dir}）")
+    if scan.get("available") and not scan.get("stale"):
+        w_cnt = sum(1 for f in (scan.get("files") or []) if f.get("kind") == "weight")
+        free_txt = (scan.get("quota") or {}).get("free_text") or ""
+        msg = (
+            f"Google Drive 一键授权成功！目录 {drive_dir} 扫描到 {w_cnt} 个模型权重"
+            + (f"（云盘剩余 {free_txt}）" if free_txt else "")
+        )
+        return True, True, msg, scan
+    return (
+        False,
+        False,
+        f"Drive 授权凭据已保存，但实时扫描未通过：{scan.get('error') or '请点击刷新重试'}",
+        scan,
+    )
+
+
+def _watch_drive_quick_auth(session):
+    """后台监听托管的 rclone authorize 子进程，支持本机自动回调与远程回放双路径。"""
+    proc = session["proc"]
+    remaining = max(5.0, _DRIVE_QUICK_AUTH_TTL - (time.monotonic() - session["created"]))
+    try:
+        try:
+            out, err = proc.communicate(timeout=remaining)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            _stop_drive_quick_session(session, close_pipes=False)
+            with _DRIVE_QUICK_AUTH_LOCK:
+                if session.get("status") in ("pending", "exchanging"):
+                    session["status"] = "expired"
+                    session["msg"] = "本次一键授权已超时（超过 10 分钟），请重新点击生成授权链接"
+            return
+        except Exception as exc:
+            with _DRIVE_QUICK_AUTH_LOCK:
+                if not session.get("cancelled") and session.get("status") in ("pending", "exchanging"):
+                    session["status"] = "failed"
+                    session["msg"] = f"读取授权结果异常：{type(exc).__name__}"
+            return
+
+        with _DRIVE_QUICK_AUTH_LOCK:
+            if session.get("cancelled"):
+                return
+
+        if rc == 0:
+            tok_obj = _extract_rclone_authorize_token(out)
+            if tok_obj:
+                try:
+                    ok, verified, msg, scan = _finalize_drive_quick_token(session, tok_obj)
+                except Exception as exc:
+                    ok, verified, msg, scan = False, False, f"保存 Drive 配置失败：{redact_secrets(str(exc)[:160])}", None
+                with _DRIVE_QUICK_AUTH_LOCK:
+                    if not session.get("cancelled"):
+                        session["status"] = "succeeded" if ok else "failed"
+                        session["verified"] = verified
+                        session["saved"] = True if verified or scan is not None else False
+                        session["msg"] = msg
+                        session["drive"] = scan
+                return
+            with _DRIVE_QUICK_AUTH_LOCK:
+                if not session.get("cancelled"):
+                    session["status"] = "failed"
+                    session["msg"] = "rclone 授权已结束但未返回有效 Token，请重新点击生成链接再试"
+            return
+
+        err_tail = ""
+        for ln in reversed((err or "").splitlines()):
+            s = ln.strip()
+            if s and not s.startswith(("Usage:", "Flags:", "--", "-")):
+                err_tail = s
+                break
+        safe_err = redact_secrets(err_tail[:180]) if err_tail else f"退出码 {rc}"
+        with _DRIVE_QUICK_AUTH_LOCK:
+            if not session.get("cancelled"):
+                session["status"] = "failed"
+                session["msg"] = f"Google Drive 授权未完成（{safe_err}），请重新生成链接再试"
+    finally:
+        _close_proc_pipes(proc)
+        session["done_event"].set()
+
+
+def setup_drive_quick_start(data=None):
+    """托管内置 rclone authorize 启动零配置 Google Drive 一键网页授权（免装软件、免 Google Cloud）。"""
+    global _DRIVE_QUICK_AUTH_SESSION
+    payload = data if isinstance(data, dict) else {}
+    drive_dir_in = payload.get("drive_dir")
+    try:
+        effective_dir = _persist_drive_dir_in_config(drive_dir_in)
+    except ValueError as exc:
+        return {"ok": False, "msg": str(exc)}
+
+    rclone_bin = shutil.which("rclone") or ""
+    if not rclone_bin:
+        return {
+            "ok": False,
+            "msg": "当前运行环境未安装 rclone，请展开下方「高级方式」手动导入 rclone.conf 或使用自建 OAuth",
+        }
+
+    # 串行化启动，杜绝并发调用拉起多个 rclone 导致孤儿进程与 53682 端口争抢
+    with _DRIVE_QUICK_START_LOCK:
+        if _cancel_active_drive_quick_session():
+            time.sleep(0.1)
+
+        try:
+            proc = subprocess.Popen(
+                [rclone_bin, "authorize", "drive", "--auth-no-open-browser"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            return {"ok": False, "msg": f"启动内置 rclone 授权服务失败：{type(exc).__name__}"}
+
+        local_link = ""
+        err_lines = []
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                rem = ""
+                try:
+                    rem = proc.stderr.read() or ""
+                except Exception:
+                    pass
+                if rem:
+                    err_lines.extend(rem.splitlines())
+                break
+            try:
+                ready, _, _ = select.select([proc.stderr], [], [], 0.2)
+            except Exception:
+                ready = []
+            if ready:
+                line = proc.stderr.readline()
+                if not line:
+                    continue
+                err_lines.append(line.strip())
+                m = re.search(r"(http://127\.0\.0\.1:(\d+)/auth\?\S+)", line)
+                if m:
+                    local_link = m.group(1)
+                    break
+
+        if not local_link:
+            _stop_drive_quick_session({"proc": proc}, close_pipes=True)
+            joined = " ".join(err_lines)
+            if "address already in use" in joined.lower() or "bind" in joined.lower():
+                return {
+                    "ok": False,
+                    "msg": "本机 53682 授权端口被其他 rclone 进程占用，请先关闭终端里残留的 rclone 命令后重试",
+                }
+            return {
+                "ok": False,
+                "msg": f"未能拉起内置 rclone 授权地址：{redact_secrets(joined[-180:] or '等待超时')}",
+            }
+
+        parsed_local = urllib.parse.urlparse(local_link)
+        local_port = parsed_local.port or 53682
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        google_url = ""
+        try:
+            resp = opener.open(local_link, timeout=5)
+            resp.close()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                google_url = str(exc.headers.get("Location") or "").strip()
+            try:
+                exc.close()
+            except Exception:
+                pass
+        except Exception as exc:
+            _stop_drive_quick_session({"proc": proc}, close_pipes=True)
+            return {"ok": False, "msg": f"提取 Google 授权链接失败：{type(exc).__name__}"}
+
+        if not google_url.startswith("https://accounts.google.com/"):
+            _stop_drive_quick_session({"proc": proc}, close_pipes=True)
+            return {"ok": False, "msg": "未能获取到有效的 Google 官方授权链接，请重试"}
+
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(google_url).query)
+        state = (qs.get("state") or [""])[0].strip()
+        if not state:
+            _stop_drive_quick_session({"proc": proc}, close_pipes=True)
+            return {"ok": False, "msg": "Google 授权链接缺少 state 参数，请重试"}
+
+        session_id = secrets.token_urlsafe(18)
+        session = {
+            "session_id": session_id,
+            "state": state,
+            "local_port": local_port,
+            "auth_url": google_url,
+            "drive_dir": effective_dir,
+            "proc": proc,
+            "created": time.monotonic(),
+            "status": "pending",
+            "verified": False,
+            "saved": False,
+            "msg": "等待你在浏览器完成 Google 授权…",
+            "drive": None,
+            "cancelled": False,
+            "watched": True,
+            "done_event": threading.Event(),
+        }
+        with _DRIVE_QUICK_AUTH_LOCK:
+            _DRIVE_QUICK_AUTH_SESSION = session
+
+        t = threading.Thread(target=_watch_drive_quick_auth, args=(session,), daemon=True, name="drive-quick-auth")
+        t.start()
+
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "auth_url": google_url,
+            "local_callback_port": local_port,
+            "msg": "授权链接已生成！点开登录并同意即可：本机运行会自动完成；Docker / 远程部署请复制跳转后的浏览器地址栏粘回下方",
+        }
+
+
+def setup_drive_quick_status(session_id):
+    """查询当前一键 Drive 授权会话状态（强制匹配非空 session_id）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return {"ok": True, "status": "idle", "msg": "缺少授权会话标识"}
+    with _DRIVE_QUICK_AUTH_LOCK:
+        sess = _DRIVE_QUICK_AUTH_SESSION
+        if not sess or not hmac.compare_digest(str(sess.get("session_id") or ""), sid):
+            return {"ok": True, "status": "idle", "msg": "当前没有匹配的进行中授权会话"}
+        return {
+            "ok": True,
+            "session_id": sess["session_id"],
+            "status": sess["status"],
+            "verified": bool(sess.get("verified")),
+            "saved": bool(sess.get("saved")),
+            "msg": sess.get("msg") or "",
+            "drive": sess.get("drive"),
+        }
+
+
+def setup_drive_quick_finish(session_id, raw_input):
+    """接收远程/Docker 场景粘贴的 127.0.0.1:53682 回调地址或授权码，在后端内部安全回放给托管的 rclone 进程。"""
+    sid = str(session_id or "").strip()
+    raw = str(raw_input or "").strip()
+    if not sid:
+        return {"ok": False, "msg": "缺少授权会话标识，请先点击「生成 Google Drive 授权链接」"}
+    with _DRIVE_QUICK_AUTH_LOCK:
+        sess = _DRIVE_QUICK_AUTH_SESSION
+        if not sess or not hmac.compare_digest(str(sess.get("session_id") or ""), sid):
+            return {"ok": False, "msg": "该授权会话已过期或未启动，请先点击「生成 Google Drive 授权链接」"}
+        if sess.get("status") == "succeeded":
+            return {
+                "ok": True,
+                "saved": True,
+                "verified": bool(sess.get("verified")),
+                "msg": sess.get("msg") or "Google Drive 授权已完成",
+                "drive": sess.get("drive"),
+            }
+        if sess.get("status") in ("failed", "expired"):
+            return {"ok": False, "msg": sess.get("msg") or "授权会话已结束，请重新生成链接"}
+        if sess.get("status") == "exchanging":
+            return {"ok": False, "msg": "正在向 Google 换取凭据，请稍候…"}
+
+    code = _extract_oauth_code(raw)
+    if not code or _has_control_or_newline(code) or len(code) > 512:
+        return {"ok": False, "msg": "请粘贴跳转后的完整浏览器地址栏（含 code=...）或 Google 授权码"}
+
+    # 若用户粘贴了完整回调 URL，校验其中的 state 必须与当前会话一致
+    if "://" in raw and "state=" in raw:
+        try:
+            parsed_in = urllib.parse.urlparse(raw)
+            qs_in = urllib.parse.parse_qs(parsed_in.query)
+            in_state = (qs_in.get("state") or [""])[0].strip()
+            if in_state and not hmac.compare_digest(in_state, sess["state"]):
+                return {"ok": False, "msg": "粘贴的回调链接与当前授权会话不匹配，请确认复制的是最新一次打开的授权页地址"}
+        except Exception:
+            pass
+
+    with _DRIVE_QUICK_AUTH_LOCK:
+        if sess.get("status") == "succeeded":
+            return {
+                "ok": True,
+                "saved": True,
+                "verified": bool(sess.get("verified")),
+                "msg": sess.get("msg") or "Google Drive 授权已完成",
+                "drive": sess.get("drive"),
+            }
+        sess["status"] = "exchanging"
+        sess["msg"] = "正在向 Google 换取 Drive 凭据并测试连通…"
+
+    # 严格固定仅向本机回环 rclone 监听端口回放，零 SSRF 风险
+    cb_url = (
+        f"http://127.0.0.1:{int(sess['local_port'])}/"
+        f"?state={urllib.parse.quote(sess['state'], safe='')}"
+        f"&code={urllib.parse.quote(code, safe='')}"
+    )
+    try:
+        with urllib.request.urlopen(cb_url, timeout=15) as resp:
+            resp.read(4096)
+    except Exception as exc:
+        # 若此时本机自动回调刚刚抢先完成导致端口已关闭，直接走下方等待结果即可
+        if not sess["done_event"].is_set():
+            with _DRIVE_QUICK_AUTH_LOCK:
+                if sess.get("status") == "exchanging":
+                    sess["status"] = "pending"
+                    sess["msg"] = "等待授权回调…"
+            return {"ok": False, "msg": f"提交授权码到内置 rclone 失败（{type(exc).__name__}），请重新生成链接再试"}
+
+    if not sess["done_event"].wait(timeout=25.0):
+        return {"ok": False, "msg": "换取 Google 凭据超时（25s），请检查服务器能否访问 Google 后重试"}
+
+    with _DRIVE_QUICK_AUTH_LOCK:
+        ok = sess.get("status") == "succeeded"
+        return {
+            "ok": ok,
+            "saved": bool(sess.get("saved")),
+            "verified": bool(sess.get("verified")),
+            "msg": sess.get("msg") or ("Google Drive 授权成功" if ok else "Google Drive 授权失败"),
+            "drive": sess.get("drive"),
+        }
+
+
+def setup_drive_clear():
+    """解绑 Google Drive：移除本地 rclone.conf 与磁盘快照，恢复干净未连接态（与后台写盘互斥）。"""
+    with _DRIVE_CRED_WRITE_LOCK:
+        _cancel_active_drive_quick_session()
+        conf_path = PRIVATE_DIR / "credentials" / "rclone.conf"
+        snap_path = model_catalog._drive_snapshot_file(PRIVATE_DIR)
+        for p in (conf_path, snap_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
     _reset_drive_cache_state()
     _append_window_log("已通过网页配置中心解绑 Google Drive 云盘配置")
     return {"ok": True, "msg": "已解绑 Google Drive 云盘配置并清空本地缓存"}
@@ -5598,6 +6021,12 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(get_setup_status(request_host=self._get_request_host()))
             return
 
+        if path == "/api/setup/drive/quick/status":
+            qs = urllib.parse.parse_qs(url.query)
+            sid = (qs.get("session_id") or [""])[0]
+            self.send_json(setup_drive_quick_status(sid))
+            return
+
         if path == "/api/status":
             self.handle_api_status()
             return
@@ -5765,6 +6194,16 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/setup/colab/logout":
             res = setup_colab_logout()
             self.send_json(res)
+            return
+
+        if url.path == "/api/setup/drive/quick/start":
+            res = setup_drive_quick_start(data)
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/setup/drive/quick/finish":
+            res = setup_drive_quick_finish(data.get("session_id"), data.get("code"))
+            self.send_json(res, status=200 if res.get("ok") else 400)
             return
 
         if url.path == "/api/setup/drive/save":

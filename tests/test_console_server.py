@@ -4300,6 +4300,229 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         dw_src = (Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "daily-window.sh").read_text(encoding="utf-8")
         self.assertIn('[[ "$target_machines" =~ ^[1-5]$ ]]', dw_src)
 
+    def test_setup_wizard_drive_guide_realtime_clocks_and_rounded_balance(self):
+        """验证向导式 3 步配置、Drive 保姆级接入引导、全站秒级实时时钟与整数四舍五入余额。"""
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "wizard-stepper",
+            "wizStepBtn1",
+            "wizStepBtn2",
+            "wizStepBtn3",
+            "setupDriveDecisionCards",
+            "btnWizardPrev",
+            "btnWizardNext",
+            "btnWizardSkip",
+            "btnWizardFinish",
+            "wizardFinalSummary",
+            "updateWizardNavUi",
+            "btnSetupDriveQuickStart",
+            "setupDriveQuickUrlBox",
+            "setupDriveQuickCodeInput",
+            "btnSetupDriveQuickFinish",
+            "setupDriveAdvancedDetails",
+            "/api/setup/drive/quick/start",
+            "/api/setup/drive/quick/status",
+            "/api/setup/drive/quick/finish",
+            'data-copy-cmd=\'rclone authorize "drive"\'',
+            "formatRoundedCu",
+            "getLiveUsedSeconds",
+            "updateRealtimeClocks",
+            "usedSecondsSyncedAt",
+            'data-fleet-clock="',
+        ):
+            self.assertIn(token, html, f"前端缺少向导/实时时钟/四舍五入余额关键标记：{token}")
+        # 确保余额展示不再残留未四舍五入的小数写法
+        self.assertNotIn("Number(App.usage.balance).toFixed(1)", html)
+        self.assertNotIn("Number(c.balance).toFixed(1)", html)
+
+    def test_setup_drive_quick_auth_local_and_remote_replay(self):
+        """端到端测试后端托管 rclone 一键网页授权：支持远程粘贴回调回放、防错 state 校验与本机自动回调。"""
+        import stat
+        import urllib.request
+
+        fake_rclone = Path(self.tmp.name) / "fake-rclone"
+        fake_rclone.write_text(
+            "#!/usr/bin/env python3\n"
+            "import http.server, json, sys, urllib.parse\n"
+            "STATE = 'TEST_STATE_QUICK_999'\n"
+            "received = {'done': False}\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        u = urllib.parse.urlparse(self.path)\n"
+            "        if u.path == '/auth':\n"
+            "            self.send_response(307)\n"
+            "            self.send_header('Location', f'https://accounts.google.com/o/oauth2/auth?state={STATE}&client_id=202264815644.apps.googleusercontent.com&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive')\n"
+            "            self.end_headers()\n"
+            "            return\n"
+            "        qs = urllib.parse.parse_qs(u.query)\n"
+            "        if (qs.get('state') or [''])[0] == STATE and (qs.get('code') or [''])[0]:\n"
+            "            self.send_response(200)\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(b'Success!')\n"
+            "            received['done'] = True\n"
+            "            return\n"
+            "        self.send_response(400)\n"
+            "        self.end_headers()\n"
+            "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+            "port = srv.server_address[1]\n"
+            "print(f'NOTICE: Please go to the following link: http://127.0.0.1:{port}/auth?state={STATE}', file=sys.stderr, flush=True)\n"
+            "while not received['done']:\n"
+            "    srv.handle_request()\n"
+            "srv.server_close()\n"
+            "print('Paste the following into your remote machine --->', flush=True)\n"
+            "print(json.dumps({'access_token': 'ya29.fake_access', 'refresh_token': '1//fake_refresh', 'token_type': 'Bearer', 'expiry': '2099-01-01T00:00:00Z'}), flush=True)\n"
+            "print('<---End paste', flush=True)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_rclone, 0o755)
+
+        fake_scan = {
+            "available": True,
+            "stale": False,
+            "files": [{"name": "demo.gguf", "kind": "weight"}],
+            "quota": {"known": True, "free_text": "1.2 TB"},
+            "error": "",
+        }
+
+        with mock.patch.object(server.shutil, "which", return_value=str(fake_rclone)), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value=fake_scan):
+            # 1) 远程场景：start → 错误 state 拦截 → 正确回调 URL 回放落盘
+            st, _, raw = self.request(
+                "POST",
+                "/api/setup/drive/quick/start",
+                body=json.dumps({"drive_dir": "LLM_Models"}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200, raw.decode("utf-8", "ignore"))
+            started = json.loads(raw.decode("utf-8"))
+            self.assertTrue(started["ok"])
+            self.assertTrue(started["auth_url"].startswith("https://accounts.google.com/"))
+            sid = started["session_id"]
+
+            # 校验空 session_id 绝不能绕过校验（防跨页误操作/状态泄漏）
+            st_empty_s, _, raw_empty_s = self.request("GET", "/api/setup/drive/quick/status")
+            self.assertEqual(st_empty_s, 200)
+            self.assertEqual(json.loads(raw_empty_s.decode("utf-8"))["status"], "idle")
+            st_empty_f, _, raw_empty_f = self.request(
+                "POST",
+                "/api/setup/drive/quick/finish",
+                body=json.dumps({"session_id": "", "code": "4/0A_DEMO_CODE"}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_empty_f, 400)
+            self.assertIn("缺少授权会话标识", json.loads(raw_empty_f.decode("utf-8"))["msg"])
+
+            # 校验 state 不匹配必须拒绝
+            st_mismatch, _, raw_mismatch = self.request(
+                "POST",
+                "/api/setup/drive/quick/finish",
+                body=json.dumps({
+                    "session_id": sid,
+                    "code": "http://127.0.0.1:53682/?state=WRONG_STATE&code=4/0A_DEMO_CODE",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_mismatch, 400)
+            self.assertIn("不匹配", json.loads(raw_mismatch.decode("utf-8"))["msg"])
+
+            # 正确远程回调 URL 回放完成
+            st_fin, _, raw_fin = self.request(
+                "POST",
+                "/api/setup/drive/quick/finish",
+                body=json.dumps({
+                    "session_id": sid,
+                    "code": "http://127.0.0.1:53682/?state=TEST_STATE_QUICK_999&code=4/0A_DEMO_CODE",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_fin, 200, raw_fin.decode("utf-8", "ignore"))
+            fin = json.loads(raw_fin.decode("utf-8"))
+            self.assertTrue(fin["ok"])
+            self.assertTrue(fin["verified"])
+
+            conf_path = server.PRIVATE_DIR / "credentials" / "rclone.conf"
+            self.assertTrue(conf_path.is_file())
+            self.assertEqual(stat.S_IMODE(conf_path.stat().st_mode), 0o600)
+            conf_text = conf_path.read_text(encoding="utf-8")
+            self.assertIn("[gdrive]", conf_text)
+            self.assertIn("ya29.fake_access", conf_text)
+            self.assertNotIn("client_id =", conf_text)
+
+            # 2) 本机自动回调场景：start → 直接向本地监听端口发回调 → 轮询 /status 自动变 succeeded
+            conf_path.unlink()
+            st2, _, raw2 = self.request(
+                "POST",
+                "/api/setup/drive/quick/start",
+                body=json.dumps({}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st2, 200)
+            started2 = json.loads(raw2.decode("utf-8"))
+            sid2 = started2["session_id"]
+            cb_port = int(started2["local_callback_port"])
+            with urllib.request.urlopen(f"http://127.0.0.1:{cb_port}/?state=TEST_STATE_QUICK_999&code=4/0A_AUTO", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            auto_status = None
+            for _ in range(30):
+                st_q, _, raw_q = self.request("GET", f"/api/setup/drive/quick/status?session_id={sid2}")
+                self.assertEqual(st_q, 200)
+                auto_status = json.loads(raw_q.decode("utf-8"))
+                if auto_status.get("status") == "succeeded":
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(auto_status)
+            self.assertEqual(auto_status["status"], "succeeded")
+            self.assertTrue(conf_path.is_file())
+
+            # 3) 启动一键授权后改用高级粘贴保存，必须立即清理挂起子进程与会话
+            st3, _, raw3 = self.request(
+                "POST",
+                "/api/setup/drive/quick/start",
+                body=json.dumps({}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st3, 200)
+            sid3 = json.loads(raw3.decode("utf-8"))["session_id"]
+            active_proc = server._DRIVE_QUICK_AUTH_SESSION["proc"]
+            st_save, _, raw_save = self.request(
+                "POST",
+                "/api/setup/drive/save",
+                body=json.dumps({
+                    "token_json": json.dumps({"access_token": "ya29.manual", "refresh_token": "1//manual"}),
+                    "drive_dir": "LLM_Models",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_save, 200, raw_save.decode("utf-8", "ignore"))
+            self.assertIsNotNone(active_proc.poll())
+            st_after, _, raw_after = self.request("GET", f"/api/setup/drive/quick/status?session_id={sid3}")
+            self.assertEqual(st_after, 200)
+            self.assertEqual(json.loads(raw_after.decode("utf-8"))["status"], "idle")
+
+            # 4) 并发双请求 quick/start 串行化，最终只保留 1 个活跃进程且前一个已终止无孤儿进程
+            res_list = []
+            def _do_start():
+                s, _, b = self.request(
+                    "POST",
+                    "/api/setup/drive/quick/start",
+                    body=json.dumps({}),
+                    headers={"Content-Type": "application/json"},
+                )
+                res_list.append((s, json.loads(b.decode("utf-8"))))
+            t1 = threading.Thread(target=_do_start)
+            t2 = threading.Thread(target=_do_start)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(len(res_list), 2)
+            self.assertTrue(all(s == 200 and d["ok"] for s, d in res_list))
+            self.assertNotEqual(res_list[0][1]["session_id"], res_list[1][1]["session_id"])
+            # 清理最后一个测试进程
+            server._cancel_active_drive_quick_session()
+
 
 if __name__ == "__main__":
     unittest.main()

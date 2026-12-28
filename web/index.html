@@ -1494,6 +1494,276 @@ body.log-expanded .terminal-body {
   font-size: 11.5px;
   color: var(--muted);
 }
+
+/* ===== 向导式配置中心（3 步 Stepper + Google Drive 保姆级接入引导） ===== */
+.wizard-stepper {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px 18px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+.wizard-step-btn {
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  border-radius: 11px;
+  padding: 9px 11px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--muted);
+  font-family: inherit;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  min-width: 0;
+}
+.wizard-step-btn:hover { border-color: var(--border-strong); color: var(--fg); }
+.wizard-step-btn.active {
+  border-color: var(--accent);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 0 0 2.5px var(--accent-bg);
+}
+.wizard-step-btn.done {
+  border-color: var(--ok-border);
+}
+.wizard-step-btn.done.active {
+  border-color: var(--accent);
+}
+.wizard-step-num {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--surface-subtle);
+  border: 1.5px solid var(--border-strong);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.wizard-step-btn.active .wizard-step-num {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.wizard-step-btn.done .wizard-step-num {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #fff;
+}
+.wizard-step-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.wizard-step-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wizard-step-sub {
+  font-size: 11px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wizard-step-btn.done .wizard-step-sub { color: var(--ok-text); font-weight: 600; }
+
+.wizard-intro-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.wizard-intro-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.wizard-intro-card strong { color: var(--fg); display: block; margin-bottom: 3px; font-size: 12.5px; }
+.wizard-intro-card.is-ok { border-color: var(--ok-border); background: var(--ok-bg); }
+.wizard-intro-card.is-ok strong { color: var(--ok-text); }
+.wizard-intro-card.is-accent { border-color: var(--accent-border); background: var(--accent-bg); }
+.wizard-intro-card.is-accent strong { color: var(--accent-text); }
+
+.drive-method-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.drive-method-card {
+  border: 1.5px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: inherit;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.drive-method-card:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+.drive-method-card.active {
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2.5px var(--accent-bg);
+}
+.drive-method-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.drive-method-title { font-size: 12.5px; font-weight: 750; color: var(--fg); }
+.drive-method-desc { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.drive-quick-wait {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  color: var(--accent-text);
+  line-height: 1.45;
+}
+.drive-quick-wait.show { display: flex; }
+.drive-advanced-fold {
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  padding: 8px 11px;
+}
+.drive-advanced-fold > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.drive-advanced-fold > summary::-webkit-details-marker { display: none; }
+.drive-advanced-fold > summary::after {
+  content: "展开 ▾";
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+}
+.drive-advanced-fold[open] > summary::after { content: "收起 ▴"; }
+.drive-advanced-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.wizard-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wizard-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.wizard-check-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.wizard-check-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.wizard-check-body strong { color: var(--fg); }
+.wizard-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--fg);
+}
+.wizard-cmd-row code { word-break: break-all; font-family: var(--font-mono); }
+
+.wizard-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.wizard-summary-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wizard-summary-item.ok { border-color: var(--ok-border); background: var(--ok-bg); }
+.wizard-summary-item.warn { border-color: var(--warn-border); background: var(--warn-bg); }
+.wizard-summary-k { font-size: 11px; color: var(--dim); font-weight: 650; }
+.wizard-summary-v { font-size: 12.5px; font-weight: 750; color: var(--fg); }
+
+.wizard-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.wizard-footer-left, .wizard-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+@media (max-width: 640px) {
+  .wizard-stepper { padding: 10px 12px; gap: 6px; }
+  .wizard-step-btn { padding: 7px 8px; gap: 6px; }
+  .wizard-step-sub { display: none; }
+  .wizard-intro-grid, .drive-method-grid, .wizard-summary-grid { grid-template-columns: 1fr; }
+}
 .gpu-tile.awaiting { opacity: 0.78; border-style: dashed; }
 
 .toast {
@@ -3998,33 +4268,52 @@ body.config-drawer-open {
     </div>
   </aside>
 
-  <!-- 一站式账号与云盘配置中心弹窗（Colab OAuth + Google Drive 双模式 + 访问入口） -->
+  <!-- 一站式向导配置中心（3 步引导：1. Colab 账号 → 2. Google Drive 云盘保姆级接入 → 3. 访问入口确认） -->
   <div class="modal-backdrop" id="setupModal" role="dialog" aria-modal="true" aria-labelledby="setupModalTitle">
-    <div class="modal-dialog" style="max-width:660px;">
+    <div class="modal-dialog wide" style="max-width:720px;">
       <div class="modal-header">
         <div>
-          <div class="modal-title" id="setupModalTitle">账号、云盘与入口配置中心</div>
-          <div style="font-size:12px; color:var(--muted); margin-top:2px;">无需进入容器命令行，全部凭据以 0600 权限保存在本地，且绝不回显明文密钥。</div>
+          <div class="modal-title" id="setupModalTitle">初始化配置向导</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">跟着 3 步完成准备，全部凭据以 0600 权限保存在本地，绝不回显明文密钥。</div>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" data-close-modal="setupModal" aria-label="关闭">✕</button>
       </div>
-      <div class="modal-tabs" id="setupTabs" role="tablist">
-        <button type="button" class="modal-tab-btn active" data-setup-pane="setupPaneColab">1. Colab 账号</button>
-        <button type="button" class="modal-tab-btn" data-setup-pane="setupPaneDrive">2. Google Drive 云盘</button>
-        <button type="button" class="modal-tab-btn" data-setup-pane="setupPaneVps">3. 访问入口（本机 / VPS）</button>
+
+      <!-- 3 步向导进度条（支持任意步骤直达，实时反映打勾状态） -->
+      <div class="wizard-stepper" id="setupTabs" role="tablist" aria-label="配置向导步骤">
+        <button type="button" class="wizard-step-btn modal-tab-btn active" data-setup-pane="setupPaneColab" id="wizStepBtn1">
+          <span class="wizard-step-num" id="wizStepNum1">1</span>
+          <span class="wizard-step-info">
+            <span class="wizard-step-label">登录 Colab</span>
+            <span class="wizard-step-sub" id="wizStepSub1">必填 · 算力来源</span>
+          </span>
+        </button>
+        <button type="button" class="wizard-step-btn modal-tab-btn" data-setup-pane="setupPaneDrive" id="wizStepBtn2">
+          <span class="wizard-step-num" id="wizStepNum2">2</span>
+          <span class="wizard-step-info">
+            <span class="wizard-step-label">Google Drive</span>
+            <span class="wizard-step-sub" id="wizStepSub2">可选 · 模型秒启</span>
+          </span>
+        </button>
+        <button type="button" class="wizard-step-btn modal-tab-btn" data-setup-pane="setupPaneVps" id="wizStepBtn3">
+          <span class="wizard-step-num" id="wizStepNum3">3</span>
+          <span class="wizard-step-info">
+            <span class="wizard-step-label">对话入口</span>
+            <span class="wizard-step-sub" id="wizStepSub3">自动就绪</span>
+          </span>
+        </button>
       </div>
 
       <div class="modal-body">
 
-        <!-- Tab 1: Colab OAuth 网页直连 -->
+        <!-- 向导第 1 步: Colab OAuth 网页直连 -->
         <div class="tab-pane active" id="setupPaneColab">
-          <!-- 已绑定清爽视图：已登录且正常时默认只显示本卡片，避免下方铺开空白绑定表单 -->
           <div class="setup-bound-card" id="setupColabBoundCard">
             <div class="setup-bound-head">
-              <div class="setup-bound-title" id="setupColabBoundTitle">✓ Colab 账号已绑定</div>
+              <div class="setup-bound-title" id="setupColabBoundTitle">✓ 第 1 步已完成：Colab 账号已绑定</div>
               <span class="pill ok mono" id="setupColabBoundBalance">- CU</span>
             </div>
-            <div class="setup-bound-meta" id="setupColabBoundMeta">授权有效，可随时发起抢卡或连通性自检；如需切换账号可点下方按钮。</div>
+            <div class="setup-bound-meta" id="setupColabBoundMeta">授权有效，点右下角「下一步」继续配置 Google Drive 或直接完成；如需换号点下方按钮。</div>
             <div class="setup-bound-actions">
               <button type="button" class="btn btn-sm" id="btnSetupColabToggleRebind">重新授权 / 换号</button>
               <button type="button" class="btn btn-danger btn-sm" id="btnSetupColabLogout">退出登录</button>
@@ -4035,8 +4324,8 @@ body.config-drawer-open {
 
           <div id="setupColabBindForm" style="display:flex; flex-direction:column; gap:10px;">
             <div class="setup-step-box">
-              <div class="setup-step-title">第一步：打开官方 Google 授权页登录</div>
-              <div class="setup-step-desc">点击下方按钮生成授权链接，在浏览器打开并同意授权后，Google 页面会直接展示一串授权码。</div>
+              <div class="setup-step-title">① 生成并打开 Google 官方登录页</div>
+              <div class="setup-step-desc">点击下方按钮生成授权链接，在浏览器登录你的 Google Colab 账号并同意授权，页面会返回一串以 <code>4/0...</code> 开头的授权码。</div>
               <div style="display:flex; gap:8px; flex-wrap:wrap;">
                 <button type="button" class="btn btn-primary" id="btnSetupColabStart">生成 Google 授权链接</button>
                 <button type="button" class="btn btn-danger" id="btnSetupColabLogoutForm" style="display:none;">清除旧凭据</button>
@@ -4048,8 +4337,8 @@ body.config-drawer-open {
             </div>
 
             <div class="setup-step-box">
-              <div class="setup-step-title">第二步：粘贴 Google 返回的授权码完成绑定</div>
-              <div class="setup-step-desc">把 Google 页面显示的授权码（或完整回调地址）粘到下方并点击绑定，无需重启容器即刻生效。</div>
+              <div class="setup-step-title">② 粘贴授权码完成绑定</div>
+              <div class="setup-step-desc">把 Google 页面展示的授权码（或完整跳转地址）粘贴到下方并点击绑定，无需重启即刻生效。</div>
               <div style="display:flex; gap:8px;">
                 <input type="text" class="form-control mono" id="setupColabCodeInput" placeholder="粘贴 Google 授权码，如 4/0A...">
                 <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupColabFinish">完成绑定</button>
@@ -4060,98 +4349,208 @@ body.config-drawer-open {
           <div class="result-box" id="setupColabResultBox" style="display:none;"></div>
         </div>
 
-        <!-- Tab 2: Google Drive 双模式配置 -->
+        <!-- 向导第 2 步: Google Drive 保姆级接入引导 -->
         <div class="tab-pane" id="setupPaneDrive">
-          <!-- 已连接清爽视图：云盘正常连通时默认收起粘贴框与 OAuth 表单 -->
           <div class="setup-bound-card" id="setupDriveBoundCard">
             <div class="setup-bound-head">
-              <div class="setup-bound-title" id="setupDriveBoundTitle">✓ Google Drive 云盘已绑定</div>
+              <div class="setup-bound-title" id="setupDriveBoundTitle">✓ 第 2 步已完成：Google Drive 云盘已连通</div>
               <span class="pill ok mono" id="setupDriveBoundQuota">已连通</span>
             </div>
-            <div class="setup-bound-meta" id="setupDriveBoundMeta">目录 gdrive:LLM_Models 已就绪，可秒启私有模型权重。</div>
+            <div class="setup-bound-meta" id="setupDriveBoundMeta">目录 gdrive:LLM_Models 已就绪，可秒启私有模型权重；直接点右下角「下一步」即可。</div>
             <div class="setup-bound-actions">
               <button type="button" class="btn btn-sm" id="btnSetupDriveToggleRebind">更换配置 / 换号</button>
               <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClearBound">解绑云盘</button>
             </div>
           </div>
 
+          <!-- 先帮用户一秒判断：需不需要配 Google Drive -->
+          <div class="wizard-intro-grid" id="setupDriveDecisionCards">
+            <div class="wizard-intro-card is-ok">
+              <strong>🟢 不配也能直接用（可跳过）</strong>
+              只想跑 Hugging Face 公开模型（如 Qwen / DeepSeek）？直接点右下角「跳过此步」即可，无需配置云盘。
+            </div>
+            <div class="wizard-intro-card is-accent">
+              <strong>🔵 配了有什么用？</strong>
+              ① 运行你云盘里的私有大模型；② 30GB+ 公开模型首次下载后顺手存一份到云盘，下次开机 30 秒秒启。
+            </div>
+          </div>
+
           <div class="result-box" id="setupDriveStatusBox">正在读取 Google Drive 配置状态…</div>
 
           <div class="field-row" style="align-items:center;">
-            <label style="font-size:12.5px; font-weight:600; color:var(--fg);">云盘模型目录名（位于 Google Drive 根目录）</label>
+            <label style="font-size:12.5px; font-weight:600; color:var(--fg);">云盘存放模型的文件夹名（Google Drive 根目录）</label>
             <div style="display:flex; gap:6px; align-items:center;">
-              <input type="text" class="form-control mono" id="setupDriveDirInput" value="LLM_Models" placeholder="默认 LLM_Models" style="max-width:200px;">
+              <input type="text" class="form-control mono" id="setupDriveDirInput" value="LLM_Models" placeholder="默认 LLM_Models" style="max-width:190px;">
               <button type="button" class="btn btn-sm" id="btnSetupDriveApplyDir" style="display:none; flex-shrink:0;">应用目录</button>
             </div>
           </div>
 
           <div id="setupDriveConfigForm" style="display:flex; flex-direction:column; gap:10px;">
-            <div class="segmented" id="setupDriveModeSeg" style="align-self:flex-start;">
-              <button type="button" class="seg-btn active" data-drive-mode="paste">粘贴 / 上传 rclone.conf 或 Token</button>
-              <button type="button" class="seg-btn" data-drive-mode="oauth">网页 OAuth 授权（自建 Client）</button>
-            </div>
-
-            <!-- Drive 模式 A：粘贴 / 上传 rclone.conf 或 Token JSON -->
-            <div id="setupDriveModePaste" style="display:flex; flex-direction:column; gap:9px;">
-              <div class="setup-step-box">
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                  <span class="setup-step-title">粘贴 rclone.conf 原文，或直接粘贴 rclone authorize "drive" 的 JSON</span>
-                  <label class="btn btn-sm" style="cursor:pointer;">
-                    选择本地文件…
-                    <input type="file" id="setupDriveFileInput" accept=".conf,.txt,.json" style="display:none;">
-                  </label>
-                </div>
-                <div class="setup-step-desc">
-                  本机已安装 rclone 时，终端运行 <code>rclone authorize "drive"</code> 即可拿回 JSON 粘到下方；也可直接上传 <code>~/.config/rclone/rclone.conf</code>。
-                  <a href="https://rclone.org/drive/" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:650; text-decoration:underline; margin-left:4px;">查看 rclone 官方文档 ↗</a>
-                </div>
-                <textarea class="setup-textarea" id="setupDriveRawInput" placeholder="方式 1：粘贴完整 rclone.conf（含 [gdrive] 段）&#10;方式 2：仅粘贴 rclone authorize &quot;drive&quot; 输出的 {&quot;access_token&quot;:&quot;...&quot;,&quot;refresh_token&quot;:&quot;...&quot;} JSON"></textarea>
-                <div style="display:flex; gap:8px; justify-content:space-between; flex-wrap:wrap;">
-                  <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClear" style="display:none;">解绑并清空云盘配置</button>
-                  <button type="button" class="btn btn-primary" id="btnSetupDriveSavePaste">保存并测试连通</button>
-                </div>
+            <!-- 默认推荐主流程：和第 1 步登录 Colab 完全一样的一键网页授权（零安装、零 Google Cloud） -->
+            <div class="setup-step-box" id="setupDriveQuickBox">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                <span class="setup-step-title">① 一键生成并打开 Google Drive 官方授权页</span>
+                <span class="pill ok">推荐 · 免装软件 / 免配 Google Cloud</span>
+              </div>
+              <div class="setup-step-desc">与第 1 步登录 Colab 一样简单：由控制台内置引擎直接发起官方授权，点击按钮打开链接并同意即可。</div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <button type="button" class="btn btn-primary" id="btnSetupDriveQuickStart">生成 Google Drive 授权链接</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClear" style="display:none;">解绑并清空云盘配置</button>
+              </div>
+              <div class="setup-url-box" id="setupDriveQuickUrlBox">
+                <a id="setupDriveQuickAuthLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:700; text-decoration:underline; word-break:break-all; flex:1;">打开 Google Drive 授权页 →</a>
+                <button type="button" class="btn btn-sm" id="btnSetupDriveQuickCopyUrl">复制链接</button>
+              </div>
+              <div class="drive-quick-wait" id="setupDriveQuickWaitHint">
+                <span>⏳</span>
+                <span>正在等待授权完成… <strong>本机运行</strong>点完「允许」会自动变绿；<strong>Docker / 远程部署</strong>请把跳转后的浏览器地址栏粘到下方。</span>
               </div>
             </div>
 
-            <!-- Drive 模式 B：Google OAuth 网页授权 -->
-            <div id="setupDriveModeOauth" style="display:none; flex-direction:column; gap:9px;">
-              <div class="setup-step-box">
-                <div class="setup-step-title">如何免费获取 Google OAuth Client ID 与 Secret（约 2 分钟）</div>
-                <div class="setup-step-desc">依次点开下方 3 个 Google Cloud 官方入口：① 启用 Drive API → ② 同意屏幕添加自己为测试用户 → ③ 创建「Web 应用」OAuth 客户端并将下方回调 URI 填进「已获授权的重定向 URI」：</div>
-                <div class="setup-guide-links">
-                  <a class="setup-guide-link" href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">① 启用 Google Drive API ↗</a>
-                  <a class="setup-guide-link" href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" rel="noopener noreferrer">② 配置 OAuth 同意屏幕 ↗</a>
-                  <a class="setup-guide-link" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">③ 创建 OAuth 凭据（获取 ID/Secret）↗</a>
-                </div>
-                <div class="setup-callback-row">
-                  <span style="min-width:0; word-break:break-all;">回调 URI：<code class="mono" id="setupDriveCallbackPreview">http://127.0.0.1:18888/api/setup/drive/oauth/callback</code></span>
-                  <button type="button" class="btn btn-sm" id="btnSetupDriveCopyCallback" style="flex-shrink:0;">复制回调 URI</button>
-                </div>
-                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-                  <input type="text" class="form-control mono" id="setupDriveClientId" placeholder="粘贴 Google OAuth Client ID">
-                  <input type="password" class="form-control mono" id="setupDriveClientSecret" placeholder="粘贴 Google OAuth Client Secret">
-                </div>
-                <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                  <button type="button" class="btn btn-primary" id="btnSetupDriveOauthStart">① 生成 Drive 授权链接</button>
-                </div>
-                <div class="setup-url-box" id="setupDriveUrlBox">
-                  <a id="setupDriveAuthLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:700; text-decoration:underline; word-break:break-all; flex:1;">打开 Google Drive 授权页 →</a>
-                  <button type="button" class="btn btn-sm" id="btnSetupDriveCopyUrl">复制链接</button>
-                </div>
-                <div class="setup-step-desc">本机访问控制台时，在授权页点允许后会自动回调完成；如通过远程地址访问无法自动回调，请把跳转后的浏览器完整地址栏粘贴到下方：</div>
-                <div style="display:flex; gap:8px;">
-                  <input type="text" class="form-control mono" id="setupDriveCodeInput" placeholder="粘贴完整回调 URL 或 code 参数">
-                  <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupDriveOauthFinish">② 完成授权</button>
-                </div>
+            <div class="setup-step-box" id="setupDriveQuickFinishBox">
+              <div class="setup-step-title">② 粘贴回调地址完成绑定（本机运行自动完成，可直接跳过）</div>
+              <div class="setup-step-desc">如果浏览器点完「允许」后跳到 <code>http://127.0.0.1:53682/?...</code> 并提示打不开页面（Docker 或远程 VPS 访问时很正常），把此时<strong>浏览器地址栏整段复制</strong>粘到下方点绑定即可。</div>
+              <div style="display:flex; gap:8px;">
+                <input type="text" class="form-control mono" id="setupDriveQuickCodeInput" placeholder="粘贴跳转后的完整地址栏 http://127.0.0.1:53682/?state=...&amp;code=...">
+                <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupDriveQuickFinish">完成绑定</button>
               </div>
             </div>
+
+            <!-- 折叠收纳的高级方式：导入已有 rclone.conf / 自建 Google Cloud OAuth -->
+            <details class="drive-advanced-fold" id="setupDriveAdvancedDetails">
+              <summary>高级方式：导入已有 rclone.conf / 自建 Google Cloud OAuth（一般无需展开）</summary>
+              <div class="drive-advanced-body">
+                <div class="drive-method-grid" id="setupDriveModeSeg">
+                  <button type="button" class="drive-method-card active" data-drive-mode="paste">
+                    <div class="drive-method-top">
+                      <span class="drive-method-title">方式 A：导入 rclone.conf / 本机命令</span>
+                      <span class="pill">已有配置可用</span>
+                    </div>
+                    <div class="drive-method-desc">手里已有 <code>rclone.conf</code>，或想在自己电脑运行 <code>rclone authorize "drive"</code> 后粘贴 JSON 时用这里。</div>
+                  </button>
+                  <button type="button" class="drive-method-card" data-drive-mode="oauth">
+                    <div class="drive-method-top">
+                      <span class="drive-method-title">方式 B：自建 Google Cloud OAuth</span>
+                      <span class="pill accent">防公共限流</span>
+                    </div>
+                    <div class="drive-method-desc">想用自己的 Google Cloud 私人 Client ID/Secret（高频扫描不限流）时，按 4 步填写即可。</div>
+                  </button>
+                </div>
+
+                <!-- 高级方式 A：粘贴 / 上传 rclone.conf 或 token JSON -->
+                <div id="setupDriveModePaste" style="display:flex; flex-direction:column; gap:9px;">
+                  <div class="setup-step-box">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                      <span class="setup-step-title">导入已有 rclone.conf 或本机命令行 Token</span>
+                      <label class="btn btn-sm" style="cursor:pointer;">
+                        上传 rclone.conf 文件…
+                        <input type="file" id="setupDriveFileInput" accept=".conf,.txt,.json" style="display:none;">
+                      </label>
+                    </div>
+
+                    <div class="wizard-checklist">
+                      <div class="wizard-check-row">
+                        <span class="wizard-check-badge">1</span>
+                        <div class="wizard-check-body">
+                          <span>在你自己电脑终端运行（未安装先运行 <code>brew install rclone</code>）：</span>
+                          <div class="wizard-cmd-row">
+                            <code>rclone authorize "drive"</code>
+                            <button type="button" class="btn btn-sm btn-primary" data-copy-cmd='rclone authorize "drive"' style="min-height:24px;padding:2px 8px;">复制授权命令</button>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="wizard-check-row">
+                        <span class="wizard-check-badge">2</span>
+                        <div class="wizard-check-body">
+                          <span>把终端输出的大括号 JSON（或整份 <code>rclone.conf</code> 原文）粘贴到下方并保存：</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <textarea class="setup-textarea" id="setupDriveRawInput" placeholder="粘贴 rclone.conf 原文，或 {&quot;access_token&quot;:&quot;...&quot;,&quot;refresh_token&quot;:&quot;...&quot;}"></textarea>
+                    <div style="display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap;">
+                      <button type="button" class="btn btn-primary" id="btnSetupDriveSavePaste">保存并测试连通</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 高级方式 B：自建 Google Cloud 网页 OAuth -->
+                <div id="setupDriveModeOauth" style="display:none; flex-direction:column; gap:9px;">
+                  <div class="setup-step-box">
+                    <div class="setup-step-title">自建 Google Cloud OAuth 凭据（4 步照抄，绝不踩坑）</div>
+                    <div class="wizard-checklist">
+                      <div class="wizard-check-row">
+                        <span class="wizard-check-badge">1</span>
+                        <div class="wizard-check-body">
+                          <span>打开 <a class="setup-guide-link" href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">Google Drive API 页面 ↗</a> → 点击 <strong>「启用 (Enable)」</strong>。</span>
+                        </div>
+                      </div>
+                      <div class="wizard-check-row">
+                        <span class="wizard-check-badge">2</span>
+                        <div class="wizard-check-body">
+                          <span>打开 <a class="setup-guide-link" href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" rel="noopener noreferrer">OAuth 同意屏幕 ↗</a> → 选 <strong>「外部 (External)」</strong> 并在 <strong>「测试用户 (Test users)」</strong> 中加入你自己的 Gmail（<strong style="color:var(--danger-text);">不加会报 403！</strong>）。</span>
+                        </div>
+                      </div>
+                      <div class="wizard-check-row">
+                        <span class="wizard-check-badge">3</span>
+                        <div class="wizard-check-body">
+                          <span>打开 <a class="setup-guide-link" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">创建凭据页面 ↗</a> → 创建「Web 应用」OAuth 客户端，并将下方回调地址加入「已获授权的重定向 URI」：</span>
+                          <div class="setup-callback-row">
+                            <span style="min-width:0; word-break:break-all;">回调 URI：<code class="mono" id="setupDriveCallbackPreview">http://127.0.0.1:18888/api/setup/drive/oauth/callback</code></span>
+                            <button type="button" class="btn btn-sm" id="btnSetupDriveCopyCallback" style="flex-shrink:0;">复制回调 URI</button>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="wizard-check-row">
+                        <span class="wizard-check-badge">4</span>
+                        <div class="wizard-check-body">
+                          <span>填入下方 Client ID 与 Secret 后点生成链接授权（若提示应用未验证，点左下角 <strong>高级 → 继续前往</strong>）。</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                      <input type="text" class="form-control mono" id="setupDriveClientId" placeholder="粘贴 Google OAuth Client ID">
+                      <input type="password" class="form-control mono" id="setupDriveClientSecret" placeholder="粘贴 Google OAuth Client Secret">
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                      <button type="button" class="btn btn-primary" id="btnSetupDriveOauthStart">① 生成自建 OAuth 授权链接</button>
+                    </div>
+                    <div class="setup-url-box" id="setupDriveUrlBox">
+                      <a id="setupDriveAuthLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:700; text-decoration:underline; word-break:break-all; flex:1;">打开 Google Drive 授权页 →</a>
+                      <button type="button" class="btn btn-sm" id="btnSetupDriveCopyUrl">复制链接</button>
+                    </div>
+                    <div class="setup-step-desc">授权通过后页面会自动回调完成；若无法自动回调，把跳转后的浏览器完整地址栏粘贴到下方完成绑定：</div>
+                    <div style="display:flex; gap:8px;">
+                      <input type="text" class="form-control mono" id="setupDriveCodeInput" placeholder="粘贴完整回调 URL 或 code 参数">
+                      <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupDriveOauthFinish">② 完成授权</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div class="result-box" id="setupDriveResultBox" style="display:none;"></div>
         </div>
 
-        <!-- Tab 3: 访问入口（本机直连 vs VPS+FRP 公网） -->
+        <!-- 向导第 3 步: 访问入口确认 + 3 步完成总览 -->
         <div class="tab-pane" id="setupPaneVps">
+          <div class="wizard-summary-grid" id="wizardFinalSummary">
+            <div class="wizard-summary-item" id="wizSumColab">
+              <span class="wizard-summary-k">第 1 步 · Colab 账号</span>
+              <span class="wizard-summary-v" id="wizSumColabVal">检测中…</span>
+            </div>
+            <div class="wizard-summary-item" id="wizSumDrive">
+              <span class="wizard-summary-k">第 2 步 · Google Drive</span>
+              <span class="wizard-summary-v" id="wizSumDriveVal">检测中…</span>
+            </div>
+            <div class="wizard-summary-item ok" id="wizSumEntry">
+              <span class="wizard-summary-k">第 3 步 · 对话入口</span>
+              <span class="wizard-summary-v" id="wizSumEntryVal">已就绪</span>
+            </div>
+          </div>
+
           <div class="result-box" id="setupVpsStatusBox">正在读取访问入口模式…</div>
 
           <div class="segmented" id="setupVpsModeSeg" style="align-self:flex-start;">
@@ -4185,8 +4584,16 @@ body.config-drawer-open {
         </div>
       </div>
 
-      <div class="modal-footer">
-        <button type="button" class="btn btn-ghost" data-close-modal="setupModal">关闭</button>
+      <div class="modal-footer wizard-footer">
+        <div class="wizard-footer-left">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnWizardPrev" style="display:none;">← 上一步</button>
+          <span style="font-size:12px; color:var(--dim);" id="wizardStepIndicator">第 1 / 3 步</span>
+        </div>
+        <div class="wizard-footer-right">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnWizardSkip" style="display:none;">跳过，暂不配云盘 →</button>
+          <button type="button" class="btn btn-primary" id="btnWizardNext">下一步：Google Drive →</button>
+          <button type="button" class="btn btn-ok" id="btnWizardFinish" style="display:none;">✓ 完成配置，进入控制台</button>
+        </div>
       </div>
     </div>
   </div>
@@ -4245,6 +4652,7 @@ const App = {
   pos: 0,
   round: 1,
   usedSeconds: 0,
+  usedSecondsSyncedAt: 0,
   elapsedSeconds: 0,
   maxUsageSeconds: 0,
   deploySubstage: "",
@@ -4284,6 +4692,8 @@ const App = {
   },
   setup: {
     colabFlowId: "",
+    driveQuickSessionId: "",
+    driveQuickPollTimer: 0,
     driveOauthState: "",
     driveMode: "paste",
     vpsMode: "local",
@@ -4748,7 +5158,7 @@ function updateStatusOrbContent() {
   const titleEl = document.getElementById("orbMainTitle");
   if (titleEl) titleEl.textContent = App.orbOpen ? fullTitle : shortTitle;
 
-  const clockStr = formatIslandClock(App.usedSeconds);
+  const clockStr = formatIslandClock(getLiveUsedSeconds());
   const compactClock = document.getElementById("islandCompactClock");
   if (compactClock) compactClock.textContent = clockStr;
   const compactBal = document.getElementById("islandCompactBal");
@@ -4756,7 +5166,7 @@ function updateStatusOrbContent() {
   const ruHasVal = Boolean(ru && ru.available && ru.consumed_cu !== null && ru.consumed_cu !== undefined);
   const ruShortStr = ruHasVal ? `${ru.is_estimated ? "约 " : ""}${Number(ru.consumed_cu).toFixed(2)} CU` : "";
   if (compactBal) {
-    compactBal.textContent = App.usage?.known ? `· ${App.usage.balance} CU` : "";
+    compactBal.textContent = App.usage?.known ? `· ${formatRoundedCu(App.usage.balance)} CU` : "";
     compactBal.title = ruHasVal ? `本轮已耗 ${ruShortStr}（${ru.detail || ""}）` : "";
   }
 
@@ -4778,7 +5188,7 @@ function updateStatusOrbContent() {
   const qFill = document.getElementById("orbQuotaFill");
   if (qTrack && qFill) {
     if (App.maxUsageSeconds > 0 && !deployingMode) {
-      const pct = Math.min(100, Math.max(2, Math.round((App.usedSeconds / App.maxUsageSeconds) * 100)));
+      const pct = Math.min(100, Math.max(2, Math.round((getLiveUsedSeconds() / App.maxUsageSeconds) * 100)));
       qTrack.classList.add("show");
       qFill.style.width = `${pct}%`;
     } else {
@@ -4796,7 +5206,7 @@ function updateStatusOrbContent() {
   }
 
   const balVal = document.getElementById("orbBalanceVal");
-  if (balVal) balVal.textContent = App.usage?.known ? `${App.usage.balance} CU` : "待同步";
+  if (balVal) balVal.textContent = App.usage?.known ? `${formatRoundedCu(App.usage.balance)} CU` : "待同步";
 
   const vramLabel = document.getElementById("orbVramLabel");
   const vramVal = document.getElementById("orbVramVal");
@@ -5136,6 +5546,36 @@ function showToast(msg) {
   showToast._t = setTimeout(() => el.classList.remove("show"), 2400);
 }
 
+function formatRoundedCu(val) {
+  const n = Number(val);
+  return Number.isFinite(n) ? String(Math.round(n)) : "--";
+}
+
+function getLiveUsedSeconds() {
+  const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
+  const onlineSlots = slots.filter(s => s && s.state === "online" && Number(s.online_since || 0) > 0);
+  const canTick = Boolean(App.online && !App.stopping);
+  const refMs = canTick ? Date.now() : (App.usedSecondsSyncedAt || Date.now());
+  const refSec = Math.floor(refMs / 1000);
+  const slotMaxOnline = onlineSlots.reduce((mx, s) => {
+    const dur = Math.max(0, refSec - Number(s.online_since || 0));
+    return dur > mx ? dur : mx;
+  }, 0);
+
+  const base = Math.max(0, Number(App.usedSeconds || 0));
+  const activelyCounting = Boolean(
+    canTick && (
+      onlineSlots.length > 0 ||
+      (App.running && !App.paused && (App.pos === 5 || Boolean(App.publicHealth?.ok) || (App.managedMachineNames && App.managedMachineNames.length > 0)))
+    )
+  );
+  let live = base;
+  if (activelyCounting && App.usedSecondsSyncedAt > 0) {
+    live = base + Math.max(0, Math.floor((Date.now() - App.usedSecondsSyncedAt) / 1000));
+  }
+  return Math.max(live, slotMaxOnline);
+}
+
 function formatDuration(sec) {
   const total = Math.max(0, Math.floor(Number(sec) || 0));
   const h = Math.floor(total / 3600);
@@ -5363,7 +5803,7 @@ function computeClientPreflight() {
     colabMsg = "Colab 算力余额为 0 CU";
   } else {
     colabOk = true;
-    colabMsg = `已连接 (${Number(App.usage.balance).toFixed(1)} CU)`;
+    colabMsg = `已连接 (${formatRoundedCu(App.usage.balance)} CU)`;
   }
 
   // 2. Google Drive 连接 + 剩余容量
@@ -6128,7 +6568,7 @@ function syncTopStatusPills() {
   } else if (App.authHealth && !App.authHealth.ok) {
     colabCls = "top-pill err"; colabTxt = "Colab: 需登录"; balShort = "需登录";
   } else if (App.usage?.known) {
-    const cu = Number(App.usage.balance).toFixed(1);
+    const cu = formatRoundedCu(App.usage.balance);
     colabCls = "top-pill ok"; colabTxt = `Colab: ${cu} CU`; balShort = `${cu} CU`;
   }
   if (topColab) { setClassIfChanged(topColab, colabCls); setTextIfChanged(topColab, colabTxt); }
@@ -6558,12 +6998,16 @@ function renderMachineFleet() {
       : '<span class="pill warn">待选模型</span>';
     let cardStateCls = "";
     if (active && ls) {
+      const nowSec = Math.floor(Date.now() / 1000);
       if (ls.state === "online") {
         const kaCnt = Number(ls.keepalive?.count || 0);
-        badgeHtml = `<span class="pill ok"><span class="pill-dot is-pulsing"></span>在线 · ${escapeHtml(ls.session || "")}${kaCnt ? ` ♥#${kaCnt}` : ""}</span>`;
+        const onSec = Number(ls.online_since || 0) > 0 ? Math.max(0, nowSec - Number(ls.online_since)) : 0;
+        const onClk = onSec > 0 ? ` · ${formatCompactClock(onSec)}` : "";
+        badgeHtml = `<span class="pill ok"><span class="pill-dot is-pulsing"></span>在线 · ${escapeHtml(ls.session || "")}${kaCnt ? ` ♥#${kaCnt}` : ""}<span class="mono" data-fleet-clock="${slotId}" data-clock-kind="online">${onClk}</span></span>`;
         cardStateCls = "is-running";
       } else if (ls.state === "deploying") {
-        badgeHtml = `<span class="pill accent"><span class="pill-dot is-pulsing"></span>部署中</span>`;
+        const dSec = Number(ls.acquired_at || 0) > 0 ? Math.max(0, nowSec - Number(ls.acquired_at)) : 0;
+        badgeHtml = `<span class="pill accent"><span class="pill-dot is-pulsing"></span>部署中 <span class="mono" data-fleet-clock="${slotId}" data-clock-kind="deploying">${formatCompactClock(dSec)}</span></span>`;
         cardStateCls = "is-running";
       } else if (isPausedSlot) {
         badgeHtml = '<span class="pill warn">已暂停</span>';
@@ -6572,7 +7016,8 @@ function renderMachineFleet() {
         badgeHtml = '<span class="pill warn">并发上限</span>';
         cardStateCls = "is-acquiring";
       } else {
-        badgeHtml = '<span class="pill warn"><span class="pill-dot is-pulsing"></span>排队抢卡中</span>';
+        const aSec = Number(ls.acquire_started_at || 0) > 0 ? Math.max(0, nowSec - Number(ls.acquire_started_at)) : 0;
+        badgeHtml = `<span class="pill warn"><span class="pill-dot is-pulsing"></span>排队抢卡 <span class="mono" data-fleet-clock="${slotId}" data-clock-kind="acquiring">${formatCompactClock(aSec)}</span></span>`;
         cardStateCls = "is-acquiring";
       }
     }
@@ -6813,7 +7258,7 @@ function updateEnvironmentStrip() {
     setEnvCard(
       "envCardColab", "ok",
       "envColabStatus", "● 已连接",
-      "envColabVal", `${Number(App.usage.balance).toFixed(1)} CU`,
+      "envColabVal", `${formatRoundedCu(App.usage.balance)} CU`,
       "envColabSub", `${ruPrefix}${App.usage.assignments ?? 0} 台 (${App.usage.rate || "0"}/hr)`
     );
   } else {
@@ -7230,7 +7675,7 @@ function renderCockpit() {
     roundEl.style.display = "inline-flex";
     durEl.style.display = "inline-flex";
     roundEl.textContent = `第 ${App.round} 轮`;
-    durEl.textContent = `在线 ${formatDuration(App.usedSeconds)}`;
+    durEl.textContent = `在线 ${formatDuration(getLiveUsedSeconds())}`;
   }
   if (roundCuEl) {
     if (showRoundCu) {
@@ -7730,28 +8175,73 @@ function getDeployingStepDesc() {
   return App.deploySubstage || "正在自动载入模型…";
 }
 
+function updateRealtimeClocks() {
+  const liveUsed = getLiveUsedSeconds();
+  const durEl = document.getElementById("onlineDurationPill");
+  if (durEl) setTextIfChanged(durEl, `在线 ${formatDuration(liveUsed)}`);
+
+  const clockStr = formatIslandClock(liveUsed);
+  const compactClock = document.getElementById("islandCompactClock");
+  if (compactClock) setTextIfChanged(compactClock, clockStr);
+  const uptimeEl = document.getElementById("orbUptimeText");
+  if (uptimeEl) setTextIfChanged(uptimeEl, clockStr);
+
+  const qFill = document.getElementById("orbQuotaFill");
+  if (qFill && App.maxUsageSeconds > 0 && !isDeployingWithMachineForOrb()) {
+    const pct = Math.min(100, Math.max(2, Math.round((liveUsed / App.maxUsageSeconds) * 100)));
+    qFill.style.width = `${pct}%`;
+  }
+
+  // 每秒轻量更新多机任务编排卡片上的实时秒表（零 DOM 重建）
+  const fleetGrid = document.getElementById("machineFleetGrid");
+  if (fleetGrid && App.cluster) {
+    const slots = Array.isArray(App.cluster.slots) ? App.cluster.slots : [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const s of slots) {
+      const sid = Number(s.slot_id || 0);
+      const el = fleetGrid.querySelector(`[data-fleet-clock="${sid}"]`);
+      if (!el) continue;
+      if (s.state === "online" && Number(s.online_since || 0) > 0) {
+        const sec = Math.max(0, nowSec - Number(s.online_since));
+        setTextIfChanged(el, ` · ${formatCompactClock(sec)}`);
+      } else if (s.state === "deploying" && Number(s.acquired_at || 0) > 0) {
+        const sec = Math.max(0, nowSec - Number(s.acquired_at));
+        setTextIfChanged(el, formatCompactClock(sec));
+      } else if (s.state === "acquiring" && Number(s.acquire_started_at || 0) > 0) {
+        const sec = Math.max(0, nowSec - Number(s.acquire_started_at));
+        setTextIfChanged(el, formatCompactClock(sec));
+      }
+    }
+  }
+}
+
 function updateStepTimers(acquiringLoading, deployLoading) {
   const t2 = document.getElementById("stepTimer2");
   const t3 = document.getElementById("stepTimer3");
+  const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
   if (t2) {
     if (acquiringLoading) {
-      // 优先使用本轮重新抢占重置后的 acquire_started_at，确保每次回收重抢秒表从 0:00 重新计时
-      const startedAt = Number(App.runtimeMeta?.acquire_started_at || App.runtimeMeta?.run_started_at || 0);
+      // 优先使用本轮重新抢占重置后的 acquire_started_at（兼容传统调度与独立单槽模式）
+      const slotAcqStart = slots.find(s => s.state === "acquiring" && Number(s.acquire_started_at || 0) > 0)?.acquire_started_at || 0;
+      const startedAt = Number(App.runtimeMeta?.acquire_started_at || slotAcqStart || App.runtimeMeta?.run_started_at || 0);
       const elapsed = startedAt > 0 ? Math.max(0, Math.floor(Date.now() / 1000 - startedAt)) : 0;
-      t2.textContent = formatCompactClock(elapsed);
+      setTextIfChanged(t2, formatCompactClock(elapsed));
       t2.classList.add("show");
     } else {
-      t2.textContent = "";
+      setTextIfChanged(t2, "");
       t2.classList.remove("show");
     }
   }
   if (t3) {
     if (deployLoading) {
-      const sec = App.acquiredAtMs > 0 ? Math.max(0, Math.floor((Date.now() - App.acquiredAtMs) / 1000)) : 0;
-      t3.textContent = formatCompactClock(sec);
+      const slotDepStart = slots.find(s => s.state === "deploying" && Number(s.acquired_at || 0) > 0)?.acquired_at || 0;
+      const sec = slotDepStart > 0
+        ? Math.max(0, Math.floor(Date.now() / 1000 - Number(slotDepStart)))
+        : (App.acquiredAtMs > 0 ? Math.max(0, Math.floor((Date.now() - App.acquiredAtMs) / 1000)) : 0);
+      setTextIfChanged(t3, formatCompactClock(sec));
       t3.classList.add("show");
     } else {
-      t3.textContent = "";
+      setTextIfChanged(t3, "");
       t3.classList.remove("show");
     }
   }
@@ -7762,17 +8252,17 @@ function updateDynamicStepTick() {
   const deployLoading = Boolean(App.running && !App.paused && !App.stopping && App.pos >= 2 && App.pos <= 4);
   if (acquiringLoading) {
     const d2 = document.getElementById("stepDesc2");
-    if (d2) d2.textContent = getAcquiringStepDesc();
+    if (d2) setTextIfChanged(d2, getAcquiringStepDesc());
     updateLiveTelemetry();
   } else if (deployLoading) {
     const d3 = document.getElementById("stepDesc3");
-    if (d3) d3.textContent = getDeployingStepDesc();
+    if (d3) setTextIfChanged(d3, getDeployingStepDesc());
   }
   updateStepTimers(acquiringLoading, deployLoading);
+  updateRealtimeClocks();
   if (App.cluster && (Number(App.cluster.target_machines || 1) > 1 || (App.cluster.slots?.length || 0) > 1)) {
     updateClusterSlotClocks();
   }
-  if (canShowStatusOrb()) syncStatusOrbLifecycle();
 }
 
 function updateLiveTelemetry() {
@@ -7812,7 +8302,7 @@ function updateHealthHubAndBanners() {
   fM.className = `fact-val ${App.machineNames.length ? "ok" : ""}`;
 
   const fU = document.getElementById("factUsage");
-  fU.textContent = App.usage?.known ? `${App.usage.balance} CU（${App.usage.rate}/hr · 活跃 ${App.usage.assignments}）` : (App.usage?.error || "未知");
+  fU.textContent = App.usage?.known ? `${formatRoundedCu(App.usage.balance)} CU（${App.usage.rate}/hr · 活跃 ${App.usage.assignments}）` : (App.usage?.error || "未知");
   fU.className = `fact-val mono ${App.usage?.known ? "ok" : "warn"}`;
 
   const fV = document.getElementById("factVps");
@@ -8187,6 +8677,7 @@ async function syncStatus() {
     App.activePlan = s.active_plan || null;
     App.round = Number(s.runtime_meta?.round || 1);
     App.usedSeconds = Number(s.runtime_meta?.used_seconds || 0);
+    App.usedSecondsSyncedAt = Date.now();
     App.elapsedSeconds = Number(s.runtime_meta?.elapsed_seconds || 0);
     App.maxUsageSeconds = Number(s.runtime_meta?.max_usage_seconds || 0);
     App.usage = s.usage || null;
@@ -8521,16 +9012,141 @@ function closeModal(id) {
   document.getElementById(id)?.classList.remove("open");
   if (id === "stopConfirmModal") App.pendingStopTarget = null;
   if (id === "remoteLogModal") App.remoteSession = "";
+  if (id === "setupModal") stopDriveQuickPoll();
 }
 
-/* ===== 一站式前端配置中心（Colab OAuth + Google Drive 双模式 + 访问入口） ===== */
+function stopDriveQuickPoll() {
+  if (App.setup.driveQuickPollTimer) {
+    clearInterval(App.setup.driveQuickPollTimer);
+    App.setup.driveQuickPollTimer = 0;
+  }
+  document.getElementById("setupDriveQuickWaitHint")?.classList.remove("show");
+}
+
+function resetDriveQuickUi() {
+  stopDriveQuickPoll();
+  App.setup.driveQuickSessionId = "";
+  document.getElementById("setupDriveQuickUrlBox")?.classList.remove("show");
+  const codeInp = document.getElementById("setupDriveQuickCodeInput");
+  if (codeInp) codeInp.value = "";
+}
+
+async function checkDriveQuickStatusOnce() {
+  const sid = App.setup.driveQuickSessionId;
+  if (!sid) return;
+  try {
+    const res = await apiRequest(`/api/setup/drive/quick/status?session_id=${encodeURIComponent(sid)}`);
+    if (App.setup.driveQuickSessionId !== sid) return;
+    if (res.status === "succeeded") {
+      stopDriveQuickPoll();
+      App.setup.driveQuickSessionId = "";
+      App.setup.driveRebindOpen = false;
+      document.getElementById("setupDriveQuickUrlBox")?.classList.remove("show");
+      const codeInp = document.getElementById("setupDriveQuickCodeInput");
+      if (codeInp) codeInp.value = "";
+      setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "Google Drive 一键授权成功")}`);
+      showToast("Google Drive 已自动连通！");
+      await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
+    } else if (res.status === "failed" || res.status === "expired") {
+      stopDriveQuickPoll();
+      App.setup.driveQuickSessionId = "";
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(res.msg || "Google Drive 授权未完成，请重新生成链接")}`);
+      await loadSetupStatus();
+    }
+  } catch (_) {}
+}
+
+function startDriveQuickPoll() {
+  stopDriveQuickPoll();
+  document.getElementById("setupDriveQuickWaitHint")?.classList.add("show");
+  App.setup.driveQuickPollTimer = setInterval(checkDriveQuickStatusOnce, 1500);
+}
+
+/* ===== 一站式 3 步向导配置中心（Colab OAuth + Google Drive 保姆级接入 + 访问入口） ===== */
+const WIZARD_STEPS = ["setupPaneColab", "setupPaneDrive", "setupPaneVps"];
+
+function updateWizardNavUi() {
+  const curPane = App.setup.currentPane || "setupPaneColab";
+  const idx = Math.max(0, WIZARD_STEPS.indexOf(curPane));
+  const data = App.setup.lastStatus;
+  const colabDone = Boolean(data?.colab?.authorized && data?.colab?.balance != null);
+  const driveDone = Boolean(data?.drive?.available && !data?.drive?.stale);
+
+  const prevBtn = document.getElementById("btnWizardPrev");
+  const skipBtn = document.getElementById("btnWizardSkip");
+  const nextBtn = document.getElementById("btnWizardNext");
+  const finishBtn = document.getElementById("btnWizardFinish");
+  const indEl = document.getElementById("wizardStepIndicator");
+  if (indEl) setTextIfChanged(indEl, `第 ${idx + 1} / 3 步`);
+  if (prevBtn) prevBtn.style.display = idx > 0 ? "inline-flex" : "none";
+  if (skipBtn) skipBtn.style.display = (idx === 1 && !driveDone) ? "inline-flex" : "none";
+  if (nextBtn) {
+    if (idx === 0) {
+      nextBtn.style.display = "inline-flex";
+      setTextIfChanged(nextBtn, colabDone ? "下一步：Google Drive →" : "先跳过，去下一步 →");
+    } else if (idx === 1) {
+      nextBtn.style.display = "inline-flex";
+      setTextIfChanged(nextBtn, "下一步：确认入口 →");
+    } else {
+      nextBtn.style.display = "none";
+    }
+  }
+  if (finishBtn) finishBtn.style.display = idx === 2 ? "inline-flex" : "none";
+
+  // 同步顶部 3 步进度条的打勾状态与摘要文案
+  const s1Btn = document.getElementById("wizStepBtn1");
+  const s1Num = document.getElementById("wizStepNum1");
+  const s1Sub = document.getElementById("wizStepSub1");
+  if (s1Btn) s1Btn.classList.toggle("done", colabDone);
+  if (s1Num) setTextIfChanged(s1Num, colabDone ? "✓" : "1");
+  if (s1Sub) setTextIfChanged(s1Sub, colabDone ? `已登录 · ${formatRoundedCu(data.colab.balance)} CU` : "必填 · 算力来源");
+
+  const s2Btn = document.getElementById("wizStepBtn2");
+  const s2Num = document.getElementById("wizStepNum2");
+  const s2Sub = document.getElementById("wizStepSub2");
+  if (s2Btn) s2Btn.classList.toggle("done", driveDone);
+  if (s2Num) setTextIfChanged(s2Num, driveDone ? "✓" : "2");
+  if (s2Sub) {
+    const qFree = data?.drive?.quota?.known ? ` · 剩 ${data.drive.quota.free_text}` : "";
+    setTextIfChanged(s2Sub, driveDone ? `已连通${qFree}` : "可选 · 模型秒启");
+  }
+
+  const s3Btn = document.getElementById("wizStepBtn3");
+  const s3Num = document.getElementById("wizStepNum3");
+  const s3Sub = document.getElementById("wizStepSub3");
+  if (s3Btn) s3Btn.classList.add("done");
+  if (s3Num) setTextIfChanged(s3Num, "✓");
+  if (s3Sub) setTextIfChanged(s3Sub, data?.vps?.mode === "vps" ? "VPS 公网域名" : "本机直连已就绪");
+
+  // 同步第 3 步 3 格完成总览
+  const sumColab = document.getElementById("wizSumColab");
+  const sumColabVal = document.getElementById("wizSumColabVal");
+  if (sumColab && sumColabVal) {
+    sumColab.className = `wizard-summary-item ${colabDone ? "ok" : "warn"}`;
+    setTextIfChanged(sumColabVal, colabDone ? `✓ 已绑定 (${formatRoundedCu(data.colab.balance)} CU)` : "⚠ 待登录 Colab");
+  }
+  const sumDrive = document.getElementById("wizSumDrive");
+  const sumDriveVal = document.getElementById("wizSumDriveVal");
+  if (sumDrive && sumDriveVal) {
+    sumDrive.className = `wizard-summary-item ${driveDone ? "ok" : ""}`;
+    setTextIfChanged(sumDriveVal, driveDone ? `✓ 已连通 (${data.drive.drive_dir || "LLM_Models"})` : "已跳过（免云盘 HF 模式）");
+  }
+  const sumEntryVal = document.getElementById("wizSumEntryVal");
+  if (sumEntryVal) {
+    setTextIfChanged(sumEntryVal, data?.vps?.mode === "vps" ? (data.vps.llm_subdomain || "VPS 公网") : `直连 :${data?.vps?.local_port || 18080}/v1`);
+  }
+}
+
 function switchSetupPane(paneId) {
+  const target = WIZARD_STEPS.includes(paneId) ? paneId : "setupPaneColab";
+  App.setup.currentPane = target;
   document.querySelectorAll("#setupTabs .modal-tab-btn").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.setupPane === paneId);
+    btn.classList.toggle("active", btn.dataset.setupPane === target);
   });
   document.querySelectorAll("#setupModal .tab-pane").forEach(pane => {
-    pane.classList.toggle("active", pane.id === paneId);
+    pane.classList.toggle("active", pane.id === target);
   });
+  updateWizardNavUi();
 }
 
 function switchSetupDriveMode(mode) {
@@ -8591,15 +9207,18 @@ function updateSetupFormVisibility() {
   const d = data?.drive || {};
   const driveBound = Boolean(d.available && !d.stale);
   const driveCard = document.getElementById("setupDriveBoundCard");
+  const driveDecision = document.getElementById("setupDriveDecisionCards");
   const driveStatus = document.getElementById("setupDriveStatusBox");
   const driveForm = document.getElementById("setupDriveConfigForm");
   const btnDriveRebind = document.getElementById("btnSetupDriveToggleRebind");
   const btnApplyDir = document.getElementById("btnSetupDriveApplyDir");
   if (driveCard) driveCard.classList.toggle("show", driveBound);
+  if (driveDecision) driveDecision.style.display = !driveBound ? "grid" : "none";
   if (driveStatus) driveStatus.style.display = driveBound ? "none" : "block";
   if (driveForm) driveForm.style.display = (!driveBound || App.setup.driveRebindOpen) ? "flex" : "none";
   if (btnDriveRebind) btnDriveRebind.textContent = App.setup.driveRebindOpen ? "收起配置表单" : "更换配置 / 换号";
   if (btnApplyDir) btnApplyDir.style.display = driveBound ? "inline-flex" : "none";
+  updateWizardNavUi();
 }
 
 async function loadSetupStatus() {
@@ -8621,16 +9240,16 @@ async function loadSetupStatus() {
     if (c.authorized && c.balance != null) {
       const balEl = document.getElementById("setupColabBoundBalance");
       const metaEl = document.getElementById("setupColabBoundMeta");
-      if (balEl) balEl.textContent = `余额 ${Number(c.balance).toFixed(1)} CU`;
+      if (balEl) balEl.textContent = `余额 ${formatRoundedCu(c.balance)} CU`;
       if (metaEl) {
         const rateTxt = c.rate != null ? `（当前消耗速率 ${Number(c.rate).toFixed(1)} CU/hr）` : "";
-        metaEl.textContent = `Colab 官方 OAuth 授权正常${rateTxt}，可直接回到主界面选模型开抢；如需切换账号再点下方展开表单。`;
+        metaEl.textContent = `Colab 官方 OAuth 授权正常${rateTxt}，点右下角「下一步」继续配置云盘或直接完成；如需换号点下方按钮。`;
       }
     }
     if (colabBox) {
       if (c.authorized && c.balance != null) {
         colabBox.className = "result-box ok";
-        colabBox.innerHTML = `<strong>✓ Colab 已登录授权</strong> · 算力余额 <strong class="mono">${escapeHtml(Number(c.balance).toFixed(1))} CU</strong>`;
+        colabBox.innerHTML = `<strong>✓ Colab 已登录授权</strong> · 算力余额 <strong class="mono">${escapeHtml(formatRoundedCu(c.balance))} CU</strong>`;
       } else if (c.authorized || c.token_present) {
         colabBox.className = "result-box";
         colabBox.innerHTML = `<strong>已检测到本地 Colab 凭据</strong>${c.error ? `（状态提示：${escapeHtml(c.error)}，如已失效请重新生成链接登录）` : ""}`;
@@ -8649,16 +9268,19 @@ async function loadSetupStatus() {
       App.setup.driveOauthState = "";
       document.getElementById("setupDriveUrlBox")?.classList.remove("show");
     }
+    if (d.available && !d.stale && App.setup.driveQuickSessionId) {
+      resetDriveQuickUi();
+    }
     const dirInp = document.getElementById("setupDriveDirInput");
     if (dirInp && d.drive_dir) dirInp.value = d.drive_dir;
     const btnClear = document.getElementById("btnSetupDriveClear");
-    if (btnClear) btnClear.style.display = d.configured ? "inline-flex" : "none";
+    if (btnClear) btnClear.style.display = (d.configured && !(d.available && !d.stale)) ? "inline-flex" : "none";
     if (d.available && !d.stale) {
       const qEl = document.getElementById("setupDriveBoundQuota");
       const metaEl = document.getElementById("setupDriveBoundMeta");
       if (qEl) qEl.textContent = d.quota?.known ? `剩余 ${d.quota.free_text || ""}` : "实时已连通";
       if (metaEl) {
-        metaEl.innerHTML = `当前模型目录：<code>gdrive:${escapeHtml(d.drive_dir || "LLM_Models")}</code>${d.has_custom_client ? " · 已使用自建 OAuth Client" : ""}。修改上方目录名后点「应用目录」即可直接切换，无需重填凭据。`;
+        metaEl.innerHTML = `当前模型目录：<code>gdrive:${escapeHtml(d.drive_dir || "LLM_Models")}</code>${d.has_custom_client ? " · 已使用自建 OAuth Client" : ""}。修改下方目录名后点「应用目录」即可直接切换，无需重填凭据。`;
       }
     }
     if (driveBox) {
@@ -8724,6 +9346,10 @@ function openSetupModal(paneId = "setupPaneColab") {
   setSetupResultBox("setupVpsResultBox", "", "");
   openModal("setupModal");
   loadSetupStatus();
+  if (App.setup.driveQuickSessionId) {
+    startDriveQuickPoll();
+    checkDriveQuickStatusOnce();
+  }
 }
 
 /* ===== 启动与事件绑定 ===== */
@@ -8749,6 +9375,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (now - _setupReturnLastMs < 500) return;
     _setupReturnLastMs = now;
     loadSetupStatus();
+    if (App.setup.driveQuickSessionId) checkDriveQuickStatusOnce();
     if (App.setup.driveOauthState) loadCatalog(false);
   };
   document.addEventListener("visibilitychange", () => {
@@ -8761,7 +9388,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   window.addEventListener("focus", () => {
-    if (App.setup.driveOauthState) refreshSetupOnReturn();
+    if (App.setup.driveOauthState || App.setup.driveQuickSessionId) refreshSetupOnReturn();
   });
   // 首屏并行拉取状态与云盘目录，彻底打平原先 4 级串行瀑布
   Promise.all([syncStatus(), loadCatalog(false)]);
@@ -9076,9 +9703,33 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnTopDiag").onclick = openDiag;
   document.getElementById("btnTopRemote").onclick = openRemote;
 
-  // 配置中心弹窗交互（Colab + Drive + VPS）
+  // 向导式配置中心交互（步骤前进/后退/跳过 + 一键复制命令）
   document.querySelectorAll("#setupTabs .modal-tab-btn").forEach(btn => {
     btn.onclick = () => switchSetupPane(btn.dataset.setupPane);
+  });
+  document.getElementById("btnWizardPrev")?.addEventListener("click", () => {
+    const idx = WIZARD_STEPS.indexOf(App.setup.currentPane || "setupPaneColab");
+    if (idx > 0) switchSetupPane(WIZARD_STEPS[idx - 1]);
+  });
+  document.getElementById("btnWizardNext")?.addEventListener("click", () => {
+    const idx = WIZARD_STEPS.indexOf(App.setup.currentPane || "setupPaneColab");
+    if (idx >= 0 && idx < WIZARD_STEPS.length - 1) switchSetupPane(WIZARD_STEPS[idx + 1]);
+  });
+  document.getElementById("btnWizardSkip")?.addEventListener("click", () => {
+    switchSetupPane("setupPaneVps");
+    showToast("已跳过云盘配置，可直接搜索 Hugging Face 公开模型运行");
+  });
+  document.getElementById("btnWizardFinish")?.addEventListener("click", () => {
+    closeModal("setupModal");
+    showToast("配置向导已完成，现在可以点击「＋ 添加机器」或「⚙ 配置」开始使用");
+  });
+  document.querySelectorAll("#setupModal [data-copy-cmd]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const cmd = btn.dataset.copyCmd || "";
+      if (!cmd) return;
+      const ok = await copyTextFallback(cmd);
+      showToast(ok ? `已复制命令：${cmd}` : "复制失败，请手动选中复制");
+    });
   });
   document.querySelectorAll("#setupDriveModeSeg [data-drive-mode]").forEach(btn => {
     btn.onclick = () => switchSetupDriveMode(btn.dataset.driveMode);
@@ -9149,6 +9800,56 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnSetupColabLogout").onclick = doColabLogout;
   document.getElementById("btnSetupColabLogoutForm").onclick = doColabLogout;
 
+  // Google Drive 一键网页授权（默认推荐 · 托管内置 rclone，零安装免 GCP）
+  document.getElementById("btnSetupDriveQuickStart").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const driveDir = (document.getElementById("setupDriveDirInput")?.value || "").trim();
+    setSetupResultBox("setupDriveResultBox", "", "正在启动内置 Google Drive 授权通道…");
+    try {
+      const res = await apiRequest("/api/setup/drive/quick/start", {
+        method: "POST",
+        body: JSON.stringify({ drive_dir: driveDir }),
+      });
+      App.setup.driveQuickSessionId = res.session_id || "";
+      const link = document.getElementById("setupDriveQuickAuthLink");
+      if (link) { link.href = res.auth_url; link.textContent = "打开 Google Drive 官方授权页 →"; }
+      document.getElementById("setupDriveQuickUrlBox")?.classList.add("show");
+      setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "授权链接已生成")}`);
+      startDriveQuickPoll();
+    } catch (err) {
+      stopDriveQuickPoll();
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+    } finally { btn.disabled = false; }
+  };
+  document.getElementById("btnSetupDriveQuickCopyUrl").onclick = async () => {
+    const href = document.getElementById("setupDriveQuickAuthLink")?.href || "";
+    if (!href || href === "#") return;
+    const ok = await copyTextFallback(href);
+    showToast(ok ? "已复制 Google Drive 授权链接" : "复制失败，请右键链接复制");
+  };
+  document.getElementById("btnSetupDriveQuickFinish").onclick = async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    const code = (document.getElementById("setupDriveQuickCodeInput")?.value || "").trim();
+    setSetupResultBox("setupDriveResultBox", "", "正在提交回调并测试 Google Drive 连通性…");
+    try {
+      const res = await apiRequest("/api/setup/drive/quick/finish", {
+        method: "POST",
+        body: JSON.stringify({ session_id: App.setup.driveQuickSessionId, code }),
+      });
+      stopDriveQuickPoll();
+      App.setup.driveQuickSessionId = "";
+      App.setup.driveRebindOpen = false;
+      document.getElementById("setupDriveQuickCodeInput").value = "";
+      document.getElementById("setupDriveQuickUrlBox")?.classList.remove("show");
+      setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "Google Drive 授权完成")}`);
+      showToast("Google Drive 绑定成功");
+      await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
+    } catch (err) {
+      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
+      await Promise.all([loadSetupStatus(), loadCatalog(false)]);
+    } finally { btn.disabled = false; }
+  };
+
   // Google Drive 粘贴/上传配置 + OAuth 网页授权 + 解绑
   document.getElementById("btnSetupDriveToggleRebind").onclick = () => {
     App.setup.driveRebindOpen = !App.setup.driveRebindOpen;
@@ -9203,6 +9904,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify({ raw_conf: rawConf, drive_dir: driveDir }),
       });
       document.getElementById("setupDriveRawInput").value = "";
+      resetDriveQuickUi();
       App.setup.driveRebindOpen = false;
       setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "Google Drive 连接成功")}`);
       showToast("Google Drive 已连通，正在刷新云盘列表");
@@ -9252,6 +9954,7 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("setupDriveCodeInput").value = "";
       document.getElementById("setupDriveClientSecret").value = "";
       document.getElementById("setupDriveUrlBox")?.classList.remove("show");
+      resetDriveQuickUi();
       App.setup.driveOauthState = "";
       App.setup.driveRebindOpen = false;
       setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "Google Drive 授权完成")}`);
@@ -9265,8 +9968,12 @@ document.addEventListener("DOMContentLoaded", () => {
   const doDriveClear = async ev => {
     const btn = ev.currentTarget; btn.disabled = true;
     try {
+      stopDriveQuickPoll();
+      App.setup.driveQuickSessionId = "";
+      document.getElementById("setupDriveQuickUrlBox")?.classList.remove("show");
       const res = await apiRequest("/api/setup/drive/clear", { method: "POST", body: JSON.stringify({}) });
       document.getElementById("setupDriveRawInput").value = "";
+      resetDriveQuickUi();
       App.setup.driveRebindOpen = false;
       setSetupResultBox("setupDriveResultBox", "", escapeHtml(res.msg || "已解绑云盘"));
       showToast("已解绑 Google Drive 云盘");
