@@ -6422,7 +6422,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.2</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.3</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -17916,7 +17916,9 @@ document.addEventListener("DOMContentLoaded", () => {
       latestCard.classList.toggle("is-has-update", hasUpdate);
     }
     if (latestEl) {
-      if (info.enabled === false) latestEl.textContent = "已禁用检查";
+      if (App.updateChecking && !hasUpdate) {
+        latestEl.innerHTML = `<span class="pill accent">⟳ 正在检查远端版本…</span>`;
+      } else if (info.enabled === false) latestEl.textContent = "已禁用检查";
       else if (latestVer) {
         latestEl.innerHTML = hasUpdate
           ? `v${escapeHtml(latestVer)} <span class="pill accent">可更新</span>`
@@ -17958,6 +17960,9 @@ document.addEventListener("DOMContentLoaded", () => {
       let cls = "update-progress-box";
       if (apply.in_progress || apply.stage === "restarting") {
         msg = apply.message || "正在执行在线远程更新…";
+        cls += " show";
+      } else if (App.updateChecking) {
+        msg = "⟳ 正在向 GitHub 查询最新正式版本（ETag 零配额校验）…";
         cls += " show";
       } else if (apply.stage === "failed" || apply.stage === "requires_rebuild") {
         msg = apply.message || apply.error || "更新未完成";
@@ -18010,13 +18015,37 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
 
-  async function fetchUpdateStatus(force = false) {
-    const res = await apiRequest(`/api/update/status${force ? "?force=1" : ""}`);
-    if (res && res.update) {
-      App.updateInfo = res.update;
+  async function fetchUpdateStatus(force = false, opts = {}) {
+    const showBusy = Boolean(opts && opts.showBusy);
+    if (showBusy && App.updateChecking) return App.updateInfo || null;
+    const checkBtn = showBusy ? document.getElementById("btnCheckUpdateNow") : null;
+    const origBtnText = (checkBtn && checkBtn.textContent && !checkBtn.textContent.includes("检查中"))
+      ? checkBtn.textContent
+      : "🔄 立即检查更新";
+    if (showBusy) {
+      App.updateChecking = true;
+      if (checkBtn) {
+        checkBtn.disabled = true;
+        checkBtn.textContent = "⟳ 检查中…";
+      }
       renderUpdateUI();
     }
-    return res?.update || null;
+    try {
+      const res = await apiRequest(`/api/update/status${force ? "?force=1" : ""}`);
+      if (res && res.update) {
+        App.updateInfo = res.update;
+      }
+      return res?.update || null;
+    } finally {
+      if (showBusy) {
+        App.updateChecking = false;
+        if (checkBtn) {
+          checkBtn.disabled = false;
+          checkBtn.textContent = origBtnText || "🔄 立即检查更新";
+        }
+      }
+      renderUpdateUI();
+    }
   }
 
   function stopUpdatePolling() {
@@ -18088,7 +18117,7 @@ document.addEventListener("DOMContentLoaded", () => {
     openModal("updateModal");
     renderUpdateUI();
     try {
-      const info = await fetchUpdateStatus(force);
+      const info = await fetchUpdateStatus(force, { showBusy: Boolean(force) });
       const st = info?.apply_state || {};
       if (st.stage === "restarting") {
         watchServerRestartAfterUpdate(st.target_version || info?.latest_version || "", info?.current_version || App.version);
@@ -18100,7 +18129,28 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  document.getElementById("btnVersionUpdate")?.addEventListener("click", () => openUpdateModal(false));
+  // 页面刷新/首次打开后自动静默检查一次远端新版本（不阻塞首屏；遵守本地测试模式与「仅手动检查」设置）
+  function triggerPageLoadUpdateCheck() {
+    if (App.pageLoadUpdateChecked) return;
+    App.pageLoadUpdateChecked = true;
+    const waitAndCheck = async () => {
+      for (let i = 0; i < 20; i += 1) {
+        if (App.policyLoaded || App.updateInfo) break;
+        await new Promise(r => setTimeout(r, 250));
+      }
+      if (App.devTestMode) return;
+      if (App.updateInfo && App.updateInfo.enabled === false) return;
+      const ivSec = Number(App.policy?.updateCheckIntervalSec ?? App.updateInfo?.check_interval_sec ?? 1800);
+      if (ivSec <= 0) return;
+      try {
+        await fetchUpdateStatus(true, { showBusy: false });
+      } catch (_) {}
+    };
+    setTimeout(() => { waitAndCheck().catch(() => {}); }, 600);
+  }
+  triggerPageLoadUpdateCheck();
+
+  document.getElementById("btnVersionUpdate")?.addEventListener("click", () => openUpdateModal(true));
   document.getElementById("btnTopCheckUpdate")?.addEventListener("click", () => {
     document.getElementById("topMoreMenu")?.classList.remove("open");
     openUpdateModal(true);
@@ -18111,18 +18161,14 @@ document.addEventListener("DOMContentLoaded", () => {
     if (ver) setDismissedUpdateVer(ver);
     document.getElementById("updateBanner")?.classList.remove("show");
   });
-  document.getElementById("btnCheckUpdateNow")?.addEventListener("click", async ev => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
+  document.getElementById("btnCheckUpdateNow")?.addEventListener("click", async () => {
     try {
-      const info = await fetchUpdateStatus(true);
+      const info = await fetchUpdateStatus(true, { showBusy: true });
       if (info?.error) showToast(info.error);
       else if (info?.has_update) showToast(`发现新版本 v${info.latest_version}`);
       else showToast(`当前已是最新版本 v${info?.current_version || App.version}`);
     } catch (err) {
       showToast(`检查更新失败：${err.message}`);
-    } finally {
-      btn.disabled = false;
     }
   });
   document.getElementById("btnCopyUpdateCmd")?.addEventListener("click", async () => {

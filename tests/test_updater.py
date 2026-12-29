@@ -368,6 +368,19 @@ class UpdaterUnitTests(unittest.TestCase):
             self.assertEqual(snap2["error"], "")
             self.assertEqual(snap2["check_interval_sec"], 1800)
 
+            # force=True 同样携带 ETag 零配额校验（304 保留缓存，新版本 200 立即切换）
+            mgr._last_force_monotonic = 0.0
+            snap3 = mgr.check_for_updates(force=True, interval_sec=1800)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[2][1], 'W/"etag-v680"')
+            self.assertEqual(snap3["latest_version"], "6.8.0")
+
+            # 前端交互守卫：点击版本号胶囊必须强制查更，且页面加载包含静默检查更新入口
+            repo_root = Path(__file__).resolve().parent.parent
+            html = (repo_root / "web" / "index.html").read_text(encoding="utf-8")
+            self.assertIn('document.getElementById("btnVersionUpdate")?.addEventListener("click", () => openUpdateModal(true))', html)
+            self.assertIn("function triggerPageLoadUpdateCheck()", html)
+
 
 class UpdaterServerIntegrationTests(unittest.TestCase):
     def setUp(self):

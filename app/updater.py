@@ -730,7 +730,12 @@ class UpdateManager:
                 need_fetch = True
             cached_etag = (
                 self._last_etag
-                if (not force and self._last_etag and self._last_etag_repo == repo and self._cache.get("latest_version"))
+                if (
+                    self._last_etag
+                    and self._last_etag_repo == repo
+                    and self._cache.get("latest_version")
+                    and not self._cache.get("error")
+                )
                 else ""
             )
 
