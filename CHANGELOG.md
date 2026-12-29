@@ -1,5 +1,14 @@
 # 更新日志（Changelog）
 
+## [6.3.9] - 2026-12-29
+
+### 问题修复
+
+- **补齐 NInfer / Anthropic `/v1/messages*` 延迟工具（Tool Search）全链路协议兼容**：
+  - `scripts/ninfer/compat_proxy.py` 在原有清理 `tools[].defer_loading` 基础上，进一步移除 NInfer 拒绝的 Anthropic 服务端 `tool_search_tool_*` 工具定义（保留客户端自定义 `ToolSearch` 工具），将原工具上的 `cache_control` 断点深拷贝迁移至末尾保留工具，并联动降级/清理指向被删工具或空 `tools` 的 `tool_choice`（兼容省略 `name`、大小写变体与未来子类型，保留 `tool_choice: none`）。
+  - 针对 Claude Code 调用工具搜索或跨渠道续聊时出现的 `tool_reference`（含 `tool_result.content` 嵌套）、服务端 `server_tool_use`（`tool_search_tool*`）与 `tool_search_tool_result` 历史块，按需惰性浅复制降级为 `text` 块并保留 `cache_control`；常规不含此类块的请求保持 `messages` 原引用零改动，100% 保护 `prefix_reuse`。
+  - 在 `tests/test_context_compat.py` 新增严格 NInfer Mock 400 反例对照及真实 HTTP `/v1/messages?beta=true` SSE 与 `/v1/messages/count_tokens` 200 接缝回归测试。
+
 ## [6.3.8] - 2026-12-29
 
 ### 紧急热修复
