@@ -6,6 +6,7 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -531,6 +532,203 @@ console.log(JSON.stringify({{ id1, id2, pUnauth, pBlocked, pOccupied, pNeedNew, 
         self.assertEqual(out["pNeedNew"]["kind"], "need_new_account")
         self.assertEqual(out["pNeedNew"]["actionMode"], "add")
         self.assertIsNone(out["pReady"])
+
+    def test_frontend_setup_modal_sync_detects_check_completion_and_progress_sig(self):
+        """回归：配置弹窗打开期间，轮询 syncSetupModalFromAccounts 必须感知步骤变化并在检测完成/失败时自动刷新与提示反馈。"""
+        if not shutil.which("node"):
+            self.skipTest("node 不可用，跳过前端逻辑真执行测试")
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        scripts = re.findall(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", html)
+        main_js = max(scripts, key=len)
+
+        def extract_fn(name: str) -> str:
+            marker = f"function {name}("
+            idx = main_js.find(marker)
+            self.assertGreaterEqual(idx, 0, f"缺少前端函数 {name}")
+            brace = main_js.find("{", idx)
+            depth = 0
+            for pos in range(brace, len(main_js)):
+                ch = main_js[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return main_js[idx:pos + 1]
+            raise AssertionError(f"无法提取函数 {name}")
+
+        snippet = "\n\n".join(
+            extract_fn(fn)
+            for fn in (
+                "formatRoundedCu",
+                "getAccountsPool",
+                "getAccountById",
+                "getAccountReadiness",
+                "computeSetupAccountsRenderSig",
+                "summarizeAccountCheckResult",
+                "syncSetupModalFromAccounts",
+                "updateSetupFormVisibility",
+            )
+        )
+        harness = f"""
+const vm = require("vm");
+const calls = {{ visibility: 0, loadSetup: 0, results: [], toasts: [] }};
+const modalEl = {{ classList: {{ contains: (c) => c === "open" }} }};
+const bindFormEl = {{ style: {{ display: "" }} }};
+const sandbox = {{
+  Date,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  document: {{
+    getElementById: (id) => {{
+      if (id === "setupModal") return modalEl;
+      if (id === "setupColabBindForm") return bindFormEl;
+      return null;
+    }},
+  }},
+  App: {{
+    accounts: [],
+    setup: {{
+      colabAccountId: "acct-2",
+      colabRebindOpen: false,
+      driveRebindOpen: false,
+      checkingIds: {{}},
+      accountsRenderSig: "",
+      lastStatus: {{ colab: {{ authorized: true, token_present: true, balance: 100 }}, drive: {{}}, accounts: [] }},
+    }},
+  }},
+  escapeHtml: (s) => String(s || ""),
+  renderSetupAccountsList: () => {{}},
+  renderDriveStateCard: () => {{}},
+  updateWizardNavUi: () => {{}},
+  setSetupResultBox: (id, kind, html) => {{ calls.results.push({{ id, kind, html }}); }},
+  showToast: (msg) => {{ calls.toasts.push(msg); }},
+  loadSetupStatus: () => {{ calls.loadSetup += 1; return Promise.resolve(); }},
+}};
+vm.createContext(sandbox);
+vm.runInContext({json.dumps(snippet)}, sandbox);
+const realUpdateVis = sandbox.updateSetupFormVisibility;
+sandbox.updateSetupFormVisibility = () => {{
+  calls.visibility += 1;
+  realUpdateVis();
+  sandbox.App.setup.accountsRenderSig = sandbox.computeSetupAccountsRenderSig(
+    sandbox.App.setup.lastStatus.accounts,
+    sandbox.App.setup.colabAccountId
+  );
+}};
+
+const step1Accts = [
+  {{
+    id: "acct-2", label: "账号 #2", authorized: true, token_present: true, known: false,
+    readiness: {{
+      ready: false, status: "checking", checking: true,
+      check_progress: {{ step: 1, total: 3, stage: "sync_usage", msg: "步骤 1/3：同步余额…" }},
+    }},
+  }},
+];
+const step2Accts = [
+  {{
+    id: "acct-2", label: "账号 #2", authorized: true, token_present: true, known: true, balance: 150,
+    readiness: {{
+      ready: false, status: "checking", checking: true,
+      check_progress: {{ step: 2, total: 3, stage: "probe_gcp", msg: "步骤 2/3：探测 GCP…" }},
+    }},
+  }},
+];
+const doneOkAccts = [
+  {{
+    id: "acct-2", label: "账号 #2", authorized: true, token_present: true, known: true, balance: 150,
+    readiness: {{
+      ready: true, status: "ready", checking: false, gcp_project: "my-colab-proj",
+      cpu_check: {{ status: "passed", msg: "纯 CPU 零扣费实测通过（4.2s，已立即释放）", checked_at: "20:30:00" }},
+    }},
+  }},
+];
+const doneErrAccts = [
+  {{
+    id: "acct-2", label: "账号 #2", authorized: true, token_present: true, known: true, balance: 150,
+    readiness: {{
+      ready: false, status: "blocked", checking: false,
+      blocker_code: "NO_GCP_PROJECT", blocker_title: "缺少 GCP 工作区项目", blocker_detail: "没有可用的 ACTIVE GCP 项目",
+    }},
+  }},
+];
+const expiredAccts = [
+  {{
+    id: "acct-2", label: "账号 #2", authorized: true, token_present: true, known: false,
+    readiness: {{
+      ready: false, status: "blocked", checking: false,
+      blocker_code: "AUTH_EXPIRED", blocker_title: "授权已过期", blocker_detail: "凭据已过期",
+    }},
+  }},
+];
+
+// 1) 步骤 1 -> 步骤 2 必须产生不同签名并触发重绘
+const sig1 = sandbox.computeSetupAccountsRenderSig(step1Accts, "acct-2");
+const sig2 = sandbox.computeSetupAccountsRenderSig(step2Accts, "acct-2");
+sandbox.App.accounts = step1Accts;
+sandbox.syncSetupModalFromAccounts([], step1Accts);
+const visAfterStep1 = calls.visibility;
+const formDispChecking = bindFormEl.style.display;
+sandbox.App.accounts = step2Accts;
+sandbox.syncSetupModalFromAccounts(step1Accts, step2Accts);
+const visAfterStep2 = calls.visibility;
+// 同数据重复轮询不得重复重绘
+sandbox.syncSetupModalFromAccounts(step2Accts, step2Accts);
+const visAfterSame = calls.visibility;
+
+// 2) 检测完成（通过）必须自动弹出成功结果并触发 loadSetupStatus
+sandbox.App.accounts = doneOkAccts;
+sandbox.syncSetupModalFromAccounts(step2Accts, doneOkAccts);
+const okResult = calls.results[calls.results.length - 1];
+const okToast = calls.toasts[calls.toasts.length - 1];
+const loadCountAfterOk = calls.loadSetup;
+
+// 3) 再次进入检测并失败时必须给出 err 结果反馈
+sandbox.App.accounts = step1Accts;
+sandbox.syncSetupModalFromAccounts(doneOkAccts, step1Accts);
+sandbox.App.accounts = doneErrAccts;
+sandbox.syncSetupModalFromAccounts(step1Accts, doneErrAccts);
+const errResult = calls.results[calls.results.length - 1];
+
+// 4) AUTH_EXPIRED 授权过期即使 token_present=true 也必须保持授权表单展开
+sandbox.App.accounts = expiredAccts;
+sandbox.syncSetupModalFromAccounts(doneErrAccts, expiredAccts);
+const formDispExpired = bindFormEl.style.display;
+
+console.log(JSON.stringify({{
+  sigChanged: sig1 !== sig2,
+  visAfterStep1,
+  visAfterStep2,
+  visAfterSame,
+  formDispChecking,
+  formDispExpired,
+  okResult,
+  okToast,
+  loadCountAfterOk,
+  errResult,
+}}));
+"""
+        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip())
+        self.assertTrue(out["sigChanged"])
+        self.assertEqual(out["visAfterStep1"], 1)
+        self.assertEqual(out["visAfterStep2"], 2)
+        self.assertEqual(out["visAfterSame"], 2)
+        self.assertEqual(out["formDispChecking"], "none")
+        self.assertEqual(out["formDispExpired"], "flex")
+        self.assertEqual(out["okResult"]["kind"], "ok")
+        self.assertIn("准入检测通过", out["okResult"]["html"])
+        self.assertIn("my-colab-proj", out["okResult"]["html"])
+        self.assertIn("准入检测通过", out["okToast"])
+        self.assertEqual(out["loadCountAfterOk"], 1)
+        self.assertEqual(out["errResult"]["kind"], "err")
+        self.assertIn("缺少 GCP 工作区项目", out["errResult"]["html"])
 
 
 if __name__ == "__main__":

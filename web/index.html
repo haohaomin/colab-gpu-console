@@ -5098,6 +5098,84 @@ body.config-drawer-open {
   color: var(--danger-text);
   flex-wrap: nowrap;
 }
+.acct-readiness-line.is-warn {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  flex-wrap: wrap;
+}
+.acct-check-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.acct-check-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.acct-check-progress-title {
+  font-weight: 700;
+  min-width: 0;
+}
+.acct-check-elapsed {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+.acct-check-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.acct-check-steps.is-two-steps {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.acct-check-step {
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--dim);
+}
+.acct-check-step.is-done {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+  font-weight: 600;
+}
+.acct-check-step.is-active {
+  background: var(--surface);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.acct-check-progress-msg {
+  color: var(--fg);
+  font-size: 11.5px;
+  word-break: break-word;
+}
 .acct-readiness-line.is-blocked > span {
   flex: 1 1 0;
   min-width: 0;
@@ -5407,6 +5485,10 @@ main.container {
   .acct-proj-editor button {
     width: 100%;
     min-height: 34px;
+  }
+  .acct-check-steps,
+  .acct-check-steps.is-two-steps {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 640px) {
@@ -6340,7 +6422,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.2</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -7586,7 +7668,7 @@ main.container {
               <div class="setup-step-title">② 粘贴授权码完成绑定</div>
               <div class="setup-step-desc">把 Google 页面展示的授权码（或完整跳转地址）粘贴到下方并点击绑定，无需重启即刻生效。</div>
               <div style="display:flex; gap:8px;">
-                <input type="text" class="form-control mono" id="setupColabCodeInput" placeholder="粘贴 Google 授权码，如 4/0A...">
+                <input type="text" class="form-control mono" style="min-width:0;flex:1 1 auto;" id="setupColabCodeInput" placeholder="粘贴 Google 授权码，如 4/0A...">
                 <button type="button" class="btn btn-ok" style="flex-shrink:0;" id="btnSetupColabFinish">完成绑定</button>
               </div>
             </div>
@@ -8083,6 +8165,9 @@ const App = {
     colabRebindOpen: false,
     driveRebindOpen: false,
     lastStatus: null,
+    checkingIds: {},
+    accountsRenderSig: "",
+    projDrafts: {},
   },
   gpuCatalog: [],
   policy: {
@@ -11700,10 +11785,7 @@ function jumpToCloudInstances(accountId = "") {
 
 function jumpToAccountPrereq(accountId, mode = "fix") {
   App.setup.colabAccountId = accountId || "default";
-  if (mode === "auth") {
-    App.setup.colabRebindOpen = true;
-  }
-  openSetupModal("setupPaneColab");
+  openSetupModal("setupPaneColab", { keepRebindOpen: mode === "auth" });
   setTimeout(() => {
     const listEl = document.getElementById("setupColabAccountsList");
     if (!listEl) return;
@@ -13650,6 +13732,23 @@ function updateRealtimeClocks() {
   }
 }
 
+function updateSetupCheckElapsedTick() {
+  const modal = document.getElementById("setupModal");
+  if (!modal || !modal.classList.contains("open")) return;
+  const badges = modal.querySelectorAll("[data-acct-check-elapsed]");
+  if (!badges.length) return;
+  const now = Date.now();
+  badges.forEach(el => {
+    const aid = el.dataset.acctCheckElapsed || "";
+    const meta = App.setup?.checkingIds?.[aid];
+    const baseSec = Number(el.dataset.baseElapsed || 0);
+    const syncMs = Number(el.dataset.syncedAt || now);
+    const localStart = meta?.startedMs || syncMs;
+    const elapsed = Math.max(baseSec, Math.floor((now - localStart) / 1000));
+    setTextIfChanged(el, `已耗时 ${elapsed}s`);
+  });
+}
+
 function updateDynamicStepTick() {
   const acquiringLoading = Boolean(App.running && !App.paused && !App.stopping && (App.acquiring || App.pos === 1) && !App.hasMachine);
   if (acquiringLoading) {
@@ -13657,6 +13756,7 @@ function updateDynamicStepTick() {
   }
   updateRealtimeClocks();
   checkOrbAutoExpandTick();
+  updateSetupCheckElapsedTick();
 }
 
 function updateLiveTelemetry() {
@@ -14231,10 +14331,14 @@ async function syncStatus() {
   App.syncInFlight = true;
   App.pollTick += 1;
   try {
+    const prevAccounts = Array.isArray(App.accounts) ? App.accounts : [];
     const s = await apiRequest("/api/status");
     App.online = true;
     if (Array.isArray(s.accounts) && s.accounts.length) {
       App.accounts = s.accounts;
+    }
+    if (typeof syncSetupModalFromAccounts === "function") {
+      try { syncSetupModalFromAccounts(prevAccounts, App.accounts); } catch (_) {}
     }
     if (Number(s.max_accounts) > 0) App.maxAccounts = Number(s.max_accounts);
     if (Number(s.max_machines) > 0) App.maxMachines = Number(s.max_machines);
@@ -15036,21 +15140,30 @@ function updateWizardNavUi() {
   const nextBtn = document.getElementById("btnWizardNext");
   const finishBtn = document.getElementById("btnWizardFinish");
   const indEl = document.getElementById("wizardStepIndicator");
-  if (indEl) setTextIfChanged(indEl, `第 ${idx + 1} / 3 步`);
+  const allCoreReady = Boolean(colabDone && driveDone);
+  if (indEl) {
+    setTextIfChanged(indEl, allCoreReady && idx === 0 ? "第 1 / 3 步 · 基础环境已就绪" : `第 ${idx + 1} / 3 步`);
+  }
   if (prevBtn) prevBtn.style.display = idx > 0 ? "inline-flex" : "none";
   if (skipBtn) skipBtn.style.display = (idx === 1 && !driveDone) ? "inline-flex" : "none";
   if (nextBtn) {
     if (idx === 0) {
       nextBtn.style.display = "inline-flex";
+      nextBtn.className = allCoreReady ? "btn" : "btn btn-primary";
       setTextIfChanged(nextBtn, colabDone ? "下一步：Google Drive →" : "先跳过，去下一步 →");
     } else if (idx === 1) {
       nextBtn.style.display = "inline-flex";
+      nextBtn.className = "btn btn-primary";
       setTextIfChanged(nextBtn, "下一步：确认入口 →");
     } else {
       nextBtn.style.display = "none";
     }
   }
-  if (finishBtn) finishBtn.style.display = idx === 2 ? "inline-flex" : "none";
+  if (finishBtn) {
+    const showQuickFinish = idx === 2 || (idx === 0 && allCoreReady);
+    finishBtn.style.display = showQuickFinish ? "inline-flex" : "none";
+    setTextIfChanged(finishBtn, idx === 2 ? "✓ 完成配置，进入控制台" : "✓ 完成并返回");
+  }
 
   // 同步顶部 3 步进度条的打勾状态与摘要文案
   const s1Btn = document.getElementById("wizStepBtn1");
@@ -15161,6 +15274,124 @@ function setSetupResultBox(id, kind, html) {
   el.style.display = "block";
 }
 
+function computeSetupAccountsRenderSig(accounts, targetAccountId) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  return `${targetAccountId || "default"}::` + list.map(a => {
+    const rd = getAccountReadiness(a);
+    const cp = rd.check_progress && typeof rd.check_progress === "object" ? rd.check_progress : {};
+    const cpu = rd.cpu_check && typeof rd.cpu_check === "object" ? rd.cpu_check : {};
+    return [
+      a.id,
+      a.label,
+      a.email,
+      a.token_present ? 1 : 0,
+      a.authorized ? 1 : 0,
+      a.has_any_local_state ? 1 : 0,
+      a.known ? 1 : 0,
+      a.balance ?? "",
+      a.error || "",
+      (a.local_state_items || []).join(","),
+      (a.bound_slot_ids || []).join(","),
+      (a.running_slot_ids || []).join(","),
+      rd.status || "",
+      rd.checking ? 1 : 0,
+      cp.step || 0,
+      cp.total || 0,
+      cp.stage || "",
+      cp.msg || "",
+      rd.blocker_code || "",
+      rd.blocker_detail || "",
+      rd.gcp_project || "",
+      cpu.status || "",
+      cpu.msg || "",
+      cpu.checked_at || "",
+    ].join("|");
+  }).join(";");
+}
+
+function summarizeAccountCheckResult(acct) {
+  const a = acct && typeof acct === "object" ? acct : {};
+  const rd = getAccountReadiness(a);
+  const label = a.label || a.id || "账号";
+  const cpu = rd.cpu_check && typeof rd.cpu_check === "object" ? rd.cpu_check : {};
+  if (rd.status === "blocked") {
+    const detail = rd.blocker_detail || rd.blocker_title || rd.blocker_code || "准入检测未通过";
+    return { kind: "err", text: `✗ 账号「${label}」检测未通过（${rd.blocker_title || rd.blocker_code || "待处理"}）：${detail}` };
+  }
+  if (cpu.status === "failed") {
+    return { kind: "err", text: `✗ 账号「${label}」纯 CPU 实测未通过：${cpu.msg || "请检查网络与 GCP 项目后重试"}` };
+  }
+  if (rd.ready || cpu.status === "passed") {
+    const balTxt = a.known && a.balance != null ? `余额 ${formatRoundedCu(a.balance)} CU` : "授权正常";
+    const cpuTxt = cpu.msg ? ` · ${cpu.msg}` : "";
+    const projTxt = rd.gcp_project ? ` · 工作区 ${rd.gcp_project}` : "";
+    return { kind: "ok", text: `✓ 账号「${label}」准入检测通过（${balTxt}${projTxt}${cpuTxt}），现在可直接用于添加机器` };
+  }
+  if (rd.status === "occupied") {
+    return { kind: "ok", text: `✓ 账号「${label}」已连通（${rd.blocker_detail || "云端已有运行中实例"}）` };
+  }
+  return { kind: "", text: rd.last_probe_msg || `账号「${label}」状态已更新` };
+}
+
+function syncSetupModalFromAccounts(prevAccounts, nextAccounts) {
+  const modal = document.getElementById("setupModal");
+  if (!modal || !modal.classList.contains("open")) return;
+  const prevList = Array.isArray(prevAccounts) ? prevAccounts : [];
+  const nextList = Array.isArray(nextAccounts) ? nextAccounts : [];
+  if (!App.setup.checkingIds || typeof App.setup.checkingIds !== "object") {
+    App.setup.checkingIds = {};
+  }
+  const prevCheckingMap = {};
+  prevList.forEach(a => {
+    if (a?.id && getAccountReadiness(a).checking) prevCheckingMap[a.id] = true;
+  });
+
+  const finishedAccounts = [];
+  nextList.forEach(a => {
+    if (!a?.id) return;
+    const rd = getAccountReadiness(a);
+    if (rd.checking) {
+      if (!App.setup.checkingIds[a.id]) {
+        const baseSec = Number(rd.check_progress?.elapsed_s || 0);
+        App.setup.checkingIds[a.id] = { startedMs: Date.now() - baseSec * 1000, label: a.label || a.id };
+      }
+    } else if (prevCheckingMap[a.id] || App.setup.checkingIds[a.id]) {
+      delete App.setup.checkingIds[a.id];
+      finishedAccounts.push(a);
+    }
+  });
+  Object.keys(App.setup.checkingIds).forEach(aid => {
+    if (!nextList.some(a => a?.id === aid)) delete App.setup.checkingIds[aid];
+  });
+
+  if (App.setup.lastStatus && typeof App.setup.lastStatus === "object") {
+    App.setup.lastStatus.accounts = nextList;
+    const defAcct = nextList.find(a => a.id === "default");
+    if (defAcct && App.setup.lastStatus.colab) {
+      App.setup.lastStatus.colab.authorized = Boolean(defAcct.authorized);
+      App.setup.lastStatus.colab.token_present = Boolean(defAcct.token_present);
+      if (defAcct.known) {
+        App.setup.lastStatus.colab.balance = defAcct.balance;
+      } else if (!defAcct.authorized && !defAcct.token_present) {
+        App.setup.lastStatus.colab.balance = null;
+      }
+    }
+  }
+
+  const nextSig = computeSetupAccountsRenderSig(nextList, App.setup.colabAccountId);
+  if (nextSig !== App.setup.accountsRenderSig) {
+    updateSetupFormVisibility();
+  }
+
+  if (finishedAccounts.length) {
+    const lastFin = finishedAccounts[finishedAccounts.length - 1];
+    const summary = summarizeAccountCheckResult(lastFin);
+    setSetupResultBox("setupColabResultBox", summary.kind, escapeHtml(summary.text));
+    showToast(summary.text);
+    loadSetupStatus().catch(() => {});
+  }
+}
+
 function renderSetupAccountsList() {
   const listEl = document.getElementById("setupColabAccountsList");
   const addBtn = document.getElementById("btnSetupAddAccount");
@@ -15187,14 +15418,46 @@ function renderSetupAccountsList() {
       : "当前所有账号均无本地登录态或缓存残留";
   }
   if (!listEl) return;
+
+  // 重绘前保留正在编辑的 GCP Project ID 草稿与焦点位置，避免 2.5s 轮询打断用户输入
+  const activeEl = document.activeElement;
+  const focusedProjAid = activeEl && listEl.contains(activeEl) ? (activeEl.dataset?.acctProjInput || "") : "";
+  const selStart = focusedProjAid ? activeEl.selectionStart : null;
+  const selEnd = focusedProjAid ? activeEl.selectionEnd : null;
+  if (!App.setup.projDrafts || typeof App.setup.projDrafts !== "object") App.setup.projDrafts = {};
+  listEl.querySelectorAll("[data-acct-proj-input]").forEach(inp => {
+    const aid = inp.dataset.acctProjInput || "";
+    if (!aid) return;
+    const savedVal = inp.dataset.savedValue || "";
+    if (inp.value !== savedVal) {
+      App.setup.projDrafts[aid] = inp.value;
+    } else if (App.setup.projDrafts[aid] !== undefined && inp.value === savedVal) {
+      delete App.setup.projDrafts[aid];
+    }
+  });
+
+  if (!App.setup.checkingIds || typeof App.setup.checkingIds !== "object") App.setup.checkingIds = {};
+  const nowMs = Date.now();
+  App.setup.accountsRenderSig = computeSetupAccountsRenderSig(accounts, App.setup.colabAccountId);
+
   listEl.innerHTML = accounts.map(a => {
     const isSel = a.id === App.setup.colabAccountId;
     const hasLocal = Boolean(a.has_any_local_state || a.authorized || a.token_present);
     const rd = getAccountReadiness(a);
-    const hasErr = Boolean(rd.status === "blocked" && hasLocal) || Boolean(hasLocal && !a.known && a.error);
-    const rowTone = rd.ready ? "is-ok" : (hasErr ? "is-err" : (hasLocal ? "is-ok" : "is-idle"));
+    const hasErr = Boolean(rd.status === "blocked" && hasLocal && !rd.checking) || Boolean(hasLocal && !rd.checking && !a.known && a.error);
+    const rowTone = rd.checking ? "is-idle" : (rd.ready ? "is-ok" : (hasErr ? "is-err" : (hasLocal ? "is-ok" : "is-idle")));
+    const prog = rd.check_progress && typeof rd.check_progress === "object" ? rd.check_progress : null;
+    if (rd.checking && !App.setup.checkingIds[a.id]) {
+      const baseSec = Number(prog?.elapsed_s || 0);
+      App.setup.checkingIds[a.id] = { startedMs: nowMs - baseSec * 1000, label: a.label || a.id };
+    }
+    const stepIdx = Math.max(1, Number(prog?.step || 1));
+    const stepTotal = Math.max(2, Number(prog?.total || 3));
+    const elapsedSec = rd.checking
+      ? Math.max(Number(prog?.elapsed_s || 0), Math.floor((nowMs - (App.setup.checkingIds[a.id]?.startedMs || nowMs)) / 1000))
+      : 0;
     const stPill = rd.checking
-      ? `<span class="pill accent">⟳ 准入与纯 CPU 检测中…</span>`
+      ? `<span class="pill accent">⟳ 检测中 (${stepIdx}/${stepTotal})</span>`
       : (rd.status === "blocked"
         ? `<span class="pill danger" title="${escapeHtml(rd.blocker_detail || "")}">⚠ ${escapeHtml(rd.blocker_title || rd.blocker_code || "待准入")}</span>`
         : (a.known && a.balance != null
@@ -15219,21 +15482,56 @@ function renderSetupAccountsList() {
         ? `<span class="pill accent">⟳ 纯CPU零扣费实测中…</span>`
         : (cpuChk.status === "failed"
           ? `<span class="pill danger" title="${escapeHtml(cpuChk.msg || "")}">✗ 纯CPU实测未通过</span>`
-          : (cpuChk.status === "skipped_occupied" ? `<span class="pill">云端占坑·跳过实测</span>` : "")));
-    const fixLinkHtml = rd.fix_url
-      ? `<a class="btn btn-xs btn-warn" href="${escapeHtml(rd.fix_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">${escapeHtml(rd.fix_label || "去处理")} ↗</a>`
+          : (cpuChk.status === "skipped_occupied"
+            ? `<span class="pill">云端占坑·跳过实测</span>`
+            : (cpuChk.status === "skipped_busy"
+              ? `<span class="pill warn" title="${escapeHtml(cpuChk.msg || "")}">通道繁忙·可稍后复测</span>`
+              : ""))));
+    const safeFixUrl = /^https?:\/\//i.test(String(rd.fix_url || "").trim()) ? String(rd.fix_url).trim() : "";
+    const fixLinkHtml = safeFixUrl
+      ? `<a class="btn btn-xs btn-warn" href="${escapeHtml(safeFixUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">${escapeHtml(rd.fix_label || "去处理")} ↗</a>`
       : "";
     const blockedDetailFmt = escapeHtml(rd.blocker_detail || "").replace(/Project ID/g, '<span style="white-space:nowrap;">Project ID</span>');
-    const readinessDetailHtml = (rd.status === "blocked" && rd.blocker_detail)
-      ? `<div class="acct-readiness-line is-blocked"><span>⚠ ${blockedDetailFmt}</span>${fixLinkHtml}</div>`
-      : ((cpuBadge || rd.gcp_project)
-        ? `<div class="acct-readiness-line">${cpuBadge}${rd.gcp_project ? `<span class="mono">GCP 工作区：${escapeHtml(rd.gcp_project)}</span>` : ""}</div>`
-        : "");
-    const needProjEditor = hasLocal && (rd.blocker_code === "NO_GCP_PROJECT" || rd.blocker_code === "API_NOT_ENABLED" || Boolean(rd.gcp_project));
+    let readinessDetailHtml = "";
+    if (rd.checking) {
+      const stageLabels = stepTotal >= 3
+        ? ["1 同步余额", "2 GCP / API", "3 纯CPU实测"]
+        : ["1 同步余额", "2 GCP / API"];
+      const stepsHtml = stageLabels.map((lbl, idx0) => {
+        const sNum = idx0 + 1;
+        const cls = sNum < stepIdx ? "is-done" : (sNum === stepIdx ? "is-active" : "");
+        const prefix = sNum < stepIdx ? "✓ " : (sNum === stepIdx ? "⟳ " : "");
+        return `<div class="acct-check-step ${cls}">${prefix}${escapeHtml(lbl)}</div>`;
+      }).join("");
+      const stageTitle = prog?.label ? `步骤 ${stepIdx}/${stepTotal} · ${prog.label}` : "正在执行准入与纯 CPU 零扣费实测…";
+      const stageMsg = prog?.msg || cpuChk.msg || "后台正在检测工作区权限并执行纯 CPU 连通性验证，完成后将自动更新…";
+      readinessDetailHtml = `
+        <div class="acct-check-progress">
+          <div class="acct-check-progress-head">
+            <span class="acct-check-progress-title">⟳ ${escapeHtml(stageTitle)}</span>
+            <span class="acct-check-elapsed" data-acct-check-elapsed="${escapeHtml(a.id)}" data-base-elapsed="${elapsedSec}" data-synced-at="${nowMs}">已耗时 ${elapsedSec}s</span>
+          </div>
+          <div class="acct-check-steps${stepTotal <= 2 ? " is-two-steps" : ""}">${stepsHtml}</div>
+          <div class="acct-check-progress-msg">${escapeHtml(stageMsg)}</div>
+        </div>`;
+    } else if (rd.status === "blocked" && rd.blocker_detail) {
+      readinessDetailHtml = `<div class="acct-readiness-line is-blocked"><span>⚠ ${blockedDetailFmt}</span>${fixLinkHtml}</div>`;
+    } else if (cpuChk.status === "failed" && cpuChk.msg) {
+      readinessDetailHtml = `
+        <div class="acct-readiness-line is-warn">
+          <span style="flex:1 1 220px;min-width:0;">⚠ 纯 CPU 实测未通过：${escapeHtml(cpuChk.msg)}</span>
+          ${rd.gcp_project ? `<span class="mono">GCP 工作区：${escapeHtml(rd.gcp_project)}</span>` : ""}
+        </div>`;
+    } else if (cpuBadge || rd.gcp_project) {
+      readinessDetailHtml = `<div class="acct-readiness-line">${cpuBadge}${rd.gcp_project ? `<span class="mono">GCP 工作区：${escapeHtml(rd.gcp_project)}</span>` : ""}</div>`;
+    }
+    const needProjEditor = hasLocal && !rd.checking && (rd.blocker_code === "NO_GCP_PROJECT" || rd.blocker_code === "API_NOT_ENABLED" || Boolean(rd.gcp_project));
+    const savedProjVal = rd.gcp_project || "";
+    const curProjVal = App.setup.projDrafts[a.id] !== undefined ? App.setup.projDrafts[a.id] : savedProjVal;
     const projEditorHtml = needProjEditor
       ? `<div class="acct-proj-editor">
            <span style="font-size:11.5px;color:var(--dim);font-weight:600;">GCP 项目 ID</span>
-           <input type="text" class="form-control mono" data-acct-proj-input="${escapeHtml(a.id)}" value="${escapeHtml(rd.gcp_project || "")}" placeholder="输入 GCP Project ID">
+           <input type="text" class="form-control mono" data-acct-proj-input="${escapeHtml(a.id)}" data-saved-value="${escapeHtml(savedProjVal)}" value="${escapeHtml(curProjVal)}" placeholder="输入 GCP Project ID">
            <button type="button" class="btn btn-xs btn-primary" data-acct-proj-save="${escapeHtml(a.id)}">保存并验证</button>
          </div>`
       : "";
@@ -15271,22 +15569,63 @@ function renderSetupAccountsList() {
       </div>`;
   }).join("");
 
+  if (focusedProjAid) {
+    const restored = listEl.querySelector(`[data-acct-proj-input="${CSS.escape(focusedProjAid)}"]`);
+    if (restored) {
+      restored.focus();
+      if (selStart !== null && selEnd !== null) {
+        try { restored.setSelectionRange(selStart, selEnd); } catch (_) {}
+      }
+    }
+  }
+
+  listEl.querySelectorAll("[data-acct-proj-input]").forEach(inp => {
+    inp.oninput = () => {
+      const aid = inp.dataset.acctProjInput || "";
+      if (!aid) return;
+      if (inp.value !== (inp.dataset.savedValue || "")) {
+        App.setup.projDrafts[aid] = inp.value;
+      } else {
+        delete App.setup.projDrafts[aid];
+      }
+    };
+  });
+
   listEl.querySelectorAll("[data-acct-check]").forEach(btn => {
     btn.onclick = async () => {
       const aid = btn.dataset.acctCheck || "default";
+      const curAcct = getAccountById(aid);
+      const origTxt = btn.textContent;
       btn.disabled = true;
+      btn.textContent = "启动中…";
+      setSetupResultBox(
+        "setupColabResultBox",
+        "",
+        `⟳ 正在启动「${escapeHtml(curAcct.label || aid)}」的准入与纯 CPU 零扣费实测，结果会自动刷新…`
+      );
       try {
         const res = await apiRequest("/api/accounts/check-readiness", {
           method: "POST",
           body: JSON.stringify({ account_id: aid, run_cpu_check: true, async: true }),
         });
         if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+        const nextRd = getAccountReadiness(getAccountById(aid));
+        if (res.started || nextRd.checking) {
+          App.setup.checkingIds[aid] = { startedMs: Date.now(), label: curAcct.label || aid };
+        } else {
+          delete App.setup.checkingIds[aid];
+          setSetupResultBox("setupColabResultBox", "", escapeHtml(res.msg || "当前未启动后台准入检测"));
+        }
         showToast(res.msg || "已启动准入检测与纯 CPU 零扣费实测");
         renderSetupAccountsList();
         renderMachineFleet();
       } catch (err) {
+        setSetupResultBox("setupColabResultBox", "err", `✗ 检测启动失败：${escapeHtml(err.message)}`);
         showToast(`检测失败：${err.message}`);
-      } finally { btn.disabled = false; }
+        btn.disabled = false;
+        btn.textContent = origTxt;
+        renderSetupAccountsList();
+      }
     };
   });
   listEl.querySelectorAll("[data-acct-proj-save]").forEach(btn => {
@@ -15294,19 +15633,37 @@ function renderSetupAccountsList() {
       const aid = btn.dataset.acctProjSave || "default";
       const inp = listEl.querySelector(`[data-acct-proj-input="${CSS.escape(aid)}"]`);
       const pidVal = (inp?.value || "").trim();
+      const curAcct = getAccountById(aid);
+      const origTxt = btn.textContent;
       btn.disabled = true;
+      btn.textContent = "验证中…";
+      if (inp) inp.disabled = true;
+      setSetupResultBox(
+        "setupColabResultBox",
+        "",
+        pidVal
+          ? `⟳ 正在验证账号「${escapeHtml(curAcct.label || aid)}」的 GCP 项目 <code>${escapeHtml(pidVal)}</code> 与 Colab API 权限，请稍候…`
+          : `⟳ 正在清除账号「${escapeHtml(curAcct.label || aid)}」的手动 GCP 项目配置…`
+      );
       try {
         const res = await apiRequest("/api/accounts/project", {
           method: "POST",
           body: JSON.stringify({ account_id: aid, project_id: pidVal, verify: true, run_cpu_check: false }),
         });
+        delete App.setup.projDrafts[aid];
         if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+        setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "GCP 项目配置已验证并保存")}`);
         showToast(res.msg || "GCP 项目配置已验证并保存");
         renderSetupAccountsList();
         renderMachineFleet();
       } catch (err) {
+        setSetupResultBox("setupColabResultBox", "err", `✗ GCP 项目校验失败：${escapeHtml(err.message)}`);
         showToast(`GCP 项目校验失败：${err.message}`);
-      } finally { btn.disabled = false; }
+        btn.disabled = false;
+        btn.textContent = origTxt;
+        if (inp) inp.disabled = false;
+        renderSetupAccountsList();
+      }
     };
   });
 
@@ -15621,6 +15978,7 @@ async function executeCredClearAction() {
         const codeInp = document.getElementById("setupColabCodeInput");
         if (codeInp) codeInp.value = "";
       }
+      if (App.setup.projDrafts) delete App.setup.projDrafts[aid];
       if (Array.isArray(res.accounts)) App.accounts = res.accounts;
       App.credClearInFlight = false;
       closeModal("credClearConfirmModal");
@@ -15652,6 +16010,9 @@ async function executeCredClearAction() {
         const codeInp = document.getElementById("setupColabCodeInput");
         if (codeInp) codeInp.value = "";
       }
+      if (App.setup.projDrafts) {
+        [...clearedIds, ...removedIds].forEach(id => { delete App.setup.projDrafts[id]; });
+      }
       if (Array.isArray(res.accounts)) App.accounts = res.accounts;
       if (removedIds.length) {
         _cleanupDraftMachinesForRemovedAccounts(removedIds);
@@ -15676,6 +16037,7 @@ async function executeCredClearAction() {
         method: "POST",
         body: JSON.stringify({ account_id: aid }),
       });
+      if (App.setup.projDrafts) delete App.setup.projDrafts[aid];
       if (Array.isArray(res.accounts)) App.accounts = res.accounts;
       _cleanupDraftMachinesForRemovedAccounts([aid]);
       App.credClearInFlight = false;
@@ -15797,9 +16159,13 @@ function updateSetupFormVisibility() {
   const c = data?.colab || {};
   const targetId = App.setup.colabAccountId || "default";
   const targetAcct = getAccountById(targetId);
-  const colabBound = targetId === "default"
-    ? Boolean(c.authorized && c.balance != null)
-    : Boolean(targetAcct.authorized && targetAcct.balance != null);
+  const targetRd = getAccountReadiness(targetAcct);
+  const needAuthNow = targetRd.blocker_code === "NO_AUTH" || targetRd.blocker_code === "AUTH_EXPIRED";
+  const colabBound = !needAuthNow && (
+    targetId === "default"
+      ? Boolean(c.token_present || targetAcct.token_present || (c.authorized && c.balance != null) || targetRd.checking)
+      : Boolean(targetAcct.authorized || targetAcct.token_present || targetRd.checking || targetAcct.balance != null)
+  );
   const colabCard = document.getElementById("setupColabBoundCard");
   const colabStatus = document.getElementById("setupColabStatusBox");
   const colabForm = document.getElementById("setupColabBindForm");
@@ -15953,10 +16319,11 @@ async function loadSetupStatus() {
   }
 }
 
-function openSetupModal(paneId = "setupPaneColab") {
+function openSetupModal(paneId = "setupPaneColab", opts = {}) {
   closeModal("healthHubModal");
-  App.setup.colabRebindOpen = false;
+  App.setup.colabRebindOpen = Boolean(opts && opts.keepRebindOpen);
   App.setup.driveRebindOpen = false;
+  App.setup.accountsRenderSig = "";
   switchSetupPane(paneId);
   setSetupResultBox("setupColabResultBox", "", "");
   setSetupResultBox("setupDriveResultBox", "", "");
@@ -16547,17 +16914,38 @@ document.addEventListener("DOMContentLoaded", () => {
     showToast(ok ? "已复制 Google 授权链接" : "复制失败，请右键链接复制");
   };
   document.getElementById("btnSetupColabFinish").onclick = async ev => {
-    const btn = ev.currentTarget; btn.disabled = true;
-    const code = (document.getElementById("setupColabCodeInput")?.value || "").trim();
+    const btn = ev.currentTarget;
+    const codeInp = document.getElementById("setupColabCodeInput");
+    const code = (codeInp?.value || "").trim();
+    if (!App.setup.colabFlowId) {
+      setSetupResultBox("setupColabResultBox", "err", "✗ 请先点击上方「① 生成 Google 授权链接」并完成浏览器授权后再粘贴授权码");
+      document.getElementById("btnSetupColabStart")?.focus();
+      return;
+    }
+    if (!code) {
+      setSetupResultBox("setupColabResultBox", "err", "✗ 请先粘贴 Google 页面返回的授权码（以 4/0... 开头）");
+      codeInp?.focus();
+      return;
+    }
+    const origTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "绑定中…";
+    if (codeInp) codeInp.disabled = true;
+    setSetupResultBox("setupColabResultBox", "", "⟳ 正在向 Google 校验授权码并写入隔离凭据，请稍候…");
     try {
       const res = await apiRequest("/api/setup/colab/finish", {
         method: "POST",
         body: JSON.stringify({ flow_id: App.setup.colabFlowId, code }),
       });
-      document.getElementById("setupColabCodeInput").value = "";
+      if (codeInp) codeInp.value = "";
       document.getElementById("setupColabUrlBox")?.classList.remove("show");
       App.setup.colabFlowId = "";
       App.setup.colabRebindOpen = false;
+      const boundAid = res.account_id || App.setup.colabAccountId || "default";
+      if (res.onboarding_started) {
+        if (!App.setup.checkingIds || typeof App.setup.checkingIds !== "object") App.setup.checkingIds = {};
+        App.setup.checkingIds[boundAid] = { startedMs: Date.now(), label: getAccountById(boundAid)?.label || boundAid };
+      }
       if (Array.isArray(res.accounts)) App.accounts = res.accounts;
       setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "Colab 授权完成")}`);
       showToast(res.msg || "Colab 账号绑定成功");
@@ -16565,7 +16953,11 @@ document.addEventListener("DOMContentLoaded", () => {
       renderMachineFleet();
     } catch (err) {
       setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
-    } finally { btn.disabled = false; }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origTxt;
+      if (codeInp) codeInp.disabled = false;
+    }
   };
   const doColabLogout = () => {
     const aid = App.setup.colabAccountId || "default";

@@ -1219,6 +1219,133 @@ class TestHardOneAccountOneMachineEnforcement(unittest.TestCase):
         if proc.returncode != 0:
             self.assertIn("[colab-api]", proc.stderr)
 
+    def test_plaintext_keyring_escaped_ini_format_detected_and_stripped(self):
+        """回归：keyrings.alt==5.0.1 PlaintextKeyring 转义写入的 [google_2Dcolab_2Dcli]/oauth_5ftoken 必须被识别、纳入 overview 且可精准清理。"""
+        ok2, _, a2 = account_pool.add_account(self.priv, label="二号转义测试")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+        home2 = account_pool.ensure_account_sandbox(self.priv, aid2)
+        kr2 = home2 / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+        # 模拟 keyrings.alt.file.PlaintextKeyring 真实落盘格式（escape_for_ini + 多行 base64 值）
+        kr2.write_text(
+            "[google_2Dcolab_2Dcli]\n"
+            "oauth_5ftoken = \n"
+            "\teyJ0b2tlbiI6InNlY3JldC10b2tlbiJ9\n\n"
+            "[other_2Dservice]\n"
+            "keep_5fkey = keep-val\n",
+            encoding="utf-8",
+        )
+
+        # 1) has_account_token 必须准确识别转义格式
+        self.assertTrue(account_pool.has_account_token(self.priv, aid2))
+
+        # 2) get_accounts_overview 必须识别出 keyring OAuth 令牌且不误判 NO_AUTH
+        fake_usage = {"known": True, "balance": 120.5, "rate": 0.0, "assignments": 0, "error": ""}
+        fake_cloud = {"known": True, "items": [], "error": ""}
+        with mock.patch.object(server, "_has_local_colab_token", return_value=(True, True)), \
+             mock.patch.object(server, "_get_extra_account_snapshot", return_value=(fake_usage, fake_cloud)):
+            ov = server.get_accounts_overview(
+                {"machines": []},
+                default_usage=fake_usage,
+                default_cloud=fake_cloud,
+            )
+        acct2_view = next(x for x in ov if x["id"] == aid2)
+        self.assertTrue(acct2_view["token_present"])
+        self.assertTrue(acct2_view["authorized"])
+        self.assertIn("keyring OAuth 令牌", acct2_view["local_state_items"])
+        self.assertEqual(acct2_view["readiness"]["status"], "ready")
+        self.assertNotEqual(acct2_view["readiness"]["blocker_code"], "NO_AUTH")
+
+        # 3) _strip_plaintext_keyring_token 必须彻底清理转义键并保留其他无关 section
+        stripped, err = account_pool._strip_plaintext_keyring_token(kr2)
+        self.assertTrue(stripped, err)
+        self.assertEqual(err, "")
+        self.assertFalse(account_pool.has_account_token(self.priv, aid2))
+        self.assertTrue(kr2.is_file())
+        remain = kr2.read_text(encoding="utf-8")
+        self.assertIn("[other_2Dservice]", remain)
+        self.assertNotIn("oauth_5ftoken", remain)
+
+        # 4) 反例：save_account_oauth_token 子进程返回 0 但沙箱实际无令牌时必须抛错，绝不静默假成功
+        with mock.patch.object(
+            account_pool.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+        ):
+            with self.assertRaises(RuntimeError):
+                account_pool.save_account_oauth_token(self.priv, aid2, '{"token":"missing"}')
+
+    def test_readiness_checking_progress_no_stale_blocker_conflict(self):
+        """回归：账号处于后台准入检测中时，不应拿历史阻断红框与「检测中…」状态冲突，且透出分步 check_progress。"""
+        ok2, _, a2 = account_pool.add_account(self.priv, label="二号检测中")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+        # 预先写入一条旧的失败准入记录
+        account_pool.save_account_readiness(self.priv, aid2, {
+            "blocker_code": "NO_GCP_PROJECT",
+            "blocker_detail": "旧的 GCP 阻断记录",
+            "gcp_project": "",
+            "api_enabled": False,
+        })
+        usage = {"known": True, "balance": 50.0, "rate": 0.0, "assignments": 0, "error": ""}
+        cloud = {"known": True, "items": [], "error": ""}
+
+        with server._ONBOARDING_INFLIGHT_LOCK:
+            server._ONBOARDING_INFLIGHT.add(aid2)
+        server._set_onboarding_progress(
+            aid2, 2, 3, "probe_gcp", "探测 GCP 工作区与 Colab API", "步骤 2/3：正在探测 GCP 工作区…", reset_started=True
+        )
+        try:
+            rd = server.build_account_readiness(aid2, usage, cloud, token_present=True)
+            self.assertTrue(rd["checking"])
+            self.assertEqual(rd["status"], "checking")
+            self.assertEqual(rd["blocker_code"], "")
+            self.assertIsInstance(rd.get("check_progress"), dict)
+            self.assertEqual(rd["check_progress"]["step"], 2)
+            self.assertEqual(rd["check_progress"]["total"], 3)
+            self.assertEqual(rd["check_progress"]["stage"], "probe_gcp")
+            self.assertIn("步骤 2/3", rd["check_progress"]["msg"])
+            # 同账号并发再次触发同步探针时，必须安全返回 checking=True 而不覆盖进度
+            dup = server.run_account_readiness_probe(aid2, run_cpu_check=True)
+            self.assertFalse(dup["ok"])
+            self.assertTrue(dup.get("checking"))
+            self.assertEqual(server._get_onboarding_progress(aid2)["step"], 2)
+        finally:
+            with server._ONBOARDING_INFLIGHT_LOCK:
+                server._ONBOARDING_INFLIGHT.discard(aid2)
+                server._ONBOARDING_PROGRESS.pop(aid2, None)
+
+        # 检测结束后，历史阻断才恢复呈现且 check_progress 清空
+        rd_after = server.build_account_readiness(aid2, usage, cloud, token_present=True)
+        self.assertFalse(rd_after["checking"])
+        self.assertEqual(rd_after["status"], "blocked")
+        self.assertEqual(rd_after["blocker_code"], "NO_GCP_PROJECT")
+        self.assertIsNone(rd_after.get("check_progress"))
+
+        # 回归：不存在账号 trigger_account_onboarding_check 必须早退返回 False 且不污染占坑集合
+        self.assertFalse(server.trigger_account_onboarding_check("acct-99", run_cpu_check=True))
+        with server._ONBOARDING_INFLIGHT_LOCK:
+            self.assertNotIn("acct-99", server._ONBOARDING_INFLIGHT)
+
+        # 回归：旧线程的 _release_onboarding_slot 绝不误清后续新线程的占坑与进度
+        tok_old = object()
+        tok_new = object()
+        with server._ONBOARDING_INFLIGHT_LOCK:
+            server._ONBOARDING_INFLIGHT.add(aid2)
+            server._ONBOARDING_INFLIGHT_TOKENS[aid2] = tok_new
+        server._set_onboarding_progress(aid2, 1, 3, "sync_usage", "新线程", "步骤 1/3", reset_started=True)
+        try:
+            server._release_onboarding_slot(aid2, tok_old)
+            with server._ONBOARDING_INFLIGHT_LOCK:
+                self.assertIn(aid2, server._ONBOARDING_INFLIGHT)
+                self.assertIs(server._ONBOARDING_INFLIGHT_TOKENS.get(aid2), tok_new)
+            self.assertIsNotNone(server._get_onboarding_progress(aid2))
+        finally:
+            server._release_onboarding_slot(aid2, tok_new)
+        with server._ONBOARDING_INFLIGHT_LOCK:
+            self.assertNotIn(aid2, server._ONBOARDING_INFLIGHT)
+            self.assertNotIn(aid2, server._ONBOARDING_INFLIGHT_TOKENS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,13 +334,36 @@ def build_account_env(private_dir, account_id, base_env=None):
     return env
 
 
-def _default_plaintext_keyring_paths():
-    """返回 default 主账号可能存在的 PlaintextKeyring 文件路径列表（统一兼容 XDG_DATA_HOME 与 ~/.local/share）。"""
-    candidates = []
-    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
-    if xdg_data:
-        candidates.append(Path(xdg_data).expanduser() / "python_keyring" / "keyring_pass.cfg")
-    candidates.append(Path(os.path.expanduser("~")) / ".local" / "share" / "python_keyring" / "keyring_pass.cfg")
+_KEYRING_LEGAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_KEYRING_SERVICE_NAME = "google-colab-cli"
+_KEYRING_USERNAME = "oauth_token"
+
+
+def _escape_for_plaintext_keyring(value):
+    """与 keyrings.alt.escape.escape 完全一致的 INI 节/键名转义（零第三方依赖）。"""
+    out = []
+    for b in str(value or "").encode("utf-8"):
+        ch = chr(b)
+        out.append(ch if ch in _KEYRING_LEGAL_CHARS else f"_{b:02X}")
+    return "".join(out)
+
+
+def _plaintext_keyring_section_match_set(service=_KEYRING_SERVICE_NAME):
+    esc = _escape_for_plaintext_keyring(service)
+    return {esc.lower(), str(service or "").lower()}
+
+
+def _plaintext_keyring_option_candidates(username=_KEYRING_USERNAME):
+    esc = _escape_for_plaintext_keyring(username)
+    return tuple(dict.fromkeys((esc.lower(), str(username or "").lower())))
+
+
+def _account_plaintext_keyring_paths(home: Path):
+    """返回指定隔离账号沙箱可能存在的 PlaintextKeyring 文件路径列表（优先 XDG_DATA_HOME 布局）。"""
+    candidates = [
+        home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg",
+        home / "Library" / "Application Support" / "python_keyring" / "keyring_pass.cfg",
+    ]
     seen = set()
     uniq = []
     for p in candidates:
@@ -349,6 +372,45 @@ def _default_plaintext_keyring_paths():
             seen.add(key)
             uniq.append(p)
     return uniq
+
+
+def _default_plaintext_keyring_paths():
+    """返回 default 主账号可能存在的 PlaintextKeyring 文件路径列表（统一兼容 XDG_DATA_HOME 与 ~/.local/share）。"""
+    candidates = []
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        candidates.append(Path(xdg_data).expanduser() / "python_keyring" / "keyring_pass.cfg")
+    candidates.append(Path(os.path.expanduser("~")) / ".local" / "share" / "python_keyring" / "keyring_pass.cfg")
+    candidates.append(Path(os.path.expanduser("~")) / "Library" / "Application Support" / "python_keyring" / "keyring_pass.cfg")
+    seen = set()
+    uniq = []
+    for p in candidates:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(p)
+    return uniq
+
+
+def _plaintext_keyring_file_has_token(kr_file: Path, service=_KEYRING_SERVICE_NAME, username=_KEYRING_USERNAME):
+    """检查 PlaintextKeyring INI 文件中是否存在目标令牌（同时兼容 keyrings.alt 转义格式与未转义格式）。"""
+    if not kr_file.is_file():
+        return False
+    try:
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        cp.read(str(kr_file), encoding="utf-8")
+        sec_targets = _plaintext_keyring_section_match_set(service)
+        opt_targets = _plaintext_keyring_option_candidates(username)
+        for sec in cp.sections():
+            if sec.lower() not in sec_targets:
+                continue
+            for opt in opt_targets:
+                tok_val = (cp.get(sec, opt, fallback="") or "").strip()
+                if tok_val:
+                    return True
+    except (OSError, UnicodeDecodeError, configparser.Error):
+        pass
+    return False
 
 
 def has_account_token(private_dir, account_id):
@@ -363,19 +425,11 @@ def has_account_token(private_dir, account_id):
         home = get_account_home(private_dir, aid)
         if home is None or not home.is_dir():
             return False
-        kr_candidates = [home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"]
+        kr_candidates = _account_plaintext_keyring_paths(home)
 
     for kr_file in kr_candidates:
-        if kr_file.is_file():
-            try:
-                cp = configparser.ConfigParser(interpolation=None)
-                cp.read(str(kr_file), encoding="utf-8")
-                if cp.has_section("google-colab-cli"):
-                    tok_val = (cp.get("google-colab-cli", "oauth_token", fallback="") or "").strip()
-                    if tok_val:
-                        return True
-            except (OSError, configparser.Error):
-                pass
+        if _plaintext_keyring_file_has_token(kr_file):
+            return True
     legacy = home / ".config" / "colab-cli" / "token.json"
     if legacy.is_file() and legacy.stat().st_size > 10:
         return True
@@ -383,7 +437,7 @@ def has_account_token(private_dir, account_id):
     if aid == DEFAULT_ACCOUNT_ID:
         try:
             import keyring as _kr
-            val = _kr.get_password("google-colab-cli", "oauth_token")
+            val = _kr.get_password(_KEYRING_SERVICE_NAME, _KEYRING_USERNAME)
             if val and str(val).strip():
                 return True
         except Exception:
@@ -459,6 +513,9 @@ def save_account_oauth_token(private_dir, account_id, token_json):
         "if not data.strip():\n"
         "    raise SystemExit('empty token')\n"
         "cli_auth._save_token_to_keyring(data)\n"
+        "getter = getattr(cli_auth, '_get_token_from_keyring', None)\n"
+        "if callable(getter) and not getter():\n"
+        "    raise SystemExit('token readback empty')\n"
     )
     proc = subprocess.run(
         [resolve_colab_python(), "-B", "-c", helper],
@@ -471,15 +528,17 @@ def save_account_oauth_token(private_dir, account_id, token_json):
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
         raise RuntimeError(err[:240])
-    # 加固 keyring 文件权限为 0600
+    # 加固 keyring 文件权限为 0600；非默认沙箱账号立刻做一次文件读回自检（杜绝写入成功但识别不到的静默失步）
     home = get_account_home(private_dir, aid)
-    if home is not None:
-        kr_file = home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+    kr_paths = _account_plaintext_keyring_paths(home) if home is not None else _default_plaintext_keyring_paths()
+    for kr_file in kr_paths:
         if kr_file.is_file():
             try:
                 os.chmod(kr_file, 0o600)
             except OSError:
                 pass
+    if home is not None and not has_account_token(private_dir, aid):
+        raise RuntimeError("OAuth 令牌写入后未能从账号隔离 keyring 读回，请检查 keyring 后端与目录权限")
 
 
 def get_account_project_cache_path(private_dir, account_id):
@@ -656,17 +715,26 @@ def clear_account_local_caches(private_dir, account_id, clear_project_cache=True
 
 
 def _strip_plaintext_keyring_token(kr_file: Path):
-    """直接清理 PlaintextKeyring 文件中的 google-colab-cli oauth_token（无 colab_cli 依赖兜底）。"""
+    """直接清理 PlaintextKeyring 文件中的 google-colab-cli oauth_token（同时兼容转义与未转义格式）。"""
     if not kr_file.is_file():
         return False, ""
     try:
-        cp = configparser.ConfigParser(interpolation=None)
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
         cp.read(str(kr_file), encoding="utf-8")
-        if not cp.has_section("google-colab-cli") or not cp.has_option("google-colab-cli", "oauth_token"):
+        sec_targets = _plaintext_keyring_section_match_set(_KEYRING_SERVICE_NAME)
+        opt_targets = _plaintext_keyring_option_candidates(_KEYRING_USERNAME)
+        removed_any = False
+        for sec in list(cp.sections()):
+            if sec.lower() not in sec_targets:
+                continue
+            for opt in opt_targets:
+                if cp.has_option(sec, opt):
+                    cp.remove_option(sec, opt)
+                    removed_any = True
+            if not cp.options(sec):
+                cp.remove_section(sec)
+        if not removed_any:
             return False, ""
-        cp.remove_option("google-colab-cli", "oauth_token")
-        if not cp.options("google-colab-cli"):
-            cp.remove_section("google-colab-cli")
         if not cp.sections():
             kr_file.unlink(missing_ok=True)
         else:
@@ -685,7 +753,7 @@ def _strip_plaintext_keyring_token(kr_file: Path):
                     pass
                 raise
         return True, ""
-    except (OSError, configparser.Error) as exc:
+    except (OSError, UnicodeDecodeError, configparser.Error) as exc:
         return False, f"清理 keyring_pass.cfg 失败：{type(exc).__name__}"
 
 
@@ -704,7 +772,7 @@ def clear_account_oauth_token_detailed(private_dir, account_id):
 
     cleared = False
     errors = []
-    kr_file = home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+    kr_files = _account_plaintext_keyring_paths(home)
     legacy_file = home / ".config" / "colab-cli" / "token.json"
 
     # 1) 优先用隔离环境内的 keyring 删除（缺包时绝不崩溃，平滑回退直接文件清理）
@@ -757,14 +825,21 @@ def clear_account_oauth_token_detailed(private_dir, account_id):
     except Exception as exc:
         errors.append(f"清理子账号 keyring 异常：{type(exc).__name__}")
 
-    # 2) 兜底直接清理 PlaintextKeyring 文件（兼容缺 colab_cli/keyring 环境）
-    if kr_file.is_file():
-        stripped, strip_err = _strip_plaintext_keyring_token(kr_file)
-        if stripped:
-            cleared = True
-            errors.clear()
-        elif strip_err:
-            errors.append(strip_err)
+    # 2) 兜底直接清理 PlaintextKeyring 文件（兼容缺 colab_cli/keyring 环境；绝不因后一文件成功而吞掉前一文件失败）
+    strip_errors = []
+    strip_cleared_any = False
+    for kr_file in kr_files:
+        if kr_file.is_file():
+            stripped, strip_err = _strip_plaintext_keyring_token(kr_file)
+            if stripped:
+                cleared = True
+                strip_cleared_any = True
+            elif strip_err:
+                strip_errors.append(strip_err)
+    if strip_cleared_any and not strip_errors:
+        errors.clear()
+    elif strip_errors:
+        errors.extend(strip_errors)
 
     # 3) 清理遗留 token.json
     if legacy_file.is_file():

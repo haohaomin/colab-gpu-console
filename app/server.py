@@ -47,7 +47,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.4.1"
+APP_VERSION = "6.4.2"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -1572,6 +1572,8 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host="", fo
             return False, f"账号「{acct_label}」当前算力余额 {cur_bal_val:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU，请调低保护线或充值后再启动", 400
         tok_ok_start = bool(_has_local_colab_token()[1]) if acct_id == account_pool.DEFAULT_ACCOUNT_ID else account_pool.has_account_token(PRIVATE_DIR, acct_id)
         readiness_now = build_account_readiness(acct_id, usage_now, cloud_now, tok_ok_start, cfg=cfg, cloud_occupied=occ, occ_reason=occ_detail)
+        if readiness_now.get("status") == "checking":
+            return False, f"账号「{acct_label}」正在执行准入与纯 CPU 连通性检测，请等待检测完成后再启动", 409
         if readiness_now.get("status") == "blocked" and readiness_now.get("blocker_code"):
             return False, f"账号「{acct_label}」未通过准入检查（{readiness_now.get('blocker_title') or readiness_now.get('blocker_code')}）：{readiness_now.get('blocker_detail') or '请前往账号池处理后重新检测'}", 400
 
@@ -3546,6 +3548,70 @@ _ACCOUNT_BLOCKER_META = {
 _DEFERRED_ORPHANS_LOCK = threading.Lock()
 _ONBOARDING_INFLIGHT_LOCK = threading.Lock()
 _ONBOARDING_INFLIGHT = set()
+_ONBOARDING_INFLIGHT_TOKENS = {}
+_ONBOARDING_PROGRESS = {}
+
+
+def _release_onboarding_slot(aid, run_token):
+    """按运行令牌精确释放占坑与进度，防止双层 finally 误清后续新启动线程的状态。"""
+    with _ONBOARDING_INFLIGHT_LOCK:
+        cur_tok = _ONBOARDING_INFLIGHT_TOKENS.get(aid)
+        if cur_tok is not None and cur_tok is not run_token:
+            return
+        _ONBOARDING_INFLIGHT.discard(aid)
+        _ONBOARDING_INFLIGHT_TOKENS.pop(aid, None)
+        _ONBOARDING_PROGRESS.pop(aid, None)
+
+
+def _set_onboarding_progress(account_id, step, total, stage, label, msg, reset_started=False):
+    """线程安全地更新指定账号后台准入检测的实时分步进度。"""
+    aid, ok = account_pool.parse_account_id(account_id)
+    if not ok:
+        return
+    now_mono = time.monotonic()
+    with _ONBOARDING_INFLIGHT_LOCK:
+        prev = _ONBOARDING_PROGRESS.get(aid) or {}
+        started_mono = now_mono if (reset_started or not prev.get("started_mono")) else prev["started_mono"]
+        _ONBOARDING_PROGRESS[aid] = {
+            "step": int(step),
+            "total": int(total),
+            "stage": str(stage or ""),
+            "label": str(label or ""),
+            "msg": str(msg or ""),
+            "started_mono": started_mono,
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+        }
+
+
+def _get_onboarding_progress(account_id):
+    """返回指定账号正在进行中的分步检测进度快照（非进行中返回 None）。"""
+    aid, ok = account_pool.parse_account_id(account_id)
+    if not ok:
+        return None
+    with _ONBOARDING_INFLIGHT_LOCK:
+        if aid not in _ONBOARDING_INFLIGHT:
+            return None
+        prog = _ONBOARDING_PROGRESS.get(aid)
+        if not prog:
+            return {
+                "step": 1,
+                "total": 3,
+                "stage": "sync_usage",
+                "label": "同步算力余额与云端状态",
+                "msg": "步骤 1/3：正在同步账号余额与云端实例…",
+                "elapsed_s": 0,
+                "updated_at": datetime.now().strftime("%H:%M:%S"),
+            }
+        elapsed = max(0, int(round(time.monotonic() - float(prog.get("started_mono") or time.monotonic()))))
+        return {
+            "step": int(prog.get("step") or 1),
+            "total": int(prog.get("total") or 3),
+            "stage": str(prog.get("stage") or ""),
+            "label": str(prog.get("label") or ""),
+            "msg": str(prog.get("msg") or ""),
+            "elapsed_s": elapsed,
+            "updated_at": str(prog.get("updated_at") or ""),
+        }
 
 
 def _classify_account_blocker_text(err_text):
@@ -3762,8 +3828,13 @@ def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, c
     cpu_check = saved.get("cpu_check") if isinstance(saved.get("cpu_check"), dict) else {"status": "idle", "msg": "", "checked_at": ""}
     with _ONBOARDING_INFLIGHT_LOCK:
         checking_now = aid in _ONBOARDING_INFLIGHT
+    check_progress = _get_onboarding_progress(aid) if checking_now else None
     if checking_now and cpu_check.get("status") != "running":
-        cpu_check = {**cpu_check, "status": "running", "msg": "正在自动检测 GCP 工作区与纯 CPU 零扣费连通性…"}
+        cpu_check = {
+            **cpu_check,
+            "status": "running",
+            "msg": (check_progress or {}).get("msg") or "正在自动检测 GCP 工作区与纯 CPU 零扣费连通性…",
+        }
 
     auth_h = get_auth_health(cloud_snap or {}, usage_snap or {})
     u_known = bool((usage_snap or {}).get("known"))
@@ -3779,6 +3850,10 @@ def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, c
 
     if not token_present and not u_known:
         blocker_code = "NO_AUTH"
+    elif checking_now:
+        # 正在执行实时准入检测时，暂不沿用上次残留阻断红框，避免与「检测中…」状态自相矛盾
+        blocker_code = ""
+        blocker_detail = ""
     elif not auth_h.get("ok", True):
         blocker_code = _classify_account_blocker_text(err_blob) or "AUTH_EXPIRED"
         blocker_detail = auth_h.get("msg") or err_blob
@@ -3801,7 +3876,7 @@ def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, c
             blocker_code = slot_blk["blocker_code"]
             blocker_detail = slot_blk["blocker_detail"]
 
-    if not blocker_code and not u_known and err_blob:
+    if not blocker_code and not checking_now and not u_known and err_blob:
         inferred = _classify_account_blocker_text(err_blob)
         if inferred:
             blocker_code = inferred
@@ -3838,6 +3913,7 @@ def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, c
         "selectable": selectable,
         "status": status,
         "checking": checking_now,
+        "check_progress": check_progress,
         "blocker_code": blocker_code if blocker_code else ("CLOUD_OCCUPIED" if cloud_occupied else ""),
         "blocker_title": meta.get("title", "") if (blocker_code or cloud_occupied) else "",
         "blocker_detail": blocker_detail or meta.get("detail", ""),
@@ -3846,21 +3922,45 @@ def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, c
         "gcp_project": gcp_project,
         "api_enabled": bool(saved.get("api_enabled", bool(gcp_project))),
         "cpu_check": cpu_check,
+        "last_probe_msg": str(saved.get("last_probe_msg") or ""),
         "checked_at": str(saved.get("updated_at") or ""),
     }
 
 
-def run_account_readiness_probe(account_id="default", project_override="", run_cpu_check=True):
+def _save_account_readiness_if_exists(aid, payload):
+    """写盘前复核账号仍存在，防止后台探针在账号删除后重建孤儿目录与 readiness.json。"""
+    if account_pool.get_account(PRIVATE_DIR, aid) is None:
+        return None
+    return account_pool.save_account_readiness(PRIVATE_DIR, aid, payload)
+
+
+def run_account_readiness_probe(account_id="default", project_override="", run_cpu_check=True, _reserved_token=None):
     """在指定账号隔离沙箱内执行 L1–L6 准入检查 + 可选纯 CPU 零扣费实测，结果持久化至 readiness.json。"""
     aid, ok_id = account_pool.parse_account_id(account_id)
     if not ok_id:
         return {"ok": False, "msg": "无效的账号标识"}
     acct = account_pool.get_account(PRIVATE_DIR, aid)
     if not acct:
+        if _reserved_token is not None:
+            _release_onboarding_slot(aid, _reserved_token)
         return {"ok": False, "msg": f"未找到账号：{aid}"}
 
+    total_steps = 3 if run_cpu_check else 2
+    run_token = _reserved_token
     with _ONBOARDING_INFLIGHT_LOCK:
-        _ONBOARDING_INFLIGHT.add(aid)
+        if run_token is None:
+            if aid in _ONBOARDING_INFLIGHT:
+                return {"ok": False, "checking": True, "account_id": aid, "msg": f"账号「{acct['label']}」准入检测正在进行中，请稍候…"}
+            run_token = object()
+            _ONBOARDING_INFLIGHT.add(aid)
+            _ONBOARDING_INFLIGHT_TOKENS[aid] = run_token
+    _set_onboarding_progress(
+        aid, 1, total_steps, "sync_usage",
+        "同步算力余额与云端实例",
+        f"步骤 1/{total_steps}：正在同步「{acct['label']}」的算力余额与云端实例状态…",
+        reset_started=True,
+    )
+    prev_saved_rd = account_pool.load_account_readiness(PRIVATE_DIR, aid)
     try:
         # 1) 刷新账号余额与云端会话
         if aid == account_pool.DEFAULT_ACCOUNT_ID:
@@ -3878,12 +3978,18 @@ def run_account_readiness_probe(account_id="default", project_override="", run_c
                 "blocker_detail": "尚未完成 Google 授权登录",
                 "gcp_project": "",
                 "api_enabled": False,
+                "last_probe_msg": "该账号尚未完成 Google 授权登录",
                 "cpu_check": {"status": "idle", "msg": "未登录，跳过实测", "checked_at": datetime.now().strftime("%H:%M:%S")},
             }
-            account_pool.save_account_readiness(PRIVATE_DIR, aid, snap)
+            _save_account_readiness_if_exists(aid, snap)
             return {"ok": False, "account_id": aid, "msg": "该账号尚未登录授权", "readiness": snap}
 
         # 2) 零扣费 L2/L3/L4 探测（GCP 工作区 + Colab API + 订阅）
+        _set_onboarding_progress(
+            aid, 2, total_steps, "probe_gcp",
+            "探测 GCP 工作区与 Colab API",
+            f"步骤 2/{total_steps}：正在探测 GCP 工作区项目与 Colab API 权限…",
+        )
         api_script = ROOT / "scripts" / "ninfer" / "colab_api_assign.py"
         env = account_pool.build_account_env(PRIVATE_DIR, aid)
         cmd = [account_pool.resolve_colab_python(), str(api_script), "--probe-readiness"]
@@ -3910,23 +4016,28 @@ def run_account_readiness_probe(account_id="default", project_override="", run_c
         now_hms = datetime.now().strftime("%H:%M:%S")
         if not probe_res.get("ok"):
             b_code = str(probe_res.get("blocker_code") or "NO_GCP_PROJECT")
+            detail_msg = redact_secrets(str(probe_res.get("detail") or "")) or "账号工作区/API 未通过检测"
             snap = {
                 "blocker_code": b_code,
-                "blocker_detail": redact_secrets(str(probe_res.get("detail") or "")),
+                "blocker_detail": detail_msg,
                 "gcp_project": str(probe_res.get("gcp_project") or account_pool.get_account_project_id(PRIVATE_DIR, aid)),
                 "api_enabled": bool(probe_res.get("api_enabled")),
+                "last_probe_msg": detail_msg,
                 "cpu_check": {"status": "idle", "msg": "工作区/API 未通过，未执行纯 CPU 实测", "checked_at": now_hms},
             }
-            account_pool.save_account_readiness(PRIVATE_DIR, aid, snap)
-            return {"ok": False, "account_id": aid, "msg": snap["blocker_detail"] or "账号工作区/API 未通过检测", "readiness": snap}
+            _save_account_readiness_if_exists(aid, snap)
+            _append_window_log(f"账号「{acct['label']}」准入检测未通过（{b_code}）：{detail_msg[:140]}")
+            return {"ok": False, "account_id": aid, "msg": detail_msg, "readiness": snap}
 
         gcp_pid = str(probe_res.get("gcp_project") or account_pool.get_account_project_id(PRIVATE_DIR, aid))
+        prev_cpu = prev_saved_rd.get("cpu_check") if isinstance(prev_saved_rd.get("cpu_check"), dict) else {}
         snap = {
             "blocker_code": "",
             "blocker_detail": "",
             "gcp_project": gcp_pid,
             "api_enabled": True,
-            "cpu_check": {"status": "idle", "msg": "", "checked_at": now_hms},
+            "last_probe_msg": f"GCP 工作区 {gcp_pid} 与 Colab API 已就绪" if gcp_pid else "GCP 工作区与 Colab API 已就绪",
+            "cpu_check": prev_cpu if (not run_cpu_check and prev_cpu.get("status") == "passed") else {"status": "idle", "msg": "", "checked_at": now_hms},
         }
 
         # 3) 若开启自动纯 CPU 零扣费实测（A1）：先核查云端是否已有活跃机，有则安全跳过绝不冲撞 1 账号 1 机
@@ -3938,12 +4049,38 @@ def run_account_readiness_probe(account_id="default", project_override="", run_c
                     "msg": f"云端已有运行中实例（{occ_reason}），已跳过纯 CPU 实测防冲突",
                     "checked_at": now_hms,
                 }
+                snap["last_probe_msg"] = snap["cpu_check"]["msg"]
             else:
-                account_pool.save_account_readiness(PRIVATE_DIR, aid, {
+                _set_onboarding_progress(
+                    aid, 3, total_steps, "cpu_diag",
+                    "纯 CPU 零扣费实测验证",
+                    f"步骤 3/{total_steps}：正在申请纯 CPU 实例验证连通性（零 GPU 扣费，测完立即释放）…",
+                )
+                _save_account_readiness_if_exists(aid, {
                     **snap,
                     "cpu_check": {"status": "running", "msg": "正在执行纯 CPU 零扣费实测验证…", "checked_at": now_hms},
                 })
                 diag = run_connectivity_diag(target="cpu", account_id=aid)
+
+                def _is_diag_lock_busy(d):
+                    m = str((d or {}).get("msg") or "")
+                    return (not (d or {}).get("ok")) and ("已有连通性自检正在执行" in m or "调度正在启动中" in m)
+
+                if _is_diag_lock_busy(diag):
+                    for _wait_try in range(6):
+                        if account_pool.get_account(PRIVATE_DIR, aid) is None:
+                            break
+                        _set_onboarding_progress(
+                            aid, 3, total_steps, "cpu_diag",
+                            "等待连通性自检通道",
+                            f"步骤 3/{total_steps}：另一项自检或启动任务正在执行，等待通道释放（第 {_wait_try + 1}/6 次）…",
+                        )
+                        time.sleep(3)
+                        if account_pool.get_account(PRIVATE_DIR, aid) is None:
+                            break
+                        diag = run_connectivity_diag(target="cpu", account_id=aid)
+                        if not _is_diag_lock_busy(diag):
+                            break
                 if diag.get("ok") and diag.get("passed"):
                     snap["cpu_check"] = {
                         "status": "passed",
@@ -3951,29 +4088,44 @@ def run_account_readiness_probe(account_id="default", project_override="", run_c
                         "duration_s": diag.get("duration_s", 0),
                         "checked_at": datetime.now().strftime("%H:%M:%S"),
                     }
+                    snap["last_probe_msg"] = snap["cpu_check"]["msg"]
+                elif _is_diag_lock_busy(diag):
+                    # 通道持续繁忙时绝不覆盖原有 passed 记录，也不误判为失败
+                    if prev_cpu.get("status") == "passed":
+                        snap["cpu_check"] = dict(prev_cpu)
+                    else:
+                        snap["cpu_check"] = {
+                            "status": "skipped_busy",
+                            "msg": "另一项自检/启动正在占用通道，GCP 工作区与 API 已通过，可稍后点「重检/验机」补跑纯 CPU 实测",
+                            "checked_at": datetime.now().strftime("%H:%M:%S"),
+                        }
+                    snap["last_probe_msg"] = snap["cpu_check"]["msg"]
                 else:
                     diag_text = f"{diag.get('diagnosis') or ''} {diag.get('detail') or ''} {diag.get('msg') or ''}"
                     b_code = _classify_account_blocker_text(diag_text)
+                    fail_msg = redact_secrets(str(diag.get("diagnosis") or diag.get("msg") or "纯 CPU 实测未通过"))[:240]
                     if b_code:
                         snap["blocker_code"] = b_code
-                        snap["blocker_detail"] = redact_secrets(str(diag.get("diagnosis") or diag.get("msg") or ""))
+                        snap["blocker_detail"] = fail_msg
                     snap["cpu_check"] = {
                         "status": "failed",
-                        "msg": redact_secrets(str(diag.get("diagnosis") or diag.get("msg") or "纯 CPU 实测未通过"))[:240],
+                        "msg": fail_msg,
                         "duration_s": diag.get("duration_s", 0),
                         "checked_at": datetime.now().strftime("%H:%M:%S"),
                     }
+                    snap["last_probe_msg"] = fail_msg
 
-        account_pool.save_account_readiness(PRIVATE_DIR, aid, snap)
+        _save_account_readiness_if_exists(aid, snap)
+        final_msg = snap.get("last_probe_msg") or snap["cpu_check"].get("msg") or probe_res.get("detail") or "账号准入检测完成"
+        _append_window_log(f"账号「{acct['label']}」准入检测完成：{final_msg[:140]}")
         return {
             "ok": not bool(snap.get("blocker_code")),
             "account_id": aid,
-            "msg": snap["cpu_check"].get("msg") or probe_res.get("detail") or "账号准入检测完成",
+            "msg": final_msg,
             "readiness": snap,
         }
     finally:
-        with _ONBOARDING_INFLIGHT_LOCK:
-            _ONBOARDING_INFLIGHT.discard(aid)
+        _release_onboarding_slot(aid, run_token)
 
 
 def trigger_account_onboarding_check(account_id="default", run_cpu_check=True):
@@ -3983,17 +4135,34 @@ def trigger_account_onboarding_check(account_id="default", run_cpu_check=True):
     aid, ok_id = account_pool.parse_account_id(account_id)
     if not ok_id:
         return False
+    acct = account_pool.get_account(PRIVATE_DIR, aid)
+    if acct is None:
+        return False
+    acct_lbl = acct.get("label") or aid
+    total_steps = 3 if run_cpu_check else 2
+    run_token = object()
     with _ONBOARDING_INFLIGHT_LOCK:
         if aid in _ONBOARDING_INFLIGHT:
             return False
         _ONBOARDING_INFLIGHT.add(aid)
+        _ONBOARDING_INFLIGHT_TOKENS[aid] = run_token
+        _ONBOARDING_PROGRESS[aid] = {
+            "step": 1,
+            "total": total_steps,
+            "stage": "sync_usage",
+            "label": "同步算力余额与云端实例",
+            "msg": f"步骤 1/{total_steps}：正在同步「{acct_lbl}」的算力余额与云端实例状态…",
+            "started_mono": time.monotonic(),
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+        }
 
     def _worker():
         try:
-            run_account_readiness_probe(aid, run_cpu_check=run_cpu_check)
-        except Exception:
-            with _ONBOARDING_INFLIGHT_LOCK:
-                _ONBOARDING_INFLIGHT.discard(aid)
+            run_account_readiness_probe(aid, run_cpu_check=run_cpu_check, _reserved_token=run_token)
+        except Exception as exc:
+            _append_window_log(f"账号「{acct_lbl}」后台准入检测异常：{type(exc).__name__}")
+        finally:
+            _release_onboarding_slot(aid, run_token)
 
     threading.Thread(target=_worker, daemon=True).start()
     return True
@@ -4867,7 +5036,7 @@ def run_connectivity_diag(target="cpu", account_id="default"):
         sess_name = f"diag-probe-{target}"
         backend_name, api_script = resolve_assign_backend()
         if api_script is not None:
-            cmd = ["python3", str(api_script), "-s", sess_name, "--timeout", "95"]
+            cmd = [account_pool.resolve_colab_python(), str(api_script), "-s", sess_name, "--timeout", "95"]
             if target != "cpu":
                 cmd += ["--gpu", target.upper()]
             run_timeout = 105
@@ -7963,7 +8132,8 @@ def setup_colab_finish(flow_id, raw_code):
     if usage.get("known"):
         msg = f"账号「{acct['label']}」{email_tag}绑定成功！当前算力余额 {usage['balance']} CU（活跃 {usage.get('assignments', 0)} 台）"
     else:
-        msg = f"账号「{acct['label']}」{email_tag}授权凭据已保存，正在刷新账户状态"
+        u_err = redact_secrets(str(usage.get("error") or "")).strip()
+        msg = f"账号「{acct['label']}」{email_tag}授权凭据已保存" + (f"（余额同步中：{u_err[:80]}）" if u_err else "，正在刷新账户状态")
     if onboarding_started:
         msg += "；后台已自动启动 GCP 工作区探测与纯 CPU 零扣费实测验证"
     return {
