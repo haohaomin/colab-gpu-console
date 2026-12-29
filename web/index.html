@@ -698,6 +698,7 @@ body.log-expanded .terminal-body {
 .env-item:hover { background: var(--surface-hover); border-color: var(--border-strong); }
 .env-item:active { transform: scale(0.985); }
 .env-item.ok { border-left-color: var(--ok); }
+.env-item.accent { border-left-color: var(--accent); background: var(--accent-bg); border-color: var(--accent-border); border-left-width: 3px; }
 .env-item.warn { border-left-color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); border-left-width: 3px; }
 .env-item.err { border-left-color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); border-left-width: 3px; }
 .env-item.idle { border-left-color: var(--border-strong); }
@@ -719,6 +720,7 @@ body.log-expanded .terminal-body {
   flex-shrink: 0;
 }
 .env-item.ok .env-status { color: var(--ok-text); }
+.env-item.accent .env-status { color: var(--accent-text); }
 .env-item.warn .env-status { color: var(--warn-text); }
 .env-item.err .env-status { color: var(--danger-text); }
 .env-item.idle .env-status { color: var(--dim); }
@@ -4736,7 +4738,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.3</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.4</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版">🧪 本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -6254,7 +6256,7 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.3.3</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.3.4</div>
           </div>
           <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
@@ -6419,7 +6421,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.3.3",
+  version: "6.3.4",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -7198,6 +7200,10 @@ function updateStatusOrbContent() {
       kEl.className = "orb-ind-val ok";
       kEl.title = kaBeatShort && kaBeatShort !== "-" ? `最近心跳 ${kaBeatShort}` : "";
       setHtmlIfChanged(kEl, `<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">保活 ${modeTag} · #${kaCnt}</span>`);
+    } else if (App.running && !App.stopping && (App.pos >= 2 && App.pos <= 4 || Number(App.cluster?.deploying_count || 0) > 0)) {
+      kEl.className = "orb-ind-val info";
+      kEl.title = "模型正在自动部署，系统将同步拉起并核对双保险保活";
+      setHtmlIfChanged(kEl, '<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">部署护航中</span>');
     } else {
       kEl.className = "orb-ind-val danger";
       kEl.title = "存在约 20 分钟空闲回收风险";
@@ -7246,12 +7252,13 @@ function updateStatusOrbContent() {
         rowsHtml = orbMachList.map((it, idx) => {
           const isOrp = Boolean(it.orphaned);
           const kaOn = Boolean(!isOrp && it.keepalive?.process_running);
-          const color = isOrp ? "#fcd34d" : (kaOn ? "#6ee7b7" : "#fca5a5");
-          const dotColor = isOrp ? "#f59e0b" : (kaOn ? "#10b981" : "#ef4444");
-          const label = isOrp ? "未纳管" : (kaOn ? `♥ 保活 #${Number(it.keepalive?.count || 0)}` : "未保活");
+          const isDepInst = Boolean(!isOrp && !kaOn && App.running && !App.stopping && (App.pos >= 2 && App.pos <= 4 || Number(App.cluster?.deploying_count || 0) > 0));
+          const color = isOrp ? "#fcd34d" : (kaOn ? "#6ee7b7" : (isDepInst ? "#93c5fd" : "#fca5a5"));
+          const dotColor = isOrp ? "#f59e0b" : (kaOn ? "#10b981" : (isDepInst ? "#3b82f6" : "#ef4444"));
+          const label = isOrp ? "未纳管" : (kaOn ? `♥ 保活 #${Number(it.keepalive?.count || 0)}` : (isDepInst ? "部署中" : "未保活"));
           const sessTxt = isOrp ? (it.endpoint || "孤儿实例") : (it.name || `实例 #${idx + 1}`);
           const gpuTxt = it.gpu_short || gpuShort(it.gpu_slug || "g4");
-          return `<div class="orb-node-pill mono"><div class="orb-node-left"><span class="orb-node-id">#${idx + 1}</span><span class="orb-node-sess" title="${escapeHtml(sessTxt)}">${escapeHtml(sessTxt)}</span><span class="orb-node-gpu">${escapeHtml(gpuTxt)}</span></div><span class="orb-node-right" style="color:${color}"><span class="pill-dot${kaOn || isOrp ? " is-pulsing" : ""}" style="background:${dotColor}"></span>${escapeHtml(label)}</span></div>`;
+          return `<div class="orb-node-pill mono"><div class="orb-node-left"><span class="orb-node-id">#${idx + 1}</span><span class="orb-node-sess" title="${escapeHtml(sessTxt)}">${escapeHtml(sessTxt)}</span><span class="orb-node-gpu">${escapeHtml(gpuTxt)}</span></div><span class="orb-node-right" style="color:${color}"><span class="pill-dot${kaOn || isOrp || isDepInst ? " is-pulsing" : ""}" style="background:${dotColor}"></span>${escapeHtml(label)}</span></div>`;
         }).join("");
       } else {
         headTitle = "多机申请计划（统一网关 :18080/v1 按 model 路由）";
@@ -9829,8 +9836,12 @@ function updateEnvironmentStrip() {
         : "双保险内核")
       : "只读巡检";
     const displaySess = App.managedMachineNames?.length ? App.managedMachineNames.join(" / ") : App.session;
+    const isDeployingNow = Boolean(App.running && !App.stopping && (App.pos >= 2 && App.pos <= 4 || Number(App.cluster?.deploying_count || 0) > 0));
     if (kaRunning) {
       setEnvCard("envCardGpu", "ok", "envGpuStatus", "● 真保活中", "envGpuVal", displaySess, "envGpuSub", `♥ ${kaLabel} · 第 ${kaCount} 次（每 ${kaIv}s）`);
+    } else if (isDeployingNow) {
+      const depSub = App.deploySubstage ? `${App.deploySubstage} · 护航核对中` : "正在自动部署模型 · 保活护航准备中";
+      setEnvCard("envCardGpu", "accent", "envGpuStatus", "● 部署中", "envGpuVal", displaySess, "envGpuSub", depSub);
     } else {
       setEnvCard("envCardGpu", "warn", "envGpuStatus", "● 未保活", "envGpuVal", displaySess, "envGpuSub", "⚠ 在线但未检测到保活进程");
     }
@@ -10181,6 +10192,7 @@ function renderCockpit() {
       ? `内核+Torch(${App.keepalive.torch_info})`
       : "双保险保活")
     : "只读保活";
+  const isDeployingNow = Boolean(App.running && !App.stopping && !isOnlyOrphan && (App.pos >= 2 && App.pos <= 4 || Number(App.cluster?.deploying_count || 0) > 0));
   if (App.hasMachine && kaRunning) {
     setClassIfChanged(kaPill, "pill ok");
     setTextIfChanged(kaPill, `${kaTagShort} · 第 ${kaCnt} 次`);
@@ -10188,6 +10200,14 @@ function renderCockpit() {
       setClassIfChanged(heroKa, "pill ok pill-btn");
       setHtmlIfChanged(heroKa, `<span class="pill-dot is-pulsing"></span>${escapeHtml(kaTagShort)} · 第 ${kaCnt} 次${kaTimeShort ? `（${escapeHtml(kaTimeShort)}）` : ""}`);
       heroKa.title = `${App.keepalive?.mode || "双保险真保活"}运行中（每 ${kaIv} 秒一次${kaNextRaw ? ` · 下次 ${kaNextRaw}` : ""}，点击查看保活日志）`;
+    }
+  } else if (App.hasMachine && !kaRunning && isDeployingNow) {
+    setClassIfChanged(kaPill, "pill accent");
+    setTextIfChanged(kaPill, "部署护航中");
+    if (heroKa) {
+      setClassIfChanged(heroKa, "pill accent pill-btn");
+      setHtmlIfChanged(heroKa, '<span class="pill-dot is-pulsing"></span>部署护航中');
+      heroKa.title = "模型正在自动部署，系统将同步拉起并核对双保险保活（点击可查看保活日志）";
     }
   } else if (App.hasMachine && !kaRunning) {
     setClassIfChanged(kaPill, "pill danger");
@@ -10484,6 +10504,7 @@ function renderCloudInstances() {
   const curModel = App.draftModel || App.policy.selectedModel;
   const curModelId = curModel?.id || curModel?.name || "";
   const busyKey = [...App.busyButtons].filter(k => k.startsWith("inst:")).sort().join(",");
+  const depSig = (App.running && !App.stopping) ? `${App.pos >= 2 && App.pos <= 4 ? 1 : 0}:${App.session || ""}:${(App.cluster?.slots || []).filter(s => s.state === "deploying").map(s => s.session || "").join(",")}` : "0";
   const sig = visibleItems.map(it => [
     it.name || "", it.endpoint || "", it.orphaned ? 1 : 0, isOrphanDeferred(it) ? 1 : 0,
     it.account_id || "default", it.account_label || "",
@@ -10491,7 +10512,7 @@ function renderCloudInstances() {
     it.shape || "", it.hardware || "",
     it.keepalive?.process_running ? 1 : 0, it.keepalive?.count || 0, it.keepalive?.free_vram || "",
     it.keepalive?.last_beat || "",
-  ].join(":")).join("|") + `##${curModelId}##${busyKey}##${deferredCnt}##${App.showDeferredOrphans ? 1 : 0}##${getAccountsPool().length}`;
+  ].join(":")).join("|") + `##${curModelId}##${busyKey}##${deferredCnt}##${App.showDeferredOrphans ? 1 : 0}##${getAccountsPool().length}##${depSig}`;
   if (sig === App.instancesRenderSig) return;
   App.instancesRenderSig = sig;
 
@@ -10517,13 +10538,22 @@ function renderCloudInstances() {
       : (isOrphan
         ? `<span class="pill warn"><span class="pill-dot is-pulsing"></span>未纳管（外部创建）</span>`
         : `<span class="pill ok"><span class="pill-dot"></span>已纳管</span>`);
+    const isDeployingInst = Boolean(
+      !isOrphan && !kaOn && App.running && !App.stopping
+      && (
+        (App.pos >= 2 && App.pos <= 4 && (!App.session || it.name === App.session))
+        || (Array.isArray(App.cluster?.slots) && App.cluster.slots.some(s => s.state === "deploying" && s.session === it.name))
+      )
+    );
     const kaPill = isDeferred
       ? `<span class="pill">不干预该实例</span>`
       : (isOrphan
         ? `<span class="pill danger">未保活 · 有空闲回收风险</span>`
         : (kaOn
           ? `<span class="pill ok">♥ 双保险保活 #${kaCnt}${kaBeatShort ? `（${escapeHtml(kaBeatShort)}）` : ""}</span>`
-          : `<span class="pill warn">未开启保活</span>`));
+          : (isDeployingInst
+            ? `<span class="pill accent"><span class="pill-dot is-pulsing"></span>部署护航中</span>`
+            : `<span class="pill warn">未开启保活</span>`)));
 
     const metaParts = [];
     if (ep) metaParts.push(`<span class="mono" title="${escapeHtml(ep)}">ID: ${escapeHtml(epShort)}</span>`);

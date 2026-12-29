@@ -2377,6 +2377,10 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         self.assertIn('class="sys-detail-panel open" id="systemDetailPanel"', html)
         self.assertIn('id="btnToggleSystemDetails" aria-expanded="true"', html)
         self.assertIn("systemDetailsOpen: true,", html)
+        # 部署阶段未收到保活心跳时应显示蓝色“部署中/部署护航中”，不误弹红黄“未保活”告警
+        self.assertIn(".env-item.accent", html)
+        self.assertIn('"● 部署中"', html)
+        self.assertIn("部署护航中", html)
 
     def test_v61_logs_dynamic_keepalive_no_120_truncation_and_raw_mode(self):
         """v6.1 回归：动态扫描任意会话与宿主机保活日志、解除 120 行硬截断、支持原文模式与无错排时间戳。"""
