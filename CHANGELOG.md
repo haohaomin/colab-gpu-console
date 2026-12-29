@@ -1,5 +1,21 @@
 # 更新日志（Changelog）
 
+## [6.3.6] - 2026-12-29
+
+### 新增特性与关键修复
+
+- **Colab 侧 LLM 上下文与协议兼容代理（`scripts/ninfer/compat_proxy.py`）**：
+  - LLM 引擎（`ninfer` / `ninfer-all` / `llama.cpp`）默认启用双进程守护（推理引擎监听 `:18081`，兼容代理监听 `:18080`，媒体引擎保持直连，可通过 `COLAB_DISABLE_COMPAT_PROXY=1` 关闭），同时覆盖 VPS + FRP、免 VPS 本机直连与同端口 `/v1` 三种模式。
+  - **常规轮次零改动保前缀缓存**：对 `/v1/messages*` 仅执行无损协议清洗（剥离 `model` 尾部 `[1m]`/`[256k]`、清理 `tools[].defer_loading`、自动解开 `output_config.effort` 与 `thinking` 冲突），绝不改写 `messages` 正文，保障 `prefix_reuse` 命中率。
+  - **上下文/视觉超限标准化与安全降载**：将 `ninfer-all` 等非标准超限 400 归一化为标准 Anthropic / OpenAI 错误信封（解除客户端 `/compact` 压缩死锁）；仅在 `/v1/messages` 真实触发超限时执行最多 1 次安全降载重试（优先剥离早期历史截图或早期 `thinking`，保留当前轮最新图），`/v1/messages/count_tokens` 严格直返 400 绝不静默裁剪；补充 `204/304/1xx` 无体守卫、`chunked` 32 MiB/408/64 并发防护、多行 base64 日志脱敏及 `supervise.py`/`deploy-unified.sh` 代理崩溃计入早停止损。
+- **统一网关容量感知路由、独立容量别名与长上下文适配（`app/gateway.py` / `app/model_catalog.py` / `app/server.py`）**：
+  - 内置 Qwen4 模型保留共享主名 `qwen4-35b-a3b-uncensored` 兼容既有配置，同时新增独立容量别名 `-512k` / `-256k`；`/v1/models` 聚合暴露公共安全上限与各槽位真实上下文。
+  - 路由支持会话亲和与估算容量避坑，自动将请求中的 `[1m]` 修饰符或容量别名改写为上游可识别的真实模型名；文本 LLM 请求体上限放宽至 `32 MiB`、流式超时放宽至 `600s`，全链路兼容 `Transfer-Encoding: chunked`、`x-api-key` 与提前 EOF 截断拦截。
+  - 新增按引擎隔离的 LLM `engine_args` 白名单校验，支持覆写内置模型上下文与引擎参数。
+- **控制台高级上下文面板与异构混跑提示（`web/index.html`）**：
+  - 模型抽屉新增默认折叠的「高级上下文与视觉参数」面板（仅对文本/视觉 LLM 展示，GGUF 默认兜底对齐后端 `32768`），支持按机自定义上下文、KV 缓存量化与视觉预算并持久化保存。
+  - 多机编排区新增异构上下文混跑提示条，仅列出槽位真实声明的容量别名，帮助用户规避长会话误打到小窗口机器。
+
 ## [6.3.5] - 2026-12-29
 
 ### 问题修复
