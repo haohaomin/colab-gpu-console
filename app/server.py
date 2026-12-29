@@ -47,7 +47,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.3.9"
+APP_VERSION = "6.4.0"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -93,6 +93,7 @@ SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 ENDPOINT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{3,120}$")
 _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
 _HF_TOKEN_SECRET_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
+_GOOGLE_OAUTH_SECRET_RE = re.compile(r"ya29\.[A-Za-z0-9._-]{8,}")
 _KV_SECRET_RE = re.compile(
     r"([\"']?(?:api[_-]?key|token|authorization|secret|password)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}]+",
     re.I,
@@ -105,6 +106,7 @@ def redact_secrets(text):
         return ""
     s = _BEARER_SECRET_RE.sub(r"\1 ***", str(text))
     s = _HF_TOKEN_SECRET_RE.sub("hf_***", s)
+    s = _GOOGLE_OAUTH_SECRET_RE.sub("ya29.***", s)
     return _KV_SECRET_RE.sub(r"\1***", s)
 
 
@@ -1003,8 +1005,13 @@ def detect_model_id_conflicts(machines):
     return warnings
 
 
-def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=False):
-    """逐台校验异构多机清单的模型、显卡池及「硬限制 1 账号 1 机器」绑定，返回 (all_valid, errors, normalized_machines)。"""
+def evaluate_machines_config(
+    machines, drive_map, strict=True, verify_remote_hf=False, allow_incomplete_draft=False, defer_model_errors=False
+):
+    """逐台校验异构多机清单的模型、显卡池及「硬限制 1 账号 1 机器」绑定，返回 (all_valid, errors, normalized_machines)。
+    当 allow_incomplete_draft=True（仅草稿保存时）：允许存在尚未选定模型的草稿槽位落盘（仍严格校验账号存在/互斥与已选模型兼容性）。
+    当 defer_model_errors=True（带配置补丁开抢时）：单台模型不兼容或 HF 校验失败不下沉为整单失败，交由门禁判该台 pending。
+    """
     errors = []
     normalized = []
     accounts_list = account_pool.list_accounts(PRIVATE_DIR)
@@ -1012,7 +1019,8 @@ def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=
     used_accounts = {}
 
     for idx, m in enumerate(machines[:MAX_MACHINES], start=1):
-        label = str(m.get("label") or f"机器 #{idx}").strip() or f"机器 #{idx}"
+        slot_id_val = clamp_int((m or {}).get("slot_id"), 1, MAX_MACHINES, idx) if isinstance(m, dict) else idx
+        label = str(m.get("label") or f"机器 #{slot_id_val}").strip() or f"机器 #{slot_id_val}"
         pool = [g for g in (m.get("gpuPool") or []) if g in model_catalog.GPU_BY_ID]
         ka_only = bool(m.get("keepaliveOnly", False))
         auto_cache = bool(m.get("autoCacheDrive", True))
@@ -1036,9 +1044,10 @@ def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=
 
         if not pool:
             row_errs = acct_errs + ["请至少选择 1 张目标显卡"]
-            errors.append(f"{label}：请至少选择 1 张目标显卡")
+            if not allow_incomplete_draft:
+                errors.append(f"{label}：请至少选择 1 张目标显卡")
             normalized.append({
-                "slot_id": idx,
+                "slot_id": slot_id_val,
                 "label": label,
                 "accountId": acct_id,
                 "gpuPool": [],
@@ -1046,12 +1055,13 @@ def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=
                 "keepaliveOnly": ka_only,
                 "autoCacheDrive": auto_cache,
                 "valid": False,
+                "draft_incomplete": True,
                 "errors": row_errs,
             })
             continue
         if ka_only:
             normalized.append({
-                "slot_id": idx,
+                "slot_id": slot_id_val,
                 "label": label,
                 "accountId": acct_id,
                 "gpuPool": pool,
@@ -1059,15 +1069,17 @@ def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=
                 "keepaliveOnly": True,
                 "autoCacheDrive": auto_cache,
                 "valid": len(acct_errs) == 0,
+                "draft_incomplete": False,
                 "errors": list(acct_errs),
             })
             continue
         raw_model = m.get("selectedModel")
         if raw_model is None:
             row_errs = acct_errs + ["尚未选择模型"]
-            errors.append(f"{label}：尚未选择模型（或开启「仅保活不部署」）")
+            if not allow_incomplete_draft:
+                errors.append(f"{label}：尚未选择模型（或开启「仅保活不部署」）")
             normalized.append({
-                "slot_id": idx,
+                "slot_id": slot_id_val,
                 "label": label,
                 "accountId": acct_id,
                 "gpuPool": pool,
@@ -1075,31 +1087,46 @@ def evaluate_machines_config(machines, drive_map, strict=True, verify_remote_hf=
                 "keepaliveOnly": False,
                 "autoCacheDrive": auto_cache,
                 "valid": False,
+                "draft_incomplete": True,
                 "errors": row_errs,
             })
             continue
-        match = model_catalog.evaluate_strict_match(
-            raw_model,
-            pool,
-            drive_files_by_name=drive_map,
-            strict=strict,
-            verify_remote_hf=verify_remote_hf,
-            hf_token=_resolve_hf_token(),
-        )
-        m_errs = list(match.get("errors") or [])
-        if not match["valid"]:
+        try:
+            match = model_catalog.evaluate_strict_match(
+                raw_model,
+                pool,
+                drive_files_by_name=drive_map,
+                strict=strict,
+                verify_remote_hf=verify_remote_hf,
+                hf_token=_resolve_hf_token(),
+            )
+            m_errs = list(match.get("errors") or [])
+        except ValueError as exc:
+            if not defer_model_errors:
+                raise
+            m_errs = [str(exc) or "模型校验未通过"]
+            match = {
+                "valid": False,
+                "errors": m_errs,
+                "model": raw_model if isinstance(raw_model, dict) else None,
+                "gpu_pool": pool,
+            }
+        if not match["valid"] and not defer_model_errors:
             errors.append(f"{label}：{'；'.join(m_errs or ['模型与所选显卡不兼容'])}")
         row_errs = acct_errs + m_errs
+        model_errs_row = [] if match["valid"] else (m_errs or ["模型与所选显卡不兼容"])
         normalized.append({
-            "slot_id": idx,
+            "slot_id": slot_id_val,
             "label": label,
             "accountId": acct_id,
             "gpuPool": list(match.get("gpu_pool") or pool),
-            "selectedModel": match.get("model"),
+            "selectedModel": match.get("model") if match.get("model") is not None else (raw_model if isinstance(raw_model, dict) else None),
             "keepaliveOnly": False,
             "autoCacheDrive": auto_cache,
             "valid": bool(match["valid"]) and len(acct_errs) == 0,
+            "draft_incomplete": False,
             "errors": row_errs,
+            "model_errors": model_errs_row,
             "match": match,
         })
     return len(errors) == 0, errors, normalized
@@ -1474,7 +1501,7 @@ def _compute_stop_window_params(cfg):
     return end_epoch, max_usage_seconds
 
 
-def start_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
+def start_independent_slot(slot_id, cfg, slot_override=None, request_host="", force_refresh_probes=False):
     """独立启动单个槽位工作进程（按槽位绑定的 Colab 账号沙箱运行，硬限制 1 账号 1 机器）。"""
     sid = clamp_int(slot_id, 1, MAX_MACHINES, 0)
     if sid <= 0:
@@ -1524,9 +1551,9 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
                     409,
                 )
 
-        # 校验该槽位绑定账号自身的 Colab 授权、云端占用与余额（多账号互不影响）
-        usage_now = get_account_usage(acct_id, force=False)
-        cloud_now = get_account_cloud_sessions(acct_id, force=False)
+        # 校验该槽位绑定账号自身的 Colab 授权、云端占用、准入阻断与余额（多账号互不影响）
+        usage_now = get_account_usage(acct_id, force=bool(force_refresh_probes))
+        cloud_now = get_account_cloud_sessions(acct_id, force=bool(force_refresh_probes))
         auth_now = get_auth_health(cloud_now, usage_now)
         if not auth_now.get("ok", True):
             return False, f"账号「{acct_label}」Colab 授权异常：{auth_now.get('msg') or '请先完成该账号 Google 授权登录'}", 400
@@ -1543,6 +1570,10 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
         cur_bal_val = float(usage_now.get("balance") or 0.0)
         if min_rem_cu > 0 and cur_bal_val <= min_rem_cu + 1e-6:
             return False, f"账号「{acct_label}」当前算力余额 {cur_bal_val:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU，请调低保护线或充值后再启动", 400
+        tok_ok_start = bool(_has_local_colab_token()[1]) if acct_id == account_pool.DEFAULT_ACCOUNT_ID else account_pool.has_account_token(PRIVATE_DIR, acct_id)
+        readiness_now = build_account_readiness(acct_id, usage_now, cloud_now, tok_ok_start, cfg=cfg, cloud_occupied=occ, occ_reason=occ_detail)
+        if readiness_now.get("status") == "blocked" and readiness_now.get("blocker_code"):
+            return False, f"账号「{acct_label}」未通过准入检查（{readiness_now.get('blocker_title') or readiness_now.get('blocker_code')}）：{readiness_now.get('blocker_detail') or '请前往账号池处理后重新检测'}", 400
 
         # 非纯保活槽位按需校验云盘：若用户未配置 Drive 且所选为纯 HF 模型，自动跳过云盘回传直接放行开抢
         effective_auto_cache = bool(nm["autoCacheDrive"])
@@ -1751,6 +1782,14 @@ def stop_independent_slot(slot_id):
                 stop_local_forward_pid(sess_name, account_id=slot_aid)
                 if force_killed:
                     stop_single_instance(session_name=sess_name, account_id=slot_aid, _skip_slot_stop=True)
+            # 释放该槽位后失效对应账号的云端/用量探针缓存，防止紧接着重启被 15s 旧缓存误判 409 占坑
+            if slot_aid == account_pool.DEFAULT_ACCOUNT_ID:
+                with SESSION_CACHE_LOCK:
+                    SESSION_CACHE["checked_monotonic"] = 0.0
+                with USAGE_CACHE_LOCK:
+                    USAGE_CACHE["checked_monotonic"] = 0.0
+            else:
+                _invalidate_account_probe_cache(slot_aid)
             # 若已无任何活跃独立槽位且未运行传统多机调度，自动释放统一网关端口，避免切回单机模式 :18080 端口冲突
             if not list_active_slot_workers():
                 legacy_pid, _ = get_running_process()
@@ -2188,6 +2227,60 @@ def read_runtime_meta(running=True, stopped_at_ts=0):
             "endSpec": end_spec,
         },
     }
+
+
+def is_slot_config_dirty(slot_id, cfg):
+    """按独立槽位维度判断当前已保存配置是否与该槽位正在运行的 plan.json 不一致。"""
+    sid = clamp_int(slot_id, 1, MAX_MACHINES, 0)
+    if sid <= 0 or not get_slot_worker_pid(sid):
+        return False
+    plan_path = PRIVATE_DIR / f"slot-{sid}.plan.json"
+    if not plan_path.is_file():
+        return False
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(plan, dict):
+        return False
+    cur = _resolve_slot_config_from_cfg(sid, cfg or {})
+    plan_acct = str(plan.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    cur_acct = str(cur.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    if plan_acct != cur_acct:
+        return True
+    if bool(plan.get("keepaliveOnly", False)) != bool(cur.get("keepaliveOnly", False)):
+        return True
+    if list(plan.get("gpuPool") or []) != list(cur.get("gpuPool") or []):
+        return True
+    if not bool(cur.get("keepaliveOnly", False)):
+        pm = plan.get("selectedModel") if isinstance(plan.get("selectedModel"), dict) else {}
+        cm = cur.get("selectedModel") if isinstance(cur.get("selectedModel"), dict) else {}
+        for k in ("id", "file", "repo", "model_id"):
+            if str(pm.get(k) or "").strip() != str(cm.get(k) or "").strip():
+                return True
+        if int(pm.get("max_context") or 0) != int(cm.get("max_context") or 0):
+            return True
+        if (pm.get("engine_args") or {}) != (cm.get("engine_args") or {}):
+            return True
+    for k in ("retryWait", "maxRetryWait", "circuitBreaker", "interval", "keepaliveMode", "keepaliveTorchEnabled", "keepaliveTorchInterval", "reapply", "reapplyOnDeployRecycle"):
+        if k in plan and (cfg or {}).get(k) is not None and plan.get(k) != (cfg or {}).get(k):
+            return True
+    return False
+
+
+def restart_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
+    """仅重启单个独立槽位以应用新配置，不影响其他运行中的机器（强刷目标账号云端探针防 409 旧缓存误拦）。"""
+    sid = clamp_int(slot_id, 1, MAX_MACHINES, 0)
+    if sid <= 0:
+        return False, f"无效的机器槽位编号（仅支持 1~{MAX_MACHINES}）", 400
+    if get_slot_worker_pid(sid):
+        stop_res = stop_independent_slot(sid)
+        if not stop_res.get("ok"):
+            return False, f"停止机器 #{sid} 旧进程未确认：{stop_res.get('msg') or '请重试'}", 409
+    ok, msg, st = start_independent_slot(
+        sid, cfg, slot_override=slot_override, request_host=request_host, force_refresh_probes=True
+    )
+    return ok, (f"已重启机器 #{sid} 应用新配置：{msg}" if ok else f"旧进程已停，但重新启动机器 #{sid} 失败：{msg}"), st
 
 
 def is_policy_dirty(cfg, runtime_meta):
@@ -3381,6 +3474,553 @@ def get_account_cloud_sessions(account_id, force=False):
     return c
 
 
+_ACCOUNT_BLOCKER_META = {
+    "NO_AUTH": {
+        "title": "未授权登录",
+        "detail": "该账号尚未完成 Google Colab 网页授权登录",
+        "fix_label": "去授权登录",
+        "fix_url": "",
+    },
+    "AUTH_EXPIRED": {
+        "title": "授权已过期",
+        "detail": "该账号 Colab 登录凭据已过期或被吊销，请重新网页授权",
+        "fix_label": "重新授权",
+        "fix_url": "",
+    },
+    "NO_GCP_PROJECT": {
+        "title": "缺少 GCP 工作区项目",
+        "detail": "该 Google 账号下未检测到可用的 ACTIVE GCP 项目，无法调用官方 Colab API；请先在 Google Cloud 创建项目或手动填入已有 Project ID",
+        "fix_label": "去创建 GCP 项目",
+        "fix_url": "https://console.cloud.google.com/projectcreate",
+    },
+    "API_NOT_ENABLED": {
+        "title": "未启用 Colab API",
+        "detail": "目标 GCP 项目未启用 colaboratory.googleapis.com 服务，请启用后点重新检测",
+        "fix_label": "去启用 Colab API",
+        "fix_url": "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com",
+    },
+    "WORKSPACE_BLOCKED": {
+        "title": "组织策略禁止访问",
+        "detail": "当前 Google Workspace 组织/教育账号管理员限制了 Colab API，请联系管理员放行或换用个人账号",
+        "fix_label": "查看账号说明",
+        "fix_url": "https://colab.research.google.com/",
+    },
+    "BILLING_PENDING": {
+        "title": "账单或预授权保证金未就绪",
+        "detail": "该账号 Google Pay 账单、预授权保证金或付费配置尚未生效，请在官网核对后点重新检测",
+        "fix_label": "检查 Colab 账单",
+        "fix_url": "https://colab.research.google.com/signup",
+    },
+    "ZERO_BALANCE": {
+        "title": "算力余额不足（0 CU）",
+        "detail": "当前余额为 0 CU（免费层无法稳跑高配 GPU），请充值计算单元或订阅 Colab Pro/Pay-As-You-Go",
+        "fix_label": "去购买算力单元",
+        "fix_url": "https://colab.research.google.com/signup",
+    },
+    "BELOW_CU_FLOOR": {
+        "title": "低于最低 CU 保底线",
+        "detail": "当前账号余额已低于或达到设定的最低剩余 CU 保底线，请调低保底线或充值",
+        "fix_label": "调整 CU 保底线",
+        "fix_url": "",
+    },
+    "VERIFICATION_REQUIRED": {
+        "title": "需在官网完成安全验证/条款确认",
+        "detail": "Google 触发了安全验证或服务条款确认（如人机验证/首次确认），请用该账号打开 Colab 网页手动连接一次后点重新检测",
+        "fix_label": "打开 Colab 验证",
+        "fix_url": "https://colab.research.google.com/",
+    },
+    "GPU_TIER_INELIGIBLE": {
+        "title": "当前套餐不支持所选高配卡",
+        "detail": "当前账号订阅层级无权申请该高配 GPU，请升级订阅或改选兼容卡型",
+        "fix_label": "查看 Colab 套餐",
+        "fix_url": "https://colab.research.google.com/signup",
+    },
+    "CLOUD_OCCUPIED": {
+        "title": "云端已有运行中实例",
+        "detail": "受 1 账号 1 机硬限制，请先接管/释放云端已有实例或换其他空闲账号",
+        "fix_label": "去管理云端实例",
+        "fix_url": "",
+    },
+}
+
+_DEFERRED_ORPHANS_LOCK = threading.Lock()
+_ONBOARDING_INFLIGHT_LOCK = threading.Lock()
+_ONBOARDING_INFLIGHT = set()
+
+
+def _classify_account_blocker_text(err_text):
+    """将 Colab API / CLI 原始报错映射为结构化阻断码（无匹配返回空字符串）。"""
+    low = str(err_text or "").lower()
+    if not low:
+        return ""
+    if any(k in low for k in ("captcha", "recaptcha", "are you still there", "verification required", "human verification", "terms of service", "tos_not_accepted", "abuse", "account_restricted", "challenge")):
+        return "VERIFICATION_REQUIRED"
+    if any(k in low for k in ("no active gcp", "没有可用的 active gcp", "user_project_missing", "project_error", "无法列举 gcp 项目")):
+        return "NO_GCP_PROJECT"
+    if any(k in low for k in ("service_disabled", "colaboratory.googleapis.com has not been used", "未能启用", "未能在账号 gcp 项目", "api has not been used")):
+        return "API_NOT_ENABLED"
+    if any(k in low for k in ("workspace", "organization policy", "org policy", "admin has disabled", "domain policy")):
+        return "WORKSPACE_BLOCKED"
+    if any(k in low for k in ("billing_disabled", "payment_required", "billing account", "pre-authorization", "payment profile", "billing not enabled")):
+        return "BILLING_PENDING"
+    if any(k in low for k in ("insufficient compute units", "compute units exhausted", "out of compute units", "0 compute units", "balance is 0", "not enough compute units")):
+        return "ZERO_BALANCE"
+    if any(k in low for k in ("auth_error", "unauthenticated", "invalid_grant", "token expired", "401", "keyring")):
+        return "AUTH_EXPIRED"
+    if ("permission_denied" in low or "403" in low) and any(k in low for k in ("accelerator", "tier", "subscription", "plan", "eligible", "not allowed", "gpu")):
+        return "GPU_TIER_INELIGIBLE"
+    return ""
+
+
+def _deferred_orphans_path():
+    return PRIVATE_DIR / "deferred-orphans.json"
+
+
+def _orphan_storage_key(account_id, endpoint):
+    aid, ok = account_pool.parse_account_id(account_id)
+    if not ok:
+        return ""
+    ep = str(endpoint or "").strip()
+    if not ep:
+        return ""
+    return f"{aid}::{ep}"
+
+
+def load_deferred_orphans():
+    """读取后端跨端持久化的「暂不处理」外部孤儿实例列表。"""
+    with _DEFERRED_ORPHANS_LOCK:
+        p = _deferred_orphans_path()
+        if not p.is_file():
+            return []
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        raw_items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        clean = []
+        seen = set()
+        for it in raw_items or []:
+            if not isinstance(it, dict):
+                continue
+            aid, ok = account_pool.parse_account_id(it.get("account_id"))
+            ep = str(it.get("endpoint") or "").strip()
+            if not ok or not ep or len(ep) > 160:
+                continue
+            k = f"{aid}::{ep}"
+            if k in seen:
+                continue
+            seen.add(k)
+            clean.append({
+                "key": k,
+                "account_id": aid,
+                "endpoint": ep,
+                "deferred_at": str(it.get("deferred_at") or ""),
+            })
+        return clean
+
+
+def _save_deferred_orphans_unlocked(items):
+    p = _deferred_orphans_path()
+    payload = {"version": 1, "items": items}
+    _write_private_file_0600(p, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def set_deferred_orphan(account_id, endpoint, deferred=True):
+    """新增或移除后端跨端持久化的「暂不处理」外部孤儿实例标记。"""
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return {"ok": False, "msg": "无效的账号标识"}
+    ep = str(endpoint or "").strip()
+    if not ep or len(ep) > 160 or any(ch in ep for ch in ("\r", "\n", " ")):
+        return {"ok": False, "msg": "无效的外部实例 Endpoint 标识"}
+    target_key = f"{aid}::{ep}"
+    with _DEFERRED_ORPHANS_LOCK:
+        items = []
+        p = _deferred_orphans_path()
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                items = [x for x in (raw.get("items") if isinstance(raw, dict) else []) if isinstance(x, dict)]
+            except Exception:
+                items = []
+        kept = [x for x in items if str(x.get("key") or "") != target_key]
+        if deferred:
+            kept.append({
+                "key": target_key,
+                "account_id": aid,
+                "endpoint": ep,
+                "deferred_at": datetime.now().isoformat(timespec="seconds"),
+            })
+        _save_deferred_orphans_unlocked(kept)
+    return {
+        "ok": True,
+        "deferred": bool(deferred),
+        "key": target_key,
+        "deferred_orphans": kept,
+        "msg": "已写入跨端「暂不处理」记忆（换设备不再弹窗，云端消失后自动清理）" if deferred else "已恢复显示该外部未纳管实例",
+    }
+
+
+def prune_deferred_orphans(machine_items, known_account_ids=None):
+    """当对应账号云端探针明确 known 时，自动清理云端已彻底消失的过期暂不处理记录。"""
+    known_set = {str(x).strip().lower() for x in (known_account_ids or []) if str(x).strip()}
+    if not known_set:
+        return load_deferred_orphans()
+    live_orphan_keys = set()
+    for it in (machine_items or []):
+        if not isinstance(it, dict) or not it.get("orphaned"):
+            continue
+        k = _orphan_storage_key(it.get("account_id"), it.get("endpoint"))
+        if k:
+            live_orphan_keys.add(k)
+    with _DEFERRED_ORPHANS_LOCK:
+        p = _deferred_orphans_path()
+        if not p.is_file():
+            return []
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            items = [x for x in (raw.get("items") if isinstance(raw, dict) else []) if isinstance(x, dict)]
+        except Exception:
+            return []
+        kept = []
+        changed = False
+        for it in items:
+            aid = str(it.get("account_id") or "default").strip().lower() or "default"
+            k = str(it.get("key") or _orphan_storage_key(aid, it.get("endpoint")))
+            if aid in known_set and k not in live_orphan_keys:
+                changed = True
+                continue
+            kept.append(it)
+        if changed:
+            _save_deferred_orphans_unlocked(kept)
+        return kept
+
+
+def clear_deferred_orphans_for_account(account_id):
+    """账号登出或删除时同步清理该账号的跨端暂不处理记录。"""
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return
+    with _DEFERRED_ORPHANS_LOCK:
+        p = _deferred_orphans_path()
+        if not p.is_file():
+            return
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            items = [x for x in (raw.get("items") if isinstance(raw, dict) else []) if isinstance(x, dict)]
+        except Exception:
+            return
+        kept = [x for x in items if str(x.get("account_id") or "default").strip().lower() != aid]
+        if len(kept) != len(items):
+            _save_deferred_orphans_unlocked(kept)
+
+
+def _find_slot_blocked_state_for_account(account_id):
+    """从独立槽位状态文件中读取目标账号最新一次 Fail-Fast 阻断记录（如有）。"""
+    aid = str(account_id or "default").strip().lower() or "default"
+    for sid in range(1, MAX_MACHINES + 1):
+        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+        if not st_path.is_file():
+            continue
+        try:
+            sdata = json.loads(st_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(sdata, dict):
+            continue
+        s_aid = str(sdata.get("account_id") or "default").strip().lower() or "default"
+        if s_aid == aid and sdata.get("state") == "blocked" and sdata.get("blocker_code"):
+            return {
+                "blocker_code": str(sdata.get("blocker_code") or ""),
+                "blocker_title": str(sdata.get("blocker_title") or ""),
+                "blocker_detail": str(sdata.get("last_error") or sdata.get("blocker_action") or ""),
+            }
+    return None
+
+
+def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, cfg=None, cloud_occupied=False, occ_reason=""):
+    """聚合构建账号 L1–L6 结构化准入就绪度（决定是否可在槽位下拉框选择与启动；非法 ID 绝不回退 default）。"""
+    aid, ok_aid = account_pool.parse_account_id(account_id)
+    if not ok_aid:
+        return {
+            "ready": False,
+            "selectable": False,
+            "status": "blocked",
+            "checking": False,
+            "blocker_code": "INVALID_ACCOUNT",
+            "blocker_title": "非法账号标识",
+            "blocker_detail": "账号标识格式非法，无法读取准入状态",
+            "fix_label": "",
+            "fix_url": "",
+            "gcp_project": "",
+            "api_enabled": False,
+            "cpu_check": {"status": "idle", "msg": "", "checked_at": ""},
+            "checked_at": "",
+        }
+    saved = account_pool.load_account_readiness(PRIVATE_DIR, aid)
+    gcp_project = account_pool.get_account_project_id(PRIVATE_DIR, aid) or str(saved.get("gcp_project") or "")
+    cpu_check = saved.get("cpu_check") if isinstance(saved.get("cpu_check"), dict) else {"status": "idle", "msg": "", "checked_at": ""}
+    with _ONBOARDING_INFLIGHT_LOCK:
+        checking_now = aid in _ONBOARDING_INFLIGHT
+    if checking_now and cpu_check.get("status") != "running":
+        cpu_check = {**cpu_check, "status": "running", "msg": "正在自动检测 GCP 工作区与纯 CPU 零扣费连通性…"}
+
+    auth_h = get_auth_health(cloud_snap or {}, usage_snap or {})
+    u_known = bool((usage_snap or {}).get("known"))
+    try:
+        bal = float((usage_snap or {}).get("balance")) if (u_known and (usage_snap or {}).get("balance") is not None) else None
+    except (TypeError, ValueError):
+        bal = None
+    min_rem_cu = clamp_float((cfg or {}).get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+
+    blocker_code = ""
+    blocker_detail = ""
+    err_blob = f"{(usage_snap or {}).get('error', '')} {(cloud_snap or {}).get('error', '')}".strip()
+
+    if not token_present and not u_known:
+        blocker_code = "NO_AUTH"
+    elif not auth_h.get("ok", True):
+        blocker_code = _classify_account_blocker_text(err_blob) or "AUTH_EXPIRED"
+        blocker_detail = auth_h.get("msg") or err_blob
+    elif u_known and bal is not None and bal <= 0:
+        # 若此前探测记录了账单待验证则优先提示账单，否则提示 0 CU
+        if saved.get("blocker_code") == "BILLING_PENDING":
+            blocker_code = "BILLING_PENDING"
+            blocker_detail = str(saved.get("blocker_detail") or "")
+        else:
+            blocker_code = "ZERO_BALANCE"
+    elif u_known and bal is not None and min_rem_cu > 0 and bal <= min_rem_cu + 1e-6:
+        blocker_code = "BELOW_CU_FLOOR"
+        blocker_detail = f"当前余额 {bal:.2f} CU 已低于/达到最低保底线 {min_rem_cu:.2f} CU"
+    elif saved.get("blocker_code"):
+        blocker_code = str(saved.get("blocker_code") or "")
+        blocker_detail = str(saved.get("blocker_detail") or "")
+    else:
+        slot_blk = _find_slot_blocked_state_for_account(aid)
+        if slot_blk:
+            blocker_code = slot_blk["blocker_code"]
+            blocker_detail = slot_blk["blocker_detail"]
+
+    if not blocker_code and not u_known and err_blob:
+        inferred = _classify_account_blocker_text(err_blob)
+        if inferred:
+            blocker_code = inferred
+            blocker_detail = err_blob
+
+    meta = _ACCOUNT_BLOCKER_META.get(blocker_code, {})
+    if blocker_code:
+        status = "blocked"
+        ready = False
+        selectable = False
+    elif checking_now:
+        status = "checking"
+        ready = False
+        selectable = False
+    elif cloud_occupied:
+        status = "occupied"
+        ready = False
+        # 已通过 L1-L5 仅云端有实例时允许查看但启动阶段按 1 账号 1 机保护
+        selectable = True
+        meta = _ACCOUNT_BLOCKER_META["CLOUD_OCCUPIED"]
+        blocker_detail = occ_reason or meta["detail"]
+    elif not u_known:
+        status = "unknown"
+        ready = False
+        selectable = bool(token_present)
+        blocker_detail = err_blob or "正在同步账号算力余额"
+    else:
+        status = "ready"
+        ready = True
+        selectable = True
+
+    return {
+        "ready": ready,
+        "selectable": selectable,
+        "status": status,
+        "checking": checking_now,
+        "blocker_code": blocker_code if blocker_code else ("CLOUD_OCCUPIED" if cloud_occupied else ""),
+        "blocker_title": meta.get("title", "") if (blocker_code or cloud_occupied) else "",
+        "blocker_detail": blocker_detail or meta.get("detail", ""),
+        "fix_label": meta.get("fix_label", ""),
+        "fix_url": meta.get("fix_url", ""),
+        "gcp_project": gcp_project,
+        "api_enabled": bool(saved.get("api_enabled", bool(gcp_project))),
+        "cpu_check": cpu_check,
+        "checked_at": str(saved.get("updated_at") or ""),
+    }
+
+
+def run_account_readiness_probe(account_id="default", project_override="", run_cpu_check=True):
+    """在指定账号隔离沙箱内执行 L1–L6 准入检查 + 可选纯 CPU 零扣费实测，结果持久化至 readiness.json。"""
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return {"ok": False, "msg": "无效的账号标识"}
+    acct = account_pool.get_account(PRIVATE_DIR, aid)
+    if not acct:
+        return {"ok": False, "msg": f"未找到账号：{aid}"}
+
+    with _ONBOARDING_INFLIGHT_LOCK:
+        _ONBOARDING_INFLIGHT.add(aid)
+    try:
+        # 1) 刷新账号余额与云端会话
+        if aid == account_pool.DEFAULT_ACCOUNT_ID:
+            usage = get_colab_usage(force=True)
+            cloud = get_cloud_sessions(force=True)
+            _, tok_ok = _has_local_colab_token()
+        else:
+            _invalidate_account_probe_cache(aid)
+            usage, cloud = _get_extra_account_snapshot(aid, force=True)
+            tok_ok = account_pool.has_account_token(PRIVATE_DIR, aid)
+
+        if not tok_ok and not usage.get("known"):
+            snap = {
+                "blocker_code": "NO_AUTH",
+                "blocker_detail": "尚未完成 Google 授权登录",
+                "gcp_project": "",
+                "api_enabled": False,
+                "cpu_check": {"status": "idle", "msg": "未登录，跳过实测", "checked_at": datetime.now().strftime("%H:%M:%S")},
+            }
+            account_pool.save_account_readiness(PRIVATE_DIR, aid, snap)
+            return {"ok": False, "account_id": aid, "msg": "该账号尚未登录授权", "readiness": snap}
+
+        # 2) 零扣费 L2/L3/L4 探测（GCP 工作区 + Colab API + 订阅）
+        api_script = ROOT / "scripts" / "ninfer" / "colab_api_assign.py"
+        env = account_pool.build_account_env(PRIVATE_DIR, aid)
+        cmd = [account_pool.resolve_colab_python(), str(api_script), "--probe-readiness"]
+        if str(project_override or "").strip():
+            cmd += ["--project", str(project_override).strip()]
+        probe_res = {"ok": False, "blocker_code": "", "detail": "", "gcp_project": "", "api_enabled": False}
+        try:
+            proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+            out_txt = (proc.stdout or "").strip()
+            if out_txt:
+                last_line = out_txt.splitlines()[-1].strip()
+                parsed = json.loads(last_line)
+                if isinstance(parsed, dict):
+                    probe_res = parsed
+            else:
+                err_txt = (proc.stderr or "").strip()
+                probe_res["detail"] = redact_secrets(err_txt[:240]) or f"探针返回码 {proc.returncode}"
+                probe_res["blocker_code"] = _classify_account_blocker_text(err_txt) or ("NO_GCP_PROJECT" if proc.returncode != 0 else "")
+        except subprocess.TimeoutExpired:
+            probe_res["detail"] = "探测 GCP 工作区与 Colab API 超时"
+        except Exception as exc:
+            probe_res["detail"] = f"执行准入探针异常：{type(exc).__name__}"
+
+        now_hms = datetime.now().strftime("%H:%M:%S")
+        if not probe_res.get("ok"):
+            b_code = str(probe_res.get("blocker_code") or "NO_GCP_PROJECT")
+            snap = {
+                "blocker_code": b_code,
+                "blocker_detail": redact_secrets(str(probe_res.get("detail") or "")),
+                "gcp_project": str(probe_res.get("gcp_project") or account_pool.get_account_project_id(PRIVATE_DIR, aid)),
+                "api_enabled": bool(probe_res.get("api_enabled")),
+                "cpu_check": {"status": "idle", "msg": "工作区/API 未通过，未执行纯 CPU 实测", "checked_at": now_hms},
+            }
+            account_pool.save_account_readiness(PRIVATE_DIR, aid, snap)
+            return {"ok": False, "account_id": aid, "msg": snap["blocker_detail"] or "账号工作区/API 未通过检测", "readiness": snap}
+
+        gcp_pid = str(probe_res.get("gcp_project") or account_pool.get_account_project_id(PRIVATE_DIR, aid))
+        snap = {
+            "blocker_code": "",
+            "blocker_detail": "",
+            "gcp_project": gcp_pid,
+            "api_enabled": True,
+            "cpu_check": {"status": "idle", "msg": "", "checked_at": now_hms},
+        }
+
+        # 3) 若开启自动纯 CPU 零扣费实测（A1）：先核查云端是否已有活跃机，有则安全跳过绝不冲撞 1 账号 1 机
+        occ, occ_reason, _ = _check_account_cloud_occupied(aid, usage_snap=usage, cloud_snap=cloud)
+        if run_cpu_check:
+            if occ:
+                snap["cpu_check"] = {
+                    "status": "skipped_occupied",
+                    "msg": f"云端已有运行中实例（{occ_reason}），已跳过纯 CPU 实测防冲突",
+                    "checked_at": now_hms,
+                }
+            else:
+                account_pool.save_account_readiness(PRIVATE_DIR, aid, {
+                    **snap,
+                    "cpu_check": {"status": "running", "msg": "正在执行纯 CPU 零扣费实测验证…", "checked_at": now_hms},
+                })
+                diag = run_connectivity_diag(target="cpu", account_id=aid)
+                if diag.get("ok") and diag.get("passed"):
+                    snap["cpu_check"] = {
+                        "status": "passed",
+                        "msg": f"纯 CPU 零扣费实测通过（{diag.get('duration_s', 0)}s，已立即释放）",
+                        "duration_s": diag.get("duration_s", 0),
+                        "checked_at": datetime.now().strftime("%H:%M:%S"),
+                    }
+                else:
+                    diag_text = f"{diag.get('diagnosis') or ''} {diag.get('detail') or ''} {diag.get('msg') or ''}"
+                    b_code = _classify_account_blocker_text(diag_text)
+                    if b_code:
+                        snap["blocker_code"] = b_code
+                        snap["blocker_detail"] = redact_secrets(str(diag.get("diagnosis") or diag.get("msg") or ""))
+                    snap["cpu_check"] = {
+                        "status": "failed",
+                        "msg": redact_secrets(str(diag.get("diagnosis") or diag.get("msg") or "纯 CPU 实测未通过"))[:240],
+                        "duration_s": diag.get("duration_s", 0),
+                        "checked_at": datetime.now().strftime("%H:%M:%S"),
+                    }
+
+        account_pool.save_account_readiness(PRIVATE_DIR, aid, snap)
+        return {
+            "ok": not bool(snap.get("blocker_code")),
+            "account_id": aid,
+            "msg": snap["cpu_check"].get("msg") or probe_res.get("detail") or "账号准入检测完成",
+            "readiness": snap,
+        }
+    finally:
+        with _ONBOARDING_INFLIGHT_LOCK:
+            _ONBOARDING_INFLIGHT.discard(aid)
+
+
+def trigger_account_onboarding_check(account_id="default", run_cpu_check=True):
+    """后台异步触发新账号授权后的 L1–L6 准入检查 + 纯 CPU 零扣费实测（不阻塞 HTTP 返回）。"""
+    if str(os.environ.get("COLAB_DISABLE_AUTO_ONBOARDING_CHECK") or "").strip().lower() in ("1", "true", "yes"):
+        return False
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return False
+    with _ONBOARDING_INFLIGHT_LOCK:
+        if aid in _ONBOARDING_INFLIGHT:
+            return False
+        _ONBOARDING_INFLIGHT.add(aid)
+
+    def _worker():
+        try:
+            run_account_readiness_probe(aid, run_cpu_check=run_cpu_check)
+        except Exception:
+            with _ONBOARDING_INFLIGHT_LOCK:
+                _ONBOARDING_INFLIGHT.discard(aid)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
+
+
+def set_account_gcp_project(account_id, project_id, verify=True, run_cpu_check=False):
+    """为指定账号手动配置并校验独立 GCP Quota Project ID（隔离写盘，绝不污染主账号）。"""
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return {"ok": False, "msg": "无效的账号标识"}
+    if account_pool.get_account(PRIVATE_DIR, aid) is None:
+        return {"ok": False, "msg": f"未找到账号：{aid}"}
+    clean_pid = str(project_id or "").strip()
+    try:
+        account_pool.set_account_project_id(PRIVATE_DIR, aid, clean_pid)
+    except ValueError as exc:
+        return {"ok": False, "msg": str(exc)}
+    if not clean_pid:
+        account_pool.clear_account_readiness(PRIVATE_DIR, aid)
+        return {"ok": True, "msg": f"已清除账号 {aid} 的手动 GCP 项目设置，下次将重新自动发现", "accounts": get_accounts_overview(load_config())}
+    if verify:
+        res = run_account_readiness_probe(aid, project_override=clean_pid, run_cpu_check=bool(run_cpu_check))
+        res["accounts"] = get_accounts_overview(load_config())
+        return res
+    return {"ok": True, "msg": f"已保存账号 {aid} 的 GCP 项目：{clean_pid}", "gcp_project": clean_pid, "accounts": get_accounts_overview(load_config())}
+
+
 def get_accounts_overview(cfg=None, force=False, default_usage=None, default_cloud=None):
     """汇总所有已登记 Colab 账号的状态、余额、活跃实例数与已绑定机器槽位（严禁回显任何令牌）。"""
     accounts = account_pool.list_accounts(PRIVATE_DIR)
@@ -3428,6 +4068,9 @@ def get_accounts_overview(cfg=None, force=False, default_usage=None, default_clo
         if has_rate_cache:
             local_state_items.append("API 退避冷却状态")
         has_any_local = bool(local_state_items or authorized)
+        readiness_obj = build_account_readiness(
+            aid, u, c, tok_ok, cfg=cfg, cloud_occupied=occ, occ_reason=occ_reason
+        )
         overview.append({
             "id": aid,
             "label": acct["label"],
@@ -3437,10 +4080,12 @@ def get_accounts_overview(cfg=None, force=False, default_usage=None, default_clo
             "token_present": tok_ok,
             "authorized": authorized,
             "has_project_cache": has_proj_cache,
+            "gcp_project": readiness_obj.get("gcp_project") or "",
             "has_rate_cache": has_rate_cache,
             "has_any_local_state": has_any_local,
             "local_state_items": local_state_items,
             "known": bool(u.get("known")),
+            "cloud_known": bool(c.get("known")),
             "balance": u.get("balance"),
             "rate": u.get("rate"),
             "assignments": u.get("assignments") if u.get("assignments") is not None else len(c.get("items") or []),
@@ -3450,6 +4095,7 @@ def get_accounts_overview(cfg=None, force=False, default_usage=None, default_clo
             "error": "" if u.get("known") else (u.get("error") or c.get("error") or ""),
             "bound_slot_ids": bound_map.get(aid, []),
             "running_slot_ids": running_acct_slots.get(aid, []),
+            "readiness": readiness_obj,
         })
     return overview
 
@@ -3479,6 +4125,8 @@ def delete_colab_account_safe(account_id, abort_if_bound=False):
                 _cancel_colab_oauth_flows_for_account(aid)
                 _invalidate_account_probe_cache(aid)
                 account_pool.clear_account_local_caches(PRIVATE_DIR, aid, clear_project_cache=True)
+                clear_deferred_orphans_for_account(aid)
+                _clear_cu_guard_baseline(account_id=aid)
                 if is_bound:
                     kept_ms = [m for m in cur_ms if not (isinstance(m, dict) and str(m.get("accountId") or "").strip().lower() == aid)]
                     if not kept_ms:
@@ -4176,11 +4824,18 @@ def resolve_assign_backend():
     return "colab-cli-tunnel", None
 
 
-def run_connectivity_diag(target="cpu"):
-    """单次轻量连通性自检（CPU/T4/G4/A100）：优先走官方 Colab API，建完立即释放并复查零残留。"""
+def run_connectivity_diag(target="cpu", account_id="default"):
+    """单次轻量连通性自检（CPU/T4/G4/A100，支持按 account_id 沙箱隔离）：优先走官方 Colab API，建完立即释放并复查零残留。"""
     target = str(target or "cpu").strip().lower()
     if target not in ("cpu", "t4", "g4", "a100"):
         return {"ok": False, "msg": "仅支持 cpu、t4、g4 或 a100 连通性自检"}
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return {"ok": False, "msg": "无效的账号标识"}
+    acct_obj = account_pool.get_account(PRIVATE_DIR, aid)
+    if acct_obj is None:
+        return {"ok": False, "msg": f"未找到账号：{aid}"}
+    acct_label = acct_obj.get("label") or aid
 
     if not DIAG_LOCK.acquire(blocking=False):
         busy_msg = (
@@ -4192,14 +4847,22 @@ def run_connectivity_diag(target="cpu"):
 
     ACTIVE_OP_STATE["kind"] = "diag"
     try:
-        pid, _ = get_running_process()
-        if pid or is_stopping():
-            return {"ok": False, "msg": "调度窗口正在运行或停止中，请先停止调度后再执行连通性自检"}
+        if is_stopping():
+            return {"ok": False, "msg": "系统正在停止释放中，请等待完成后再执行连通性自检"}
+        # 仅检查目标账号自身是否忙碌，不再因其他账号在跑槽位而阻塞空闲账号自检
+        if aid == account_pool.DEFAULT_ACCOUNT_ID:
+            pid, _ = get_running_process()
+            if pid:
+                return {"ok": False, "msg": "调度窗口正在运行或停止中，请先停止调度后再执行连通性自检"}
+        running_slots_for_aid = _running_slots_for_account(aid)
+        if running_slots_for_aid:
+            slots_txt = "、".join(f"机器 #{s}" for s in running_slots_for_aid)
+            return {"ok": False, "msg": f"账号「{acct_label}」正被运行中的 {slots_txt} 使用，请先停止该台或改选其他空闲账号自检"}
 
-        before = get_cloud_sessions(force=True)
+        before = get_cloud_sessions(force=True) if aid == account_pool.DEFAULT_ACCOUNT_ID else get_account_cloud_sessions(aid, force=True)
         if before.get("known") and before.get("items"):
             names = "、".join(item["name"] for item in before["items"])
-            return {"ok": False, "msg": f"检测到云端已有活跃机器（{names}），账号通道本身已在线，无需再做自检"}
+            return {"ok": False, "msg": f"检测到账号「{acct_label}」云端已有活跃机器（{names}），账号通道本身已在线，无需再做自检"}
 
         sess_name = f"diag-probe-{target}"
         backend_name, api_script = resolve_assign_backend()
@@ -4213,7 +4876,8 @@ def run_connectivity_diag(target="cpu"):
             if target != "cpu":
                 cmd += ["--gpu", target.upper()]
             run_timeout = 55
-        env = os.environ.copy()
+        env = account_pool.build_account_env(PRIVATE_DIR, aid) if aid != account_pool.DEFAULT_ACCOUNT_ID else os.environ.copy()
+        env["COLAB_ACCOUNT_ID"] = aid
         env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
         env["COLAB_CLI_REQUEST_TIMEOUT"] = "45"
 
@@ -4251,6 +4915,7 @@ def run_connectivity_diag(target="cpu"):
                     text=True,
                     capture_output=True,
                     timeout=30,
+                    env=env if aid != account_pool.DEFAULT_ACCOUNT_ID else None,
                 )
                 stop_out = ((stop_proc.stdout or "") + " " + (stop_proc.stderr or "")).strip()
                 released = (stop_proc.returncode == 0) or ("not found" in stop_out.lower())
@@ -4258,7 +4923,7 @@ def run_connectivity_diag(target="cpu"):
             except (OSError, subprocess.SubprocessError) as exc:
                 stop_note = f"释放异常（{type(exc).__name__}）"
 
-        after = get_cloud_sessions(force=True)
+        after = get_cloud_sessions(force=True) if aid == account_pool.DEFAULT_ACCOUNT_ID else get_account_cloud_sessions(aid, force=True)
         remaining_count = len(after.get("items") or []) if after.get("known") else -1
         actual_released = (released and remaining_count == 0) if attempted_stop else (remaining_count == 0)
         clean_out = re.sub(r"\s+", " ", raw_out).strip()[:400]
@@ -4281,20 +4946,22 @@ def run_connectivity_diag(target="cpu"):
             "a100": "A100 GPU（官方 API 异步分配·秒停）",
         }
         target_label = target_labels[target]
+        detected_blocker = ""
         if passed:
             diagnosis = (
-                f"通过 {backend_name} 通道，{target_label}在 {duration_s} 秒内分配成功并{stop_note or '已释放'}。"
-                "说明你的账号、授权、官方 API 通道与出口网络完全正常，可直接通过控制台全自动抢卡与部署。"
+                f"账号「{acct_label}」通过 {backend_name} 通道，{target_label}在 {duration_s} 秒内分配成功并{stop_note or '已释放'}。"
+                "说明该账号授权、工作区、官方 API 通道与出口网络完全正常，可直接通过控制台全自动抢卡与部署。"
                 + residual_warning
             )
             summary_line = (
-                f"连通性自检通过（{target.upper()}/{backend_name}，耗时 {duration_s}s，云端残留 "
+                f"连通性自检通过（账号={acct_label}，{target.upper()}/{backend_name}，耗时 {duration_s}s，云端残留 "
                 f"{remaining_count if remaining_count >= 0 else '未知'} 台）"
             )
         else:
+            detected_blocker = _classify_account_blocker_text(clean_out)
             if "no_runtimes" in clean_out.lower():
                 diagnosis = (
-                    f"{target_label}收到官方 Colab API 明确回执 NO_RUNTIMES（耗时 {duration_s}s）："
+                    f"账号「{acct_label}」{target_label}收到官方 Colab API 明确回执 NO_RUNTIMES（耗时 {duration_s}s）："
                     "说明 API 通道与账号完全正常，只是该机型当前机房暂时无空闲卡。"
                     + residual_warning
                 )
@@ -4304,11 +4971,41 @@ def run_connectivity_diag(target="cpu"):
                     "若走老 CLI 通道可能撞 30s 网关超时，请确认已启用官方 Colab API 通道。"
                     + residual_warning
                 )
+            elif detected_blocker and detected_blocker in _ACCOUNT_BLOCKER_META:
+                bmeta = _ACCOUNT_BLOCKER_META[detected_blocker]
+                diagnosis = f"账号「{acct_label}」{target_label}未通过（{bmeta['title']}）：{bmeta['detail']}（原始回执：{clean_out[:160]}）" + residual_warning
             elif any(k in clean_out.lower() for k in ("401", "403", "auth", "token", "login", "credential", "permission_denied")):
-                diagnosis = f"{target_label}鉴权或项目权限未通过，请重新执行 colab auth 或检查 GCP 项目。" + residual_warning
+                diagnosis = f"账号「{acct_label}」{target_label}鉴权或项目权限未通过，请重新执行 colab auth 或检查 GCP 项目。" + residual_warning
             else:
-                diagnosis = f"{target_label}申请未通过（耗时 {duration_s}s）：{clean_out or '无详细输出'}" + residual_warning
-            summary_line = f"连通性自检未通过（{target.upper()}/{backend_name}，耗时 {duration_s}s）：{clean_out[:180]}"
+                diagnosis = f"账号「{acct_label}」{target_label}申请未通过（耗时 {duration_s}s）：{clean_out or '无详细输出'}" + residual_warning
+            summary_line = f"连通性自检未通过（账号={acct_label}，{target.upper()}/{backend_name}，耗时 {duration_s}s）：{clean_out[:180]}"
+
+        # 同步更新目标账号的持久化准入记录（纯 CPU 通过或命中明确阻断时立即生效）
+        try:
+            prev_rd = account_pool.load_account_readiness(PRIVATE_DIR, aid)
+            now_hms = datetime.now().strftime("%H:%M:%S")
+            if passed:
+                account_pool.save_account_readiness(PRIVATE_DIR, aid, {
+                    **prev_rd,
+                    "blocker_code": "",
+                    "blocker_detail": "",
+                    "gcp_project": account_pool.get_account_project_id(PRIVATE_DIR, aid) or str(prev_rd.get("gcp_project") or ""),
+                    "api_enabled": True,
+                    "cpu_check": (
+                        {"status": "passed", "msg": f"{target_label} 实测通过（{duration_s}s）", "duration_s": duration_s, "checked_at": now_hms}
+                        if target == "cpu"
+                        else prev_rd.get("cpu_check", {"status": "passed", "msg": f"{target_label} 实测通过", "checked_at": now_hms})
+                    ),
+                })
+            elif detected_blocker:
+                account_pool.save_account_readiness(PRIVATE_DIR, aid, {
+                    **prev_rd,
+                    "blocker_code": detected_blocker,
+                    "blocker_detail": redact_secrets(diagnosis[:260]),
+                    "cpu_check": {"status": "failed", "msg": redact_secrets(diagnosis[:220]), "duration_s": duration_s, "checked_at": now_hms},
+                })
+        except Exception:
+            pass
 
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -4320,6 +5017,9 @@ def run_connectivity_diag(target="cpu"):
         return {
             "ok": True,
             "passed": passed,
+            "account_id": aid,
+            "account_label": acct_label,
+            "blocker_code": detected_blocker,
             "target": target,
             "target_label": target_label,
             "backend": backend_name,
@@ -4335,200 +5035,619 @@ def run_connectivity_diag(target="cpu"):
         DIAG_LOCK.release()
 
 
-def evaluate_preflight_gate(cfg, auth_health, usage, drive_scan, vps_tunnel, model_match, endpoint_info):
-    """智能严格前置门禁：开抢前自动校验 Colab、按需校验 Drive、校验模型显卡匹配与对话入口通道。"""
-    checks = []
-    blockers = []
+# 按机器开抢门禁：账号阻断码 → 修复入口枚举（前端据此生成就地修复按钮，见 OpenSpec per-machine-preflight design D2）
+_SLOT_GATE_AUTH_CODES = ("NO_AUTH", "AUTH_EXPIRED", "INVALID_ACCOUNT")
+_SLOT_GATE_FIX_BY_BLOCKER = {
+    "NO_AUTH": "auth",
+    "AUTH_EXPIRED": "auth",
+    "INVALID_ACCOUNT": "auth",
+    "NO_GCP_PROJECT": "gcp_project",
+    "API_NOT_ENABLED": "gcp_project",
+    "ZERO_BALANCE": "balance",
+    "BELOW_CU_FLOOR": "balance",
+    "BILLING_PENDING": "balance",
+    "WORKSPACE_BLOCKED": "admission",
+    "VERIFICATION_REQUIRED": "admission",
+    "GPU_TIER_INELIGIBLE": "admission",
+}
+SLOT_GATE_FIX_VALUES = ("", "auth", "gcp_project", "balance", "admission", "model", "drive", "drive_or_hf", "drive_space")
+SLOT_GATE_CHECK_LABELS = (
+    ("auth", "账号授权"),
+    ("admission", "账号准入"),
+    ("model", "模型与显卡"),
+    ("source", "模型来源"),
+)
 
-    # 1. Colab 授权与算力余额（必检）
-    usage_known = bool((usage or {}).get("known"))
+
+def _slot_gate_check(check_id, state, detail, fix=""):
+    label = dict(SLOT_GATE_CHECK_LABELS).get(check_id, check_id)
+    return {
+        "id": check_id,
+        "label": label,
+        "state": state if state in ("ok", "fail", "wait") else "fail",
+        "detail": redact_secrets(str(detail or "")),
+        "fix": fix if fix in SLOT_GATE_FIX_VALUES else "",
+    }
+
+
+def _synth_default_account_from_probes(auth_health, usage, cfg):
+    """未传入账号池概况时（旧调用方），按主账号探针快照合成与 get_accounts_overview 同形的最小账号视图。"""
+    usage = usage if isinstance(usage, dict) else {}
+    known = bool(usage.get("known"))
     try:
-        balance = float((usage or {}).get("balance") or 0.0)
+        bal = float(usage.get("balance")) if (known and usage.get("balance") is not None) else None
     except (TypeError, ValueError):
-        balance = 0.0
+        bal = None
     min_rem_cu = clamp_float((cfg or {}).get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+    code = ""
+    detail = ""
     if not (auth_health or {}).get("ok", True):
-        colab_ok = False
-        colab_detail = (auth_health or {}).get("msg") or "Colab 登录授权异常"
-    elif not usage_known:
-        colab_ok = False
-        colab_detail = (usage or {}).get("error") or "尚未读到 Colab 算力余额，请先点刷新检测"
-    elif balance <= 0:
-        colab_ok = False
-        colab_detail = "Colab 算力余额为 0 CU，无法申请 GPU"
-    elif min_rem_cu > 0 and balance <= min_rem_cu + 1e-6:
-        colab_ok = False
-        colab_detail = f"当前余额 {balance:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU（可在设置中调低保护线）"
+        code = "AUTH_EXPIRED"
+        detail = (auth_health or {}).get("msg") or "Colab 登录授权异常"
+    elif known and bal is not None and bal <= 0:
+        code = "ZERO_BALANCE"
+    elif known and bal is not None and min_rem_cu > 0 and bal <= min_rem_cu + 1e-6:
+        code = "BELOW_CU_FLOOR"
+    if code:
+        status = "blocked"
+    elif not known:
+        status = "unknown"
+        detail = str(usage.get("error") or "")
     else:
-        colab_ok = True
-        colab_detail = f"账号已连接，余额 {balance:.1f} CU"
-    checks.append({
-        "id": "colab",
-        "label": "Colab 账号与余额",
-        "required": True,
-        "ok": colab_ok,
-        "level": "ok" if colab_ok else "err",
-        "detail": colab_detail,
-    })
-    if not colab_ok:
-        blockers.append(f"Colab 未就绪：{colab_detail}")
+        status = "ready"
+    meta = _ACCOUNT_BLOCKER_META.get(code, {})
+    return {
+        "id": account_pool.DEFAULT_ACCOUNT_ID,
+        "label": "主账号",
+        "email": "",
+        "token_present": bool((auth_health or {}).get("ok", True)),
+        "authorized": bool((auth_health or {}).get("ok", True)),
+        "known": known,
+        "balance": bal,
+        "cloud_occupied": False,
+        "cloud_occupied_reason": "",
+        "error": "" if known else str(usage.get("error") or ""),
+        "readiness": {
+            "ready": status == "ready",
+            "status": status,
+            "blocker_code": code,
+            "blocker_title": meta.get("title", ""),
+            "blocker_detail": detail or meta.get("detail", ""),
+        },
+    }
 
-    # 2. Google Drive 云盘（智能按需必检：未配置 Drive 时纯 HF 模型自动跳过回传放行；已配 Drive 时严格校验连通与容量）
-    cfg_machines_all = (cfg or {}).get("machines") if isinstance((cfg or {}).get("machines"), list) else []
-    model_obj = (model_match or {}).get("model") or (cfg or {}).get("selectedModel") or {}
-    auto_cache = bool((cfg or {}).get("autoCacheDrive", True))
-    drive_cfgd = _is_drive_configured(drive_scan)
-    auto_skipped_drive = False
-    effective_auto_cache_pf = False
-    if cfg_machines_all:
-        need_drive = False
-        cache_assets_by_name = {}
-        for _m in cfg_machines_all:
-            if not isinstance(_m, dict) or _m.get("keepaliveOnly"):
-                continue
-            _m_mod = _m.get("selectedModel") or {}
-            _m_cache = bool(_m.get("autoCacheDrive", auto_cache))
-            _m_need, _m_eff_cache, _m_skipped = _resolve_effective_drive_requirement(_m_mod, _m_cache, drive_cfgd)
-            if _m_eff_cache:
-                effective_auto_cache_pf = True
-                for _a in (_m_mod.get("assets") or []):
-                    if isinstance(_a, dict) and _a.get("name"):
-                        cache_assets_by_name[_a["name"]] = _a
-            if _m_skipped:
-                auto_skipped_drive = True
-            if _m_need:
-                need_drive = True
-        fit_model_obj = (
-            {"assets": list(cache_assets_by_name.values())}
-            if cache_assets_by_name
-            else model_obj
+
+def evaluate_slot_gate(machine, account_obj, drive_ctx, cfg, running_slot_ids=None):
+    """纯函数：按单台机器自己绑定的账号、模型显卡与模型来源，给出 4 项就绪检查与状态（互不影响其他机器）。
+
+    machine：{slot_id, label, accountId, gpuPool, selectedModel, keepaliveOnly, autoCacheDrive,
+              account_errors?, model_errors?, model_draft?, model_ok_override?}
+    account_obj：get_accounts_overview 的单项（含 readiness），账号不存在时为 None。
+    drive_ctx：{configured, available, stale, error, files_map, quota}。
+    返回 D2 契约的 slot_gate（status ∈ running/cloud_managed/ready/pending，checks[].state ∈ ok/fail/wait）。
+    """
+    m = machine if isinstance(machine, dict) else {}
+    sid = clamp_int(m.get("slot_id"), 1, MAX_MACHINES, 1)
+    label = str(m.get("label") or f"机器 #{sid}").strip() or f"机器 #{sid}"
+    aid = account_pool.normalize_account_id(m.get("accountId"))
+    acct = account_obj if isinstance(account_obj, dict) else None
+    rd = (acct or {}).get("readiness") if isinstance((acct or {}).get("readiness"), dict) else {}
+    a_label = str((acct or {}).get("label") or aid)
+    a_email = str((acct or {}).get("email") or "")
+    min_rem_cu = clamp_float((cfg or {}).get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+    running_set = {int(x) for x in (running_slot_ids or []) if str(x).isdigit() or isinstance(x, int)}
+
+    raw_code = str(rd.get("blocker_code") or "")
+    code = "" if raw_code == "CLOUD_OCCUPIED" else raw_code
+    occupied = bool((acct or {}).get("cloud_occupied"))
+    known = bool((acct or {}).get("known"))
+    try:
+        bal = float((acct or {}).get("balance")) if (known and (acct or {}).get("balance") is not None) else None
+    except (TypeError, ValueError):
+        bal = None
+
+    # 1. 账号授权
+    acct_errs = [str(e) for e in (m.get("account_errors") or []) if e]
+    if acct is None:
+        auth_chk = _slot_gate_check("auth", "fail", f"绑定的账号「{aid}」不存在或已删除，请重新选择账号", "auth")
+    elif acct_errs:
+        auth_chk = _slot_gate_check("auth", "fail", "；".join(acct_errs), "")
+    elif code in _SLOT_GATE_AUTH_CODES:
+        meta = _ACCOUNT_BLOCKER_META.get(code, {})
+        title = rd.get("blocker_title") or meta.get("title") or "账号未授权"
+        b_detail = rd.get("blocker_detail") or meta.get("detail") or ""
+        auth_chk = _slot_gate_check("auth", "fail", f"{a_label}：{title}" + (f"（{b_detail}）" if b_detail and b_detail != title else ""), "auth")
+    elif not ((acct or {}).get("token_present") or (acct or {}).get("authorized") or known):
+        auth_chk = _slot_gate_check("auth", "fail", f"{a_label} 尚未完成 Colab 网页授权登录", "auth")
+    else:
+        auth_chk = _slot_gate_check("auth", "ok", f"{a_label} 已授权" + (f"（{a_email}）" if a_email else ""))
+
+    # 2. 账号准入（授权未通过时无法判断）
+    if auth_chk["state"] != "ok":
+        adm_chk = _slot_gate_check("admission", "wait", "需先完成账号授权")
+    elif code == "ZERO_BALANCE":
+        adm_chk = _slot_gate_check("admission", "fail", f"{a_label} Colab 算力余额为 0 CU，无法申请 GPU", "balance")
+    elif code == "BELOW_CU_FLOOR":
+        bal_txt = f"{bal:.2f}" if bal is not None else "?"
+        adm_chk = _slot_gate_check(
+            "admission", "fail",
+            f"{a_label} 当前余额 {bal_txt} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU（可在设置中调低保护线）",
+            "balance",
+        )
+    elif code:
+        meta = _ACCOUNT_BLOCKER_META.get(code, {})
+        title = rd.get("blocker_title") or meta.get("title") or "未通过准入检查"
+        b_detail = rd.get("blocker_detail") or meta.get("detail") or ""
+        adm_chk = _slot_gate_check(
+            "admission", "fail",
+            f"{a_label}：{title}" + (f"（{b_detail}）" if b_detail and b_detail != title else ""),
+            _SLOT_GATE_FIX_BY_BLOCKER.get(code, "admission"),
+        )
+    elif rd.get("status") == "checking":
+        adm_chk = _slot_gate_check("admission", "fail", f"{a_label} 正在自动检测准入（GCP 工作区与纯 CPU 实测），请稍候", "")
+    elif not known or bal is None:
+        err_txt = str((acct or {}).get("error") or rd.get("blocker_detail") or "").strip()
+        adm_chk = _slot_gate_check(
+            "admission", "fail",
+            f"尚未读到 {a_label} 的 Colab 算力余额" + (f"（{err_txt}）" if err_txt else "") + "，请先刷新检测",
+            "admission",
+        )
+    elif bal <= 0:
+        adm_chk = _slot_gate_check("admission", "fail", f"{a_label} Colab 算力余额为 0 CU，无法申请 GPU", "balance")
+    elif min_rem_cu > 0 and bal <= min_rem_cu + 1e-6:
+        adm_chk = _slot_gate_check(
+            "admission", "fail",
+            f"{a_label} 当前余额 {bal:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU（可在设置中调低保护线）",
+            "balance",
         )
     else:
-        need_drive, effective_auto_cache_pf, auto_skipped_drive = _resolve_effective_drive_requirement(
-            model_obj, auto_cache, drive_cfgd
-        )
-        fit_model_obj = model_obj
+        floor_txt = f" · 保护线 {min_rem_cu:.1f} CU" if min_rem_cu > 0 else ""
+        adm_chk = _slot_gate_check("admission", "ok", f"余额 {bal:.1f} CU{floor_txt}")
 
-    drive_avail = bool((drive_scan or {}).get("available"))
-    drive_stale = bool((drive_scan or {}).get("stale"))
-    drive_err = str((drive_scan or {}).get("error") or "").strip()
+    # 3. 模型与显卡
+    pool = [g for g in (m.get("gpuPool") or []) if g]
+    ka_only = bool(m.get("keepaliveOnly"))
+    sel_model = m.get("selectedModel") if isinstance(m.get("selectedModel"), dict) else None
+    has_model = bool(sel_model and (sel_model.get("id") or sel_model.get("file") or sel_model.get("name") or sel_model.get("assets")))
+    model_errs = [str(e) for e in (m.get("model_errors") or []) if e]
+    if not pool:
+        model_chk = _slot_gate_check("model", "fail", "尚未选择显卡池", "model")
+    elif not ka_only and not has_model:
+        model_chk = _slot_gate_check("model", "fail", "尚未选择模型（或开启「仅保活」）", "model")
+    elif model_errs and not ka_only:
+        model_chk = _slot_gate_check("model", "fail", "；".join(model_errs), "model")
+    else:
+        pool_txt = "/".join(str(g).upper() for g in pool)
+        target_txt = "仅保活（不部署模型）" if ka_only else str((sel_model or {}).get("name") or (sel_model or {}).get("id") or "已选模型")
+        model_chk = _slot_gate_check("model", "ok", f"{pool_txt} → {target_txt}")
+
+    # 4. 模型来源（只阻断真正依赖云盘的机器）
+    dctx = drive_ctx if isinstance(drive_ctx, dict) else {}
+    needs_drive = False
+    if model_chk["state"] != "ok":
+        source_chk = _slot_gate_check("source", "wait", "需先选择模型与显卡")
+    elif ka_only:
+        source_chk = _slot_gate_check("source", "ok", "仅保活，无需模型来源")
+    else:
+        need_drive, eff_cache, auto_skipped = _resolve_effective_drive_requirement(
+            sel_model or {}, bool(m.get("autoCacheDrive", True)), bool(dctx.get("configured"))
+        )
+        needs_drive = bool(need_drive)
+        d_avail = bool(dctx.get("available"))
+        d_stale = bool(dctx.get("stale"))
+        d_err = str(dctx.get("error") or "").strip()
+        has_repo = bool(str((sel_model or {}).get("repo") or "").strip()) or str((sel_model or {}).get("source") or "").lower() == "hf"
+        if not need_drive:
+            source_chk = _slot_gate_check(
+                "source", "ok",
+                "HF 直下（未配置云盘，自动跳过回传）" if auto_skipped else "HF 直下，无需云盘",
+            )
+        elif d_avail and not d_stale:
+            fit = model_catalog.evaluate_drive_storage_fit(
+                sel_model or {}, dctx.get("files_map") or {}, dctx.get("quota") or {"known": False}, auto_cache_drive=bool(eff_cache)
+            )
+            if fit.get("needed") and not fit.get("sufficient"):
+                source_chk = _slot_gate_check("source", "fail", fit.get("reason") or "云盘剩余空间不足", "drive_space")
+            else:
+                source_chk = _slot_gate_check("source", "ok", "云盘已连接" + ("，将顺手回传一份" if eff_cache else ""))
+        elif d_avail and d_stale:
+            source_chk = _slot_gate_check(
+                "source", "fail",
+                f"云盘实时扫描失败（暂用快照：{d_err or '限流/超时'}），请刷新云盘" + ("，或关闭回传改用 HF 直下" if has_repo else ""),
+                "drive_or_hf" if has_repo else "drive",
+            )
+        else:
+            source_chk = _slot_gate_check(
+                "source", "fail",
+                f"该模型需要云盘，但云盘未连接（{d_err or '未配置'}）" + ("；可连接云盘，或关闭回传改用 HF 直下" if has_repo else "；请先连接云盘"),
+                "drive_or_hf" if has_repo else "drive",
+            )
+
+    checks = [auth_chk, adm_chk, model_chk, source_chk]
+    has_fail = any(c["state"] == "fail" for c in checks)
+    if sid in running_set:
+        status = "running"
+    elif occupied:
+        status = "cloud_managed"
+    elif not has_fail:
+        status = "ready"
+    else:
+        status = "pending"
+
+    if status == "cloud_managed":
+        occ_reason = str((acct or {}).get("cloud_occupied_reason") or "").strip()
+        first_blocker = f"云端管理中：{a_label} 云端已有实例" + (f"（{occ_reason}）" if occ_reason else "") + "，受 1 账号 1 机限制无法新开"
+    elif status == "pending":
+        first_blocker = next(c["detail"] for c in checks if c["state"] == "fail")
+    else:
+        first_blocker = ""
+
+    account_ok = auth_chk["state"] == "ok" and adm_chk["state"] == "ok" and not occupied
+    if account_ok:
+        account_reason = f"{a_label} 已就绪 ({bal or 0:.1f} CU)"
+    elif occupied and auth_chk["state"] == "ok" and adm_chk["state"] == "ok":
+        account_reason = f"{label}（{a_label}）云端已有运行中实例"
+    else:
+        bad = auth_chk if auth_chk["state"] != "ok" else adm_chk
+        account_reason = f"{label}：{bad['detail']}"
+    if account_ok:
+        blocker_code = ""
+    elif raw_code:
+        blocker_code = raw_code
+    elif occupied:
+        blocker_code = "CLOUD_OCCUPIED"
+    else:
+        blocker_code = ""
+
+    return {
+        "slot_id": sid,
+        "label": label,
+        "account_id": aid,
+        "account_label": a_label,
+        "account_email": a_email,
+        "status": status,
+        "ready": status == "ready",
+        "account_ok": account_ok,
+        "account_reason": redact_secrets(account_reason),
+        "blocker_code": blocker_code,
+        "model_ok": model_chk["state"] == "ok",
+        "needs_drive": needs_drive,
+        "first_blocker": redact_secrets(first_blocker),
+        "checks": checks,
+    }
+
+
+def _build_gate_machines(cfg, model_match, drive_files_map, slot_model_errors=None):
+    """组装门禁要逐台评估的机器列表：多机/多账号按 machines 逐台；旧单机配置合成 1 台绑定主账号的机器。"""
+    cfg = cfg or {}
+    cfg_machines = cfg.get("machines") if isinstance(cfg.get("machines"), list) else []
+    extra_model_errs_map = slot_model_errors if isinstance(slot_model_errors, dict) else {}
+    if _uses_multi_account_or_hetero(cfg_machines):
+        _, _, norm_ms = evaluate_machines_config(
+            cfg_machines, drive_files_map, strict=False, verify_remote_hf=False, allow_incomplete_draft=True
+        )
+        known_ids = {a["id"] for a in account_pool.list_accounts(PRIVATE_DIR)}
+        used = {}
+        out = []
+        for idx, nm in enumerate(norm_ms, start=1):
+            raw_m = cfg_machines[idx - 1] if idx - 1 < len(cfg_machines) and isinstance(cfg_machines[idx - 1], dict) else {}
+            sid = nm.get("slot_id") or idx
+            aid = nm.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID
+            acct_errs = []
+            if aid in known_ids:
+                if aid in used:
+                    acct_errs.append(f"与机器 #{used[aid]} 重复绑定同一账号，请换绑")
+                else:
+                    used[aid] = sid
+            match = nm.get("match") if isinstance(nm.get("match"), dict) else {}
+            sel = nm.get("selectedModel") if isinstance(nm.get("selectedModel"), dict) else None
+            if sel is None and isinstance(raw_m.get("selectedModel"), dict) and not nm.get("keepaliveOnly"):
+                sel = raw_m.get("selectedModel")
+            base_m_errs = [] if match.get("valid", True) else list(match.get("errors") or ["模型与所选显卡不兼容"])
+            injected_m_errs = [str(e) for e in (extra_model_errs_map.get(sid) or []) if e]
+            out.append({
+                "slot_id": sid,
+                "label": nm.get("label"),
+                "accountId": aid,
+                "gpuPool": list(nm.get("gpuPool") or []),
+                "selectedModel": sel,
+                "keepaliveOnly": bool(nm.get("keepaliveOnly")),
+                "autoCacheDrive": bool(nm.get("autoCacheDrive", True)),
+                "account_errors": acct_errs,
+                "model_errors": injected_m_errs or base_m_errs,
+            })
+        return out, False
+
+    # 旧单机配置：合成 1 台编号为 1、绑定主账号的机器，模型显卡沿用调用方给出的匹配结果
+    first = cfg_machines[0] if cfg_machines and isinstance(cfg_machines[0], dict) else {}
+    mm = model_match if isinstance(model_match, dict) else {}
+    pool = list(mm.get("gpu_pool") or [])
+    match_model = mm.get("model") if isinstance(mm.get("model"), dict) else None
+    src_model = (
+        match_model
+        or (first.get("selectedModel") if isinstance(first.get("selectedModel"), dict) else None)
+        or (cfg.get("selectedModel") if isinstance(cfg.get("selectedModel"), dict) else None)
+    )
+    model_errs = []
+    if mm.get("unselected") or not (match_model or src_model):
+        src_model = None
+    elif not mm.get("valid") or not pool:
+        model_errs = list(mm.get("errors") or ["模型与所选显卡不兼容"])
+    return [{
+        "slot_id": 1,
+        "label": str(first.get("label") or "机器 #1"),
+        "accountId": account_pool.DEFAULT_ACCOUNT_ID,
+        "gpuPool": pool or list(first.get("gpuPool") or cfg.get("gpuPool") or []),
+        "selectedModel": src_model,
+        "keepaliveOnly": False,
+        "autoCacheDrive": bool(first.get("autoCacheDrive", cfg.get("autoCacheDrive", True))) if first else bool(cfg.get("autoCacheDrive", True)),
+        "account_errors": [],
+        "model_errors": model_errs,
+    }], True
+
+
+def _exclude_legacy_managed_occupation(accounts_overview, cfg, usage_snap, cloud_snap):
+    """save_and_restart 且存在自家 legacy pid 时，仅排除主账号自家受控实例造成的占用；若存在外部孤儿机绝不排除。"""
+    if not isinstance(accounts_overview, list):
+        return accounts_overview
+    out = []
+    for item in accounts_overview:
+        if (
+            isinstance(item, dict)
+            and str(item.get("id") or "").lower() == account_pool.DEFAULT_ACCOUNT_ID
+            and item.get("cloud_occupied")
+            and not item.get("has_orphan")
+        ):
+            cloned = dict(item)
+            cloned["cloud_occupied"] = False
+            cloned["cloud_occupied_reason"] = ""
+            cloned["readiness"] = build_account_readiness(
+                account_pool.DEFAULT_ACCOUNT_ID,
+                usage_snap,
+                cloud_snap,
+                bool(item.get("token_present")),
+                cfg=cfg,
+                cloud_occupied=False,
+                occ_reason="",
+            )
+            out.append(cloned)
+        else:
+            out.append(item)
+    return out
+
+
+def evaluate_preflight_gate(
+    cfg, auth_health, usage, drive_scan, vps_tunnel, model_match, endpoint_info,
+    accounts_overview=None, running_slot_ids=None, slot_model_errors=None,
+):
+    """按机器开抢门禁：逐台独立判定（账号授权/准入/模型显卡/模型来源），只有共享资源（访问通道）失败才全局阻断。
+
+    `ready` = 无全局阻断且至少 1 台机器可开抢；保留 summary/blockers/checks/slot_gates/accounts_summary 旧字段。
+    """
+    cfg = cfg or {}
+    acct_list = list(accounts_overview) if isinstance(accounts_overview, list) and accounts_overview else []
+    acct_map = {str(a.get("id") or "").lower(): a for a in acct_list if isinstance(a, dict) and a.get("id")}
+    overview_given = bool(acct_map)
+    if not overview_given:
+        acct_map = {account_pool.DEFAULT_ACCOUNT_ID: _synth_default_account_from_probes(auth_health, usage, cfg)}
+    min_rem_cu = clamp_float(cfg.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+
+    if running_slot_ids is None:
+        try:
+            running_slot_ids = sorted(list_active_slot_workers().keys())
+        except Exception:
+            running_slot_ids = []
+    running_ids = sorted({int(x) for x in running_slot_ids if str(x).isdigit() or isinstance(x, int)})
+
+    # 共享云盘上下文（各机器按自身需求取用）
     drive_quota = (drive_scan or {}).get("quota") or {"known": False}
     drive_files_map = {f["name"]: f for f in ((drive_scan or {}).get("files") or []) if isinstance(f, dict) and f.get("name")}
-    storage_fit = model_catalog.evaluate_drive_storage_fit(
-        fit_model_obj, drive_files_map, drive_quota, auto_cache_drive=effective_auto_cache_pf
+    drive_ctx = {
+        "configured": _is_drive_configured(drive_scan),
+        "available": bool((drive_scan or {}).get("available")),
+        "stale": bool((drive_scan or {}).get("stale")),
+        "error": str((drive_scan or {}).get("error") or "").strip(),
+        "files_map": drive_files_map,
+        "quota": drive_quota,
+    }
+
+    gate_machines, is_legacy = _build_gate_machines(
+        cfg, model_match, drive_files_map, slot_model_errors=slot_model_errors
     )
+    slot_gates = []
+    for gm in gate_machines:
+        aid = account_pool.normalize_account_id(gm.get("accountId"))
+        acct_obj = acct_map.get(aid)
+        if acct_obj is None and not overview_given and aid != account_pool.DEFAULT_ACCOUNT_ID:
+            # 旧调用方未传账号池概况：非默认账号状态未知，保守视为未授权（真实入口均已统一传入概况）
+            acct_obj = {"id": aid, "label": aid, "known": False, "token_present": False, "readiness": {"status": "unknown", "blocker_code": "NO_AUTH", "blocker_title": "账号状态未同步", "blocker_detail": "请刷新账号池检测"}}
+        slot_gates.append(evaluate_slot_gate(gm, acct_obj, drive_ctx, cfg, running_ids))
 
-    if not need_drive:
-        drive_ok = True
-        drive_level = "ok" if (drive_avail and not drive_stale) else "skip"
-        drive_detail = (
-            f"云盘在线（剩 {drive_quota.get('free_text')}，当前纯 HF 模式可选）"
-            if (drive_avail and not drive_stale and drive_quota.get("known"))
-            else (
-                "云盘在线（可选）"
-                if (drive_avail and not drive_stale)
-                else (
-                    "未配置云盘，纯 HF 模型将自动跳过云盘回传并直接放行"
-                    if auto_skipped_drive
-                    else "纯 HF 模型且已关闭云盘回传，免云盘放行"
-                )
-            )
-        )
-    elif drive_avail and not drive_stale:
-        if storage_fit["needed"] and not storage_fit["sufficient"]:
-            drive_ok = False
-            drive_level = "err"
-            drive_detail = storage_fit["reason"]
-        else:
-            drive_ok = True
-            drive_level = "ok"
-            w_cnt = sum(1 for f in ((drive_scan or {}).get("files") or []) if f.get("kind") == "weight")
-            free_suffix = f" · 剩 {drive_quota.get('free_text')}" if drive_quota.get("known") else ""
-            drive_detail = f"云盘实时已连接（{w_cnt} 个权重{free_suffix}）"
-    elif drive_avail and drive_stale:
-        drive_ok = False
-        drive_level = "warn"
-        drive_detail = f"云盘实时扫描失败（暂用快照：{drive_err or '限流/超时'}），请先点击 Drive 卡片刷新，或改选 HF 模型并关闭自动回传"
-    else:
-        drive_ok = False
-        drive_level = "err"
-        drive_detail = f"云盘未连接（{drive_err or '缺少 rclone.conf'}），请先修复云盘或切换 HF 模型并关闭自动回传"
+    counts = {"running": 0, "ready": 0, "pending": 0, "cloud_managed": 0, "total": len(slot_gates)}
+    for g in slot_gates:
+        counts[g["status"]] = counts.get(g["status"], 0) + 1
+    ready_slot_ids = [g["slot_id"] for g in slot_gates if g["status"] == "ready"]
+    drive_dependents = [g["slot_id"] for g in slot_gates if g.get("needs_drive")]
 
-    checks.append({
-        "id": "drive",
-        "label": "Google Drive 云盘",
-        "required": need_drive,
-        "ok": drive_ok,
-        "level": drive_level,
-        "detail": drive_detail,
-    })
-    if not drive_ok:
-        blockers.append(f"云盘未通过：{drive_detail}")
-
-    # 3. 模型与显卡严格匹配（必检；若配置了多台异构机器或非默认账号则逐台校验）
-    cfg_machines = (cfg or {}).get("machines") if isinstance((cfg or {}).get("machines"), list) else []
-    if _uses_multi_account_or_hetero(cfg_machines):
-        m_ok, m_errs, _ = evaluate_machines_config(cfg_machines, drive_files_map, strict=False, verify_remote_hf=False)
-        match_ok = m_ok
-        if match_ok:
-            match_detail = f"已就绪 {len(cfg_machines)} 台异构机器任务（统一网关按 model 自动路由）"
-        else:
-            match_detail = "；".join(m_errs)
-    else:
-        match_valid = bool((model_match or {}).get("valid"))
-        pool = (model_match or {}).get("gpu_pool") or []
-        match_ok = match_valid and len(pool) > 0
-        if match_ok:
-            match_detail = f"已匹配 {len(pool)} 张兼容显卡（严格不降级）"
-        else:
-            errs = (model_match or {}).get("errors") or ["模型与所选显卡不兼容"]
-            match_detail = "；".join(errs)
-    checks.append({
-        "id": "model_gpu",
-        "label": "模型与显卡匹配",
-        "required": True,
-        "ok": match_ok,
-        "level": "ok" if match_ok else "err",
-        "detail": match_detail,
-    })
-    if not match_ok:
-        blockers.append(f"模型/显卡未通过：{match_detail}")
-
-    # 4. 对话入口通道（VPS 公网模式检 7000 端口；无 VPS 本机转发模式自动放行）
+    # 共享资源：本地服务（能响应即在线）、访问通道（仅 VPS 公网模式需检测）、云盘（只影响依赖它的机器）
     access_mode = (endpoint_info or {}).get("access_mode") or "local_forward"
     if access_mode == "vps_frp":
         vps_ok = bool((vps_tunnel or {}).get("known") and (vps_tunnel or {}).get("ok"))
         if vps_ok:
             lat = (vps_tunnel or {}).get("latency_ms")
-            access_detail = f"VPS 隧道通畅（7000 · {lat}ms → {endpoint_info.get('base_url')}）"
+            access_detail = f"VPS 隧道通畅（7000 · {lat}ms → {(endpoint_info or {}).get('base_url')}）"
         else:
             access_detail = (vps_tunnel or {}).get("error") or "VPS 7000 穿透端口不可达，请检查 VPS 或移除 VPS 配置改走本机直连"
     else:
         vps_ok = True
-        access_detail = f"免 VPS 本机转发模式就绪（{endpoint_info.get('base_url')}/v1）"
-    checks.append({
-        "id": "access",
-        "label": "对话入口通道",
-        "required": True,
-        "ok": vps_ok,
-        "level": "ok" if vps_ok else "err",
-        "detail": access_detail,
-    })
-    if not vps_ok:
-        blockers.append(f"通道未通：{access_detail}")
+        access_detail = f"免 VPS 本机转发模式就绪（{(endpoint_info or {}).get('base_url')}/v1）"
+    access_detail = redact_secrets(access_detail)
 
-    ready = all(c["ok"] for c in checks if c["required"])
-    summary = "全部前置自检通过，可立即开始抢卡" if ready else blockers[0]
+    drive_live = drive_ctx["available"] and not drive_ctx["stale"]
+    if drive_live:
+        drive_state = "ok"
+        w_cnt = sum(1 for f in ((drive_scan or {}).get("files") or []) if isinstance(f, dict) and f.get("kind") == "weight")
+        free_suffix = f" · 剩 {drive_quota.get('free_text')}" if drive_quota.get("known") else ""
+        drive_shared_detail = f"云盘已连接（{w_cnt} 个权重{free_suffix}）"
+    elif drive_dependents:
+        drive_state = "warn"
+        drive_shared_detail = (
+            f"云盘实时扫描失败（{drive_ctx['error'] or '限流/超时'}）" if drive_ctx["available"] else f"云盘未连接（{drive_ctx['error'] or '未配置'}）"
+        ) + f"，影响机器 #{'、#'.join(str(x) for x in drive_dependents)}"
+    else:
+        drive_state = "idle"
+        drive_shared_detail = "未连接（当前没有机器依赖云盘）" if not drive_ctx["available"] else "云盘扫描暂不可用（当前没有机器依赖云盘）"
+    drive_shared_detail = redact_secrets(drive_shared_detail)
+
+    shared = {
+        "service": {"state": "ok", "detail": "本地控制台服务在线"},
+        "access": {"state": "ok" if vps_ok else "err", "mode": access_mode, "detail": access_detail},
+        "drive": {"state": drive_state, "detail": drive_shared_detail, "dependents": drive_dependents},
+    }
+    global_blockers = [] if vps_ok else [redact_secrets(f"通道未通：{access_detail}")]
+    global_blocked = bool(global_blockers)
+    ready = (not global_blocked) and bool(ready_slot_ids)
+
+    # 旧结构 checks（colab / drive / model_gpu / access）继续输出，供旧调用方展示
+    accounts_summary = {
+        "total": len(acct_list) or 1,
+        "ready": 0,
+        "blocked": 0,
+        "occupied": 0,
+        "total_balance": 0.0,
+        "bound_ready": sum(1 for g in slot_gates if g["account_ok"]),
+        "bound_total": len(slot_gates),
+    }
+    for a in acct_list:
+        rd = a.get("readiness") if isinstance(a.get("readiness"), dict) else {}
+        st_a = rd.get("status") or ("ready" if (a.get("known") and float(a.get("balance") or 0) > 0) else "blocked")
+        if st_a in ("ready", "occupied", "blocked"):
+            accounts_summary[st_a] += 1
+        if a.get("known") and a.get("balance") is not None:
+            try:
+                accounts_summary["total_balance"] = round(accounts_summary["total_balance"] + float(a["balance"]), 2)
+            except (TypeError, ValueError):
+                pass
+
+    acct_bad = [g for g in slot_gates if not g["account_ok"]]
+    colab_ok = accounts_summary["bound_ready"] > 0
+    if is_legacy:
+        g1 = slot_gates[0]
+        if colab_ok:
+            bal_v = (acct_map.get(account_pool.DEFAULT_ACCOUNT_ID) or {}).get("balance")
+            colab_detail = f"账号已连接，余额 {float(bal_v or 0):.1f} CU"
+        else:
+            bad_c = next((c for c in g1["checks"][:2] if c["state"] == "fail"), None)
+            colab_detail = bad_c["detail"] if bad_c else g1["account_reason"]
+    elif colab_ok and not acct_bad:
+        colab_detail = f"已绑 {len(slot_gates)}/{len(slot_gates)} 个账号全部就绪（池内总余额 {accounts_summary['total_balance']:.1f} CU）"
+    elif colab_ok:
+        colab_detail = f"已绑 {accounts_summary['bound_ready']}/{len(slot_gates)} 个账号就绪（待处理：{'；'.join(g['account_reason'] for g in acct_bad[:2])}）"
+    else:
+        colab_detail = "；".join(g["account_reason"] for g in acct_bad[:2]) or "当前绑定账号均未就绪，请在账号池完成授权/充值/工作区配置"
+
+    dep_src = [next(c for c in g["checks"] if c["id"] == "source") for g in slot_gates if g.get("needs_drive")]
+    dep_fail = [c for c in dep_src if c["state"] == "fail"]
+    if not drive_dependents:
+        drive_ok, drive_level = True, ("ok" if drive_live else "skip")
+        drive_detail = drive_shared_detail if drive_live else "当前没有机器依赖云盘（纯 HF 直下或未开启回传），免云盘放行"
+    elif dep_fail:
+        drive_ok = False
+        drive_level = "warn" if (drive_ctx["available"] and drive_ctx["stale"]) else "err"
+        drive_detail = dep_fail[0]["detail"]
+    else:
+        drive_ok, drive_level, drive_detail = True, "ok", drive_shared_detail
+
+    model_ok_gates = [g for g in slot_gates if g["model_ok"]]
+    if model_ok_gates and len(model_ok_gates) == len(slot_gates):
+        match_detail = (
+            f"已就绪 {len(slot_gates)} 台机器任务（统一网关按 model 自动路由）" if not is_legacy
+            else f"已匹配 {len(gate_machines[0].get('gpuPool') or [])} 张兼容显卡（严格不降级）"
+        )
+    elif model_ok_gates:
+        match_detail = f"{len(model_ok_gates)}/{len(slot_gates)} 台模型与显卡就绪（其余机器待选模型，不影响就绪机器开抢）"
+    else:
+        bad_m = next((c for g in slot_gates for c in g["checks"] if c["id"] == "model" and c["state"] == "fail"), None)
+        match_detail = bad_m["detail"] if bad_m else "请至少为 1 台机器选定兼容模型与显卡（或开启仅保活）"
+
+    checks = [
+        {"id": "colab", "label": "Colab 账号与余额" if is_legacy else "Colab 账号池", "required": True, "ok": colab_ok, "level": "ok" if colab_ok else "err", "detail": redact_secrets(colab_detail)},
+        {"id": "drive", "label": "Google Drive 云盘", "required": bool(drive_dependents), "ok": drive_ok, "level": drive_level, "detail": redact_secrets(drive_detail)},
+        {"id": "model_gpu", "label": "模型与显卡匹配", "required": True, "ok": bool(model_ok_gates), "level": "ok" if model_ok_gates else "err", "detail": redact_secrets(match_detail)},
+        {"id": "access", "label": "对话入口通道", "required": True, "ok": vps_ok, "level": "ok" if vps_ok else "err", "detail": redact_secrets(access_detail)},
+    ]
+
+    parts = [f"{counts['ready']} 台可开抢"]
+    if counts["pending"]:
+        parts.append(f"{counts['pending']} 台待处理")
+    if counts["cloud_managed"]:
+        parts.append(f"{counts['cloud_managed']} 台云端管理中")
+    if counts["running"]:
+        parts.append(f"{counts['running']} 台运行中")
+    if global_blocked:
+        summary = global_blockers[0]
+    elif ready:
+        summary = " · ".join(parts)
+    else:
+        first_pending = next((g for g in slot_gates if g["status"] == "pending"), None)
+        first_other = next((g for g in slot_gates if g["status"] in ("cloud_managed", "running")), None)
+        if first_pending:
+            summary = f"暂无可开抢机器：{first_pending['label']}：{first_pending['first_blocker']}"
+        elif first_other:
+            summary = f"暂无可开抢机器：{first_other['label']}" + (f"：{first_other['first_blocker']}" if first_other["first_blocker"] else " 运行中")
+        else:
+            summary = "暂无可开抢机器，请先添加并配置机器"
+
     return {
         "ready": ready,
-        "summary": summary,
-        "blockers": blockers,
+        "summary": redact_secrets(summary),
+        "blockers": list(global_blockers),
         "checks": checks,
+        "slot_gates": slot_gates,
+        "accounts_summary": accounts_summary,
+        "counts": counts,
+        "ready_slot_ids": ready_slot_ids,
+        "global_blocked": global_blocked,
+        "global_blockers": list(global_blockers),
+        "shared": shared,
     }
 
 
-def run_inference_selftest():
-    """在后端使用本机凭据执行真实 /v1/models 与极短对话验收（自动适配 VPS 公网与本机转发）。"""
+def _slot_skip_reason(gate):
+    st = (gate or {}).get("status")
+    if st == "running":
+        return "已在运行中"
+    if st == "cloud_managed":
+        return (gate or {}).get("first_blocker") or "云端管理中"
+    return (gate or {}).get("first_blocker") or "未就绪"
+
+
+def launch_ready_slots(cfg, preflight, request_host=""):
+    """批量开抢：只对门禁判定为 ready 的机器调用 start_independent_slot（逐台实时校验兜底），其余记入 skipped。"""
+    started, skipped, codes = [], [], []
+    ready_ids = set((preflight or {}).get("ready_slot_ids") or [])
+    for g in (preflight or {}).get("slot_gates") or []:
+        sid = g.get("slot_id")
+        lbl = g.get("label") or f"机器 #{sid}"
+        if sid not in ready_ids:
+            skipped.append({"slot_id": sid, "label": lbl, "status": g.get("status") or "pending", "reason": _slot_skip_reason(g)})
+            continue
+        ok_m, msg_m, code_m = start_independent_slot(sid, cfg, request_host=request_host)
+        if ok_m:
+            started.append(sid)
+        else:
+            codes.append(int(code_m or 400))
+            skipped.append({"slot_id": sid, "label": lbl, "status": "start_failed", "reason": redact_secrets(str(msg_m or "启动失败"))})
+    fail_status = 409 if (codes and all(c == 409 for c in codes)) else 400
+    return started, skipped, fail_status
+
+
+def format_skipped_text(skipped):
+    return redact_secrets("；".join(f"{s.get('label')}：{s.get('reason')}" for s in (skipped or [])))
+
+
+def run_inference_selftest(requested_model=""):
+    """在后端使用本机凭据执行真实 /v1/models 与极短对话验收（支持多机指定模型，自动适配 VPS 公网与本机转发）。"""
     kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
     ep = resolve_endpoint_info()
     base_url = ep["base_url"]
@@ -4536,7 +5655,8 @@ def run_inference_selftest():
     active_plan = load_active_deploy_plan()
     cfg = load_config()
     model_id = (
-        ((active_plan or {}).get("selectedModel") or {}).get("model_id")
+        str(requested_model or "").strip()
+        or ((active_plan or {}).get("selectedModel") or {}).get("model_id")
         or (cfg.get("selectedModel") or {}).get("model_id")
         or kv.get("MODEL_ID")
         or ""
@@ -4787,7 +5907,7 @@ def _append_window_log(msg):
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         wf = LOG_DIR / "daily-window.log"
         with open(wf, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {redact_secrets(msg)}\n")
         rotate_log_if_needed(wf)
     except OSError:
         pass
@@ -4833,9 +5953,14 @@ def maybe_trigger_auto_start(now_dt=None):
             AUTO_START_STATE["last_triggered"] = trigger_key
             return {"status": "already_triggered", "key": trigger_key}
 
+        cfg_ms_auto = cfg.get("machines") if isinstance(cfg.get("machines"), list) else []
+        multi_auto = _uses_multi_account_or_hetero(cfg_ms_auto)
         pid, _ = get_running_process()
+        active_slots_auto = list_active_slot_workers()
         ext = get_external_runtime()
-        if pid or list_active_slot_workers() or is_stopping() or (ext.get("available") and ext.get("active")):
+        # 旧单机传统调度窗口在跑、正在停止、宿主机在跑、或旧单机模式下已有独立槽位在跑时整体略过；
+        # 多机模式下允许跳过已运行槽位、继续启动其余就绪机器（与手动开抢规则一致）。
+        if pid or is_stopping() or (ext.get("available") and ext.get("active")) or (not multi_auto and active_slots_auto):
             PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
             marker_path.write_text(trigger_key + "\n", encoding="utf-8")
             AUTO_START_STATE["last_triggered"] = trigger_key
@@ -4850,7 +5975,8 @@ def maybe_trigger_auto_start(now_dt=None):
         try:
             probes = fetch_status_probes()
             cloud = probes["cloud"]
-            if cloud.get("known") and cloud.get("items"):
+            # 旧单机配置沿用「主账号云端已有机器则整体略过」；多机/多账号按机器判定（运行中/云端管理中单独跳过）
+            if not multi_auto and cloud.get("known") and cloud.get("items"):
                 PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
                 marker_path.write_text(trigger_key + "\n", encoding="utf-8")
                 AUTO_START_STATE["last_triggered"] = trigger_key
@@ -4865,23 +5991,65 @@ def maybe_trigger_auto_start(now_dt=None):
             )
             auth_health = get_auth_health(cloud, probes["usage"])
             endpoint_info = resolve_endpoint_info()
+            accounts_overview_auto = get_accounts_overview(
+                cfg, force=False, default_usage=probes["usage"], default_cloud=cloud
+            )
+            running_ids_auto = sorted(list_active_slot_workers().keys())
             preflight = evaluate_preflight_gate(
-                cfg, auth_health, probes["usage"], drive_scan, probes["vps_tunnel"], model_match, endpoint_info
+                cfg, auth_health, probes["usage"], drive_scan, probes["vps_tunnel"], model_match, endpoint_info,
+                accounts_overview=accounts_overview_auto,
+                running_slot_ids=running_ids_auto,
             )
             PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
             marker_path.write_text(trigger_key + "\n", encoding="utf-8")
             AUTO_START_STATE["last_triggered"] = trigger_key
 
             if not preflight.get("ready"):
-                reason = "；".join(preflight.get("blockers") or ["前置检测未通过"])
+                gates_auto = preflight.get("slot_gates") or []
+                if not preflight.get("global_blocked") and gates_auto and all(g.get("status") == "running" for g in gates_auto):
+                    msg_busy = redact_secrets(f"定时启动 {trigger_key} 已略过（全部机器已在运行中）")
+                    AUTO_START_STATE["last_status"] = "skipped_busy"
+                    AUTO_START_STATE["last_msg"] = msg_busy
+                    _append_window_log(msg_busy)
+                    return {"status": "skipped_busy", "key": trigger_key, "msg": msg_busy}
+                not_ready = [
+                    {"label": g.get("label"), "reason": _slot_skip_reason(g)}
+                    for g in gates_auto if g.get("status") != "ready"
+                ]
+                reason = "；".join(preflight.get("blockers") or []) or preflight.get("summary") or "前置检测未通过"
+                if not preflight.get("global_blocked") and not_ready:
+                    reason = f"暂无可开抢机器（{format_skipped_text(not_ready)}）"
+                reason = redact_secrets(reason)
                 AUTO_START_STATE["last_status"] = "blocked"
-                AUTO_START_STATE["last_msg"] = f"定时启动 {trigger_key} 未通过前置门禁：{reason}"
+                AUTO_START_STATE["last_msg"] = redact_secrets(f"定时启动 {trigger_key} 未通过前置门禁：{reason}")
                 _append_window_log(AUTO_START_STATE["last_msg"])
                 return {"status": "blocked", "msg": reason}
 
+            if multi_auto:
+                started_a, skipped_a, _ = launch_ready_slots(cfg, preflight)
+                ok_a = bool(started_a)
+                msg_a = (
+                    f"已启动 {len(started_a)} 台机器（#{'、#'.join(str(x) for x in started_a)}）"
+                    if started_a else "未启动任何机器"
+                )
+                if skipped_a:
+                    msg_a += f"；跳过 {len(skipped_a)} 台：{format_skipped_text(skipped_a)}"
+                msg_a = redact_secrets(msg_a)
+                AUTO_START_STATE["last_status"] = "triggered" if ok_a else "failed"
+                AUTO_START_STATE["last_msg"] = redact_secrets(f"定时启动 {trigger_key}：{'成功' if ok_a else '失败'}（{msg_a}）")
+                _append_window_log(AUTO_START_STATE["last_msg"])
+                return {
+                    "status": "triggered" if ok_a else "failed",
+                    "msg": msg_a,
+                    "key": trigger_key,
+                    "started": started_a,
+                    "skipped": skipped_a,
+                }
+
             ok, msg = start_window_with_config(cfg)
+            msg = redact_secrets(msg)
             AUTO_START_STATE["last_status"] = "triggered" if ok else "failed"
-            AUTO_START_STATE["last_msg"] = f"定时启动 {trigger_key}：{'成功' if ok else '失败'}（{msg}）"
+            AUTO_START_STATE["last_msg"] = redact_secrets(f"定时启动 {trigger_key}：{'成功' if ok else '失败'}（{msg}）")
             _append_window_log(AUTO_START_STATE["last_msg"])
             return {"status": "triggered" if ok else "failed", "msg": msg, "key": trigger_key}
         finally:
@@ -5034,6 +6202,7 @@ def _update_check_daemon():
 
 
 CU_GUARD_LOCK = threading.Lock()
+_CU_GUARD_FILE_LOCK = threading.Lock()
 
 
 def _cu_guard_last_path():
@@ -5045,32 +6214,31 @@ def _cu_guard_baseline_path():
 
 
 def _read_cu_guard_alert():
-    p = _cu_guard_last_path()
-    if not p.is_file():
-        return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    with _CU_GUARD_FILE_LOCK:
+        p = _cu_guard_last_path()
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
 
 def _write_cu_guard_alert(payload):
-    try:
-        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
-        p = _cu_guard_last_path()
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
-    except OSError:
-        pass
+    with _CU_GUARD_FILE_LOCK:
+        try:
+            _write_private_file_0600(_cu_guard_last_path(), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
 
 
 def _clear_cu_guard_alert():
-    try:
-        _cu_guard_last_path().unlink(missing_ok=True)
-    except OSError:
-        pass
+    with _CU_GUARD_FILE_LOCK:
+        try:
+            _cu_guard_last_path().unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def dismiss_cu_guard_alert():
@@ -5083,39 +6251,85 @@ def dismiss_cu_guard_alert():
         return {"ok": True, "msg": "已忽略 CU 止损提醒"}
 
 
-def _read_cu_guard_baseline():
+def _read_cu_guard_baseline_store_unlocked():
     p = _cu_guard_baseline_path()
     if not p.is_file():
-        return None
+        return {}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return {}
+        if isinstance(data.get("accounts"), dict):
+            return {k: dict(v) for k, v in data["accounts"].items() if isinstance(v, dict)}
+        if data.get("start_balance") is not None:
+            return {account_pool.DEFAULT_ACCOUNT_ID: dict(data)}
+        return {}
     except Exception:
-        return None
+        return {}
 
 
-def _write_cu_guard_baseline(payload):
-    try:
-        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
-        p = _cu_guard_baseline_path()
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
-    except OSError:
-        pass
+def _read_cu_guard_baseline_store():
+    """读取全部账号的 CU 止损基线字典（纯叶子锁保护，向后兼容旧版单账号顶层 start_balance 结构）。"""
+    with _CU_GUARD_FILE_LOCK:
+        return _read_cu_guard_baseline_store_unlocked()
 
 
-def _clear_cu_guard_baseline():
-    try:
-        _cu_guard_baseline_path().unlink(missing_ok=True)
-    except OSError:
-        pass
+def _read_cu_guard_baseline(account_id=None):
+    aid = str(account_id or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    store = _read_cu_guard_baseline_store()
+    entry = store.get(aid)
+    return dict(entry) if isinstance(entry, dict) else None
 
 
-def _compute_cu_guard_consumed(pid, runtime_meta, usage):
-    """为 CU 止损守卫计算当前活跃运行期的真实已消耗 CU（兼容传统调度、多槽与独立保活，跨抢卡/上线/扩容保留累计基线）。"""
+def _write_cu_guard_baseline(payload, account_id=None):
+    aid = str(account_id or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    with _CU_GUARD_FILE_LOCK:
+        try:
+            store = _read_cu_guard_baseline_store_unlocked()
+            store[aid] = dict(payload) if isinstance(payload, dict) else {}
+            out_obj = {"version": 2, "accounts": store}
+            if account_pool.DEFAULT_ACCOUNT_ID in store:
+                out_obj["start_balance"] = store[account_pool.DEFAULT_ACCOUNT_ID].get("start_balance")
+                out_obj["recorded_at"] = store[account_pool.DEFAULT_ACCOUNT_ID].get("recorded_at")
+            _write_private_file_0600(_cu_guard_baseline_path(), json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
+
+
+def _clear_cu_guard_baseline(account_id=None):
+    with _CU_GUARD_FILE_LOCK:
+        if account_id is None:
+            try:
+                _cu_guard_baseline_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        aid = str(account_id or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+        store = _read_cu_guard_baseline_store_unlocked()
+        if aid not in store:
+            return
+        store.pop(aid, None)
+        if not store:
+            try:
+                _cu_guard_baseline_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        try:
+            out_obj = {"version": 2, "accounts": store}
+            if account_pool.DEFAULT_ACCOUNT_ID in store:
+                out_obj["start_balance"] = store[account_pool.DEFAULT_ACCOUNT_ID].get("start_balance")
+                out_obj["recorded_at"] = store[account_pool.DEFAULT_ACCOUNT_ID].get("recorded_at")
+            _write_private_file_0600(_cu_guard_baseline_path(), json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
+
+
+def _compute_cu_guard_consumed(pid, runtime_meta, usage, account_id="default"):
+    """为 CU 止损守卫计算指定账号当前活跃运行期的真实已消耗 CU（按账号独立基线，跨抢卡/上线/扩容保留累计基线）。"""
+    aid = str(account_id or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
     cur_bal = usage.get("balance") if (isinstance(usage, dict) and usage.get("known") and usage.get("balance") is not None) else None
-    if pid:
+    if pid and aid == account_pool.DEFAULT_ACCOUNT_ID:
         ru = compute_round_usage(runtime_meta, usage, running=True)
         if ru.get("available") and ru.get("consumed_cu") is not None:
             return float(ru["consumed_cu"]), ru.get("source") or "runtime_meta"
@@ -5124,26 +6338,26 @@ def _compute_cu_guard_consumed(pid, runtime_meta, usage):
     if cur_bal is None:
         return None, "none"
     cur_bal_f = float(cur_bal)
-    base = _read_cu_guard_baseline()
+    base = _read_cu_guard_baseline(account_id=aid)
     if not base or base.get("start_balance") is None:
         _write_cu_guard_baseline({
             "start_balance": round(cur_bal_f, 4),
             "recorded_at": int(time.time()),
-        })
+        }, account_id=aid)
         return 0.0, "baseline_init"
     start_bal_f = float(base["start_balance"])
     if cur_bal_f > start_bal_f + 0.05:
-        # 检测到中途充值，刷新起点防止误判或负消耗
+        # 检测到中途充值，刷新该账号起点防止误判或负消耗
         _write_cu_guard_baseline({
             "start_balance": round(cur_bal_f, 4),
             "recorded_at": int(time.time()),
-        })
+        }, account_id=aid)
         return 0.0, "recharged_reset"
     return round(max(0.0, start_bal_f - cur_bal_f), 2), "baseline_diff"
 
 
-def get_cu_guard_status(cfg, round_usage=None, usage=None):
-    """构建前端展示用的 CU 算力止损状态摘要。"""
+def get_cu_guard_status(cfg, round_usage=None, usage=None, accounts_overview=None):
+    """构建前端展示用的 CU 算力止损状态摘要（含按账号明细 per_account）。"""
     max_cons = clamp_float((cfg or {}).get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0)
     min_rem = clamp_float((cfg or {}).get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
     alert = _read_cu_guard_alert()
@@ -5161,44 +6375,98 @@ def get_cu_guard_status(cfg, round_usage=None, usage=None):
             consumed = round(float(round_usage["consumed_cu"]), 2)
         except (TypeError, ValueError):
             consumed = None
-    baseline = _read_cu_guard_baseline()
-    if consumed is None and cur_bal is not None and baseline and baseline.get("start_balance") is not None:
-        diff = float(baseline["start_balance"]) - cur_bal
+    baseline_store = _read_cu_guard_baseline_store()
+    def_base = baseline_store.get(account_pool.DEFAULT_ACCOUNT_ID)
+    if consumed is None and cur_bal is not None and def_base and def_base.get("start_balance") is not None:
+        diff = float(def_base["start_balance"]) - cur_bal
         if diff >= -0.05:
             consumed = round(max(0.0, diff), 2)
+
+    per_account = []
+    if isinstance(accounts_overview, list):
+        for a in accounts_overview:
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get("id") or "default").lower()
+            a_bal = None
+            if a.get("known") and a.get("balance") is not None:
+                try:
+                    a_bal = round(float(a["balance"]), 2)
+                except (TypeError, ValueError):
+                    a_bal = None
+            a_rate = None
+            if a.get("known") and a.get("rate") is not None:
+                try:
+                    a_rate = round(float(a["rate"]), 2)
+                except (TypeError, ValueError):
+                    a_rate = None
+            a_cons = consumed if aid == account_pool.DEFAULT_ACCOUNT_ID else None
+            a_base = baseline_store.get(aid)
+            if a_cons is None and a_bal is not None and a_base and a_base.get("start_balance") is not None:
+                diff_a = float(a_base["start_balance"]) - a_bal
+                if diff_a >= -0.05:
+                    a_cons = round(max(0.0, diff_a), 2)
+            per_account.append({
+                "account_id": aid,
+                "label": a.get("label") or aid,
+                "authorized": bool(a.get("authorized")),
+                "known": bool(a.get("known")),
+                "balance": a_bal,
+                "rate": a_rate,
+                "consumed_cu": a_cons,
+                "running_slot_ids": list(a.get("running_slot_ids") or []),
+                "assignments": int(a.get("assignments") or 0),
+            })
+
     return {
         "enabled": bool(max_cons > 0 or min_rem > 0),
+        "scope": "per_account",
         "max_consumed_cu": max_cons,
         "min_remaining_cu": min_rem,
         "current_balance": cur_bal,
         "current_consumed": consumed,
+        "per_account": per_account,
         "last_trigger": alert,
     }
 
 
-def _execute_cu_guard_stop(cfg, kind, reason, cur_bal, consumed_cu):
-    """命中 CU 止损阈值后统一停机并释放全部受控算力（覆盖传统调度、独立单槽与独立保活实例）。"""
+def _execute_cu_guard_stop(cfg, kind, reason, cur_bal, consumed_cu, account_id=None):
+    """命中 CU 止损阈值后精准停机并释放目标账号的受控算力（支持按账号隔离止损，绝不误杀其他余额充裕账号）。"""
     max_cons = clamp_float(cfg.get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0)
     min_rem = clamp_float(cfg.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0)
+    target_aid = str(account_id).strip().lower() if account_id else ""
+    acct_obj = account_pool.get_account(PRIVATE_DIR, target_aid) if target_aid else None
+    target_label = (acct_obj or {}).get("label") or (target_aid or "全部账号")
+
     with STOP_LOCK:
         if is_stopping():
             return {"status": "already_stopping", "reason": reason}
         pid, _ = get_running_process()
         active_slots = list_active_slot_workers()
         if active_slots:
-            stop_all_independent_slots()
+            if target_aid:
+                for sid in list(active_slots.keys()):
+                    if _get_running_slot_account_id(sid) == target_aid:
+                        stop_independent_slot(sid)
+            else:
+                stop_all_independent_slots()
 
-        cloud_now = get_cloud_sessions(force=True)
+        stop_legacy = (not target_aid) or (target_aid == account_pool.DEFAULT_ACCOUNT_ID)
+        cloud_now = (
+            get_cloud_sessions(force=True)
+            if (not target_aid or target_aid == account_pool.DEFAULT_ACCOUNT_ID)
+            else get_account_cloud_sessions(target_aid, force=True)
+        )
         managed_items = [it for it in (cloud_now.get("items") or []) if not it.get("orphaned")] if cloud_now.get("known") else []
 
-        if pid is not None or WINNER_FILE.exists():
+        if stop_legacy and (pid is not None or WINNER_FILE.exists()):
             wake_paused_process(pid)
             if consumed_cu is not None:
                 try:
                     patch_runtime_meta({"FINAL_CONSUMED_CU": f"{float(consumed_cu):.2f}"})
                 except Exception:
                     pass
-            _write_explicit_stop_marker(f"action=cu_guard kind={kind} pid={pid or '-'}")
+            _write_explicit_stop_marker(f"action=cu_guard kind={kind} account={target_aid or 'default'} pid={pid or '-'}")
             RESUME_FILE.unlink(missing_ok=True)
             STOPPING_FILE.write_text(
                 f"{datetime.now().isoformat(timespec='seconds')} cu_guard pid={pid or '-'}",
@@ -5211,22 +6479,34 @@ def _execute_cu_guard_stop(cfg, kind, reason, cur_bal, consumed_cu):
                 start_new_session=True,
             )
             threading.Thread(target=watch_stop_process, args=(proc,), daemon=True).start()
+            if PAUSE_FILE.exists():
+                PAUSE_FILE.unlink(missing_ok=True)
         elif managed_items:
+            eff_aid = target_aid or account_pool.DEFAULT_ACCOUNT_ID
             for item in managed_items:
                 sname = str(item.get("name") or "").strip()
                 ep = str(item.get("endpoint") or "").strip()
                 if sname:
-                    stop_session_keepalive(sname)
-                stop_single_instance(session_name=sname, endpoint=ep)
+                    if eff_aid == account_pool.DEFAULT_ACCOUNT_ID:
+                        stop_session_keepalive(sname)
+                    else:
+                        stop_session_keepalive(sname, account_id=eff_aid)
+                if eff_aid == account_pool.DEFAULT_ACCOUNT_ID:
+                    stop_single_instance(session_name=sname, endpoint=ep)
+                else:
+                    stop_single_instance(session_name=sname, endpoint=ep, account_id=eff_aid)
 
-        if PAUSE_FILE.exists():
-            PAUSE_FILE.unlink(missing_ok=True)
-        _disarm_all_keepalive_auto_reapply()
+        if target_aid:
+            _disarm_account_keepalive_auto_reapply(target_aid)
+        else:
+            _disarm_all_keepalive_auto_reapply()
 
-    _clear_cu_guard_baseline()
+    _clear_cu_guard_baseline(account_id=target_aid if target_aid else None)
     payload = {
         "triggered_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "kind": kind,
+        "account_id": target_aid or account_pool.DEFAULT_ACCOUNT_ID,
+        "account_label": target_label,
         "reason": reason,
         "balance": round(float(cur_bal), 2) if cur_bal is not None else None,
         "consumed_cu": round(float(consumed_cu), 2) if consumed_cu is not None else None,
@@ -5235,15 +6515,15 @@ def _execute_cu_guard_stop(cfg, kind, reason, cur_bal, consumed_cu):
         "dismissed": False,
     }
     _write_cu_guard_alert(payload)
-    _append_window_log(f"【CU 止损保护】{reason}，已自动停止并释放显卡")
+    _append_window_log(f"【CU 止损保护 · {target_label}】{reason}，已精准停止并释放该账号受控显卡")
     wh = str(cfg.get("webhookUrl") or "").strip()
     if wh:
-        send_webhook_async(wh, "CU 算力止损保护已触发", f"{reason}。系统已自动停止调度并释放云端显卡以防继续扣费。")
-    return {"status": "triggered", "kind": kind, "reason": reason}
+        send_webhook_async(wh, f"CU 算力止损保护已触发（{target_label}）", f"{reason}。系统已精准停止并释放该账号受控显卡以防继续扣费。")
+    return {"status": "triggered", "kind": kind, "account_id": target_aid or account_pool.DEFAULT_ACCOUNT_ID, "reason": reason}
 
 
 def maybe_enforce_cu_guard():
-    """后台周期核查 CU 消耗上限与最低剩余保底线；首次命中后强制实时复查余额再止损，防缓存误杀。"""
+    """后台周期按账号独立核查 CU 消耗上限与最低剩余保底线；首次命中后强制实时复查该账号余额再精准止损，防缓存误杀与其他账号连坐。"""
     if not CU_GUARD_LOCK.acquire(blocking=False):
         return {"status": "busy"}
     try:
@@ -5257,39 +6537,94 @@ def maybe_enforce_cu_guard():
 
         pid, _ = get_running_process()
         active_slots = list_active_slot_workers()
-        cloud = get_cloud_sessions(force=False)
-        managed_items = [it for it in (cloud.get("items") or []) if not it.get("orphaned")] if cloud.get("known") else []
-        if not pid and not active_slots and not managed_items:
+        all_accts = account_pool.list_accounts(PRIVATE_DIR)
+        active_account_ids = []
+
+        if pid:
+            active_account_ids.append(account_pool.DEFAULT_ACCOUNT_ID)
+        for sid in active_slots.keys():
+            raid = _get_running_slot_account_id(sid)
+            if raid not in active_account_ids:
+                active_account_ids.append(raid)
+        for acct in all_accts:
+            aid = acct["id"]
+            if aid in active_account_ids:
+                continue
+            if aid == account_pool.DEFAULT_ACCOUNT_ID:
+                c_snap = get_cloud_sessions(force=False)
+            elif account_pool.has_account_token(PRIVATE_DIR, aid):
+                c_snap = get_account_cloud_sessions(aid, force=False)
+            else:
+                continue
+            managed_m = [it for it in (c_snap.get("items") or []) if not it.get("orphaned")] if c_snap.get("known") else []
+            if managed_m:
+                active_account_ids.append(aid)
+
+        # 清理已彻底空闲账号的旧基线
+        active_set = set(active_account_ids)
+        for base_aid in list(_read_cu_guard_baseline_store().keys()):
+            if base_aid not in active_set:
+                _clear_cu_guard_baseline(account_id=base_aid)
+
+        if not active_account_ids:
             _clear_cu_guard_baseline()
             return {"status": "idle"}
 
-        usage = get_colab_usage(force=False)
-        if not usage.get("known") or usage.get("balance") is None:
-            return {"status": "usage_unknown"}
-
+        triggered_results = []
+        last_status = {"status": "ok"}
         runtime_meta = read_runtime_meta(running=bool(pid)) if pid else None
-        cur_bal = float(usage["balance"])
-        consumed_cu, _ = _compute_cu_guard_consumed(pid, runtime_meta, usage)
 
-        hit_min = bool(min_rem > 0 and cur_bal <= min_rem + 1e-6)
-        hit_max = bool(max_cons > 0 and consumed_cu is not None and consumed_cu >= max_cons - 1e-6)
-        if not hit_min and not hit_max:
-            return {"status": "ok", "balance": cur_bal, "consumed_cu": consumed_cu}
+        for aid in active_account_ids:
+            acct_obj = account_pool.get_account(PRIVATE_DIR, aid) or {"label": aid}
+            acct_label = acct_obj.get("label") or aid
+            usage = get_colab_usage(force=False) if aid == account_pool.DEFAULT_ACCOUNT_ID else get_account_usage(aid, force=False)
+            if not usage.get("known") or usage.get("balance") is None:
+                if len(active_account_ids) == 1:
+                    return {"status": "usage_unknown"}
+                continue
 
-        # 二次强制实时复查余额，避免缓存延迟或瞬态错误导致误释放
-        fresh_usage = get_colab_usage(force=True)
-        if not fresh_usage.get("known") or fresh_usage.get("balance") is None:
-            return {"status": "recheck_unknown"}
-        fresh_bal = float(fresh_usage["balance"])
-        fresh_consumed, _ = _compute_cu_guard_consumed(pid, runtime_meta, fresh_usage)
+            cur_bal = float(usage["balance"])
+            consumed_cu, _ = _compute_cu_guard_consumed(
+                pid if aid == account_pool.DEFAULT_ACCOUNT_ID else None,
+                runtime_meta if aid == account_pool.DEFAULT_ACCOUNT_ID else None,
+                usage,
+                account_id=aid,
+            )
 
-        if min_rem > 0 and fresh_bal <= min_rem + 1e-6:
-            reason = f"当前算力余额 {fresh_bal:.2f} CU 已降至最低剩余保护线 {min_rem:.2f} CU"
-            return _execute_cu_guard_stop(cfg, "min_remaining", reason, fresh_bal, fresh_consumed)
-        if max_cons > 0 and fresh_consumed is not None and fresh_consumed >= max_cons - 1e-6:
-            reason = f"本轮已消耗 {fresh_consumed:.2f} CU，已达到最大消耗上限 {max_cons:.2f} CU"
-            return _execute_cu_guard_stop(cfg, "max_consumed", reason, fresh_bal, fresh_consumed)
-        return {"status": "recheck_ok", "balance": fresh_bal, "consumed_cu": fresh_consumed}
+            hit_min = bool(min_rem > 0 and cur_bal <= min_rem + 1e-6)
+            hit_max = bool(max_cons > 0 and consumed_cu is not None and consumed_cu >= max_cons - 1e-6)
+            if not hit_min and not hit_max:
+                last_status = {"status": "ok", "account_id": aid, "balance": cur_bal, "consumed_cu": consumed_cu}
+                continue
+
+            # 二次强制实时复查该账号余额，避免缓存延迟或瞬态错误导致误释放
+            fresh_usage = get_colab_usage(force=True) if aid == account_pool.DEFAULT_ACCOUNT_ID else get_account_usage(aid, force=True)
+            if not fresh_usage.get("known") or fresh_usage.get("balance") is None:
+                if len(active_account_ids) == 1:
+                    return {"status": "recheck_unknown"}
+                continue
+            fresh_bal = float(fresh_usage["balance"])
+            fresh_consumed, _ = _compute_cu_guard_consumed(
+                pid if aid == account_pool.DEFAULT_ACCOUNT_ID else None,
+                runtime_meta if aid == account_pool.DEFAULT_ACCOUNT_ID else None,
+                fresh_usage,
+                account_id=aid,
+            )
+
+            if min_rem > 0 and fresh_bal <= min_rem + 1e-6:
+                reason = f"账号「{acct_label}」当前算力余额 {fresh_bal:.2f} CU 已降至最低剩余保护线 {min_rem:.2f} CU"
+                res_t = _execute_cu_guard_stop(cfg, "min_remaining", reason, fresh_bal, fresh_consumed, account_id=aid)
+                triggered_results.append(res_t)
+            elif max_cons > 0 and fresh_consumed is not None and fresh_consumed >= max_cons - 1e-6:
+                reason = f"账号「{acct_label}」本轮已消耗 {fresh_consumed:.2f} CU，已达到最大消耗上限 {max_cons:.2f} CU"
+                res_t = _execute_cu_guard_stop(cfg, "max_consumed", reason, fresh_bal, fresh_consumed, account_id=aid)
+                triggered_results.append(res_t)
+            else:
+                last_status = {"status": "recheck_ok", "account_id": aid, "balance": fresh_bal, "consumed_cu": fresh_consumed}
+
+        if triggered_results:
+            return triggered_results[0]
+        return last_status
     finally:
         CU_GUARD_LOCK.release()
 
@@ -5960,6 +7295,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
             item["running"] = bool(wpid)
             item["pid"] = wpid or 0
             item["paused"] = (PRIVATE_DIR / f"slot-{sid}.paused").is_file()
+            item["config_dirty"] = is_slot_config_dirty(sid, cfg) if wpid else False
             if not wpid and item.get("state") in ("online", "acquiring", "deploying", "paused"):
                 item["state"] = "stopped"
                 item["session"] = ""
@@ -5980,7 +7316,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                 item["keepalive"] = None
             indep_slots.append(item)
 
-    if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused", "quota_cap", "circuit_open") for x in indep_slots)):
+    if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused", "quota_cap", "circuit_open", "blocked") for x in indep_slots)):
         cfg_n = len(cfg.get("machines") or []) if isinstance(cfg.get("machines"), list) and cfg.get("machines") else int(cfg.get("targetMachines") or 1)
         total_n = max(cfg_n, max((x["slot_id"] for x in indep_slots), default=1))
         return {
@@ -5991,6 +7327,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
             "deploying_count": sum(1 for x in indep_slots if x.get("state") == "deploying"),
             "acquiring_count": sum(1 for x in indep_slots if x.get("state") in ("acquiring", "paused")),
             "quota_cap_count": sum(1 for x in indep_slots if x.get("state") == "quota_cap"),
+            "blocked_count": sum(1 for x in indep_slots if x.get("state") == "blocked"),
             "slots": indep_slots,
         }
 
@@ -6620,15 +7957,20 @@ def setup_colab_finish(flow_id, raw_code):
         usage, cloud = _get_extra_account_snapshot(aid, force=True)
 
     email_tag = f"（{detected_email}）" if detected_email else ""
+    account_pool.clear_account_readiness(PRIVATE_DIR, aid)
+    onboarding_started = trigger_account_onboarding_check(aid, run_cpu_check=True)
     _append_window_log(f"已通过网页配置中心完成 Colab 账号「{acct['label']}」{email_tag} OAuth 授权绑定")
     if usage.get("known"):
         msg = f"账号「{acct['label']}」{email_tag}绑定成功！当前算力余额 {usage['balance']} CU（活跃 {usage.get('assignments', 0)} 台）"
     else:
         msg = f"账号「{acct['label']}」{email_tag}授权凭据已保存，正在刷新账户状态"
+    if onboarding_started:
+        msg += "；后台已自动启动 GCP 工作区探测与纯 CPU 零扣费实测验证"
     return {
         "ok": True,
         "account_id": aid,
         "email": detected_email,
+        "onboarding_started": onboarding_started,
         "msg": msg,
         "usage": usage,
         "cloud": cloud,
@@ -6853,6 +8195,8 @@ def setup_colab_logout(account_id="default", clear_project_cache=True, force=Fal
         )
         cleared_items.extend(cache_cleared)
         errors.extend(cache_errs)
+        clear_deferred_orphans_for_account(aid)
+        _clear_cu_guard_baseline(account_id=aid)
 
         had_email = bool((acct.get("email") or "").strip())
         ok_u, msg_u, _ = account_pool.update_account(PRIVATE_DIR, aid, email="")
@@ -8579,7 +9923,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         eval_machines.append(merged_item)
                 if _uses_multi_account_or_hetero(eval_machines):
                     all_ok, m_errs, norm_machines = evaluate_machines_config(
-                        eval_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
+                        eval_machines,
+                        drive_map,
+                        strict=True,
+                        verify_remote_hf=bool("machines" in patch),
+                        allow_incomplete_draft=True,
                     )
                     if not all_ok:
                         self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
@@ -8730,6 +10078,49 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(res, status=200 if res.get("ok") else 400)
             return
 
+        if url.path == "/api/accounts/project":
+            aid, ok_aid = _parse_optional_account_id(data)
+            if not ok_aid:
+                self.send_json({"ok": False, "msg": "无效的账号标识（account_id 必须为合法字符串）"}, status=400)
+                return
+            proj_id = data.get("project_id") or ""
+            verify_flag, ok_vf = _parse_bool_param(data, "verify", True)
+            run_cpu_flag, ok_cf = _parse_bool_param(data, "run_cpu_check", False)
+            if not ok_vf or not ok_cf:
+                self.send_json({"ok": False, "msg": "布尔参数格式错误"}, status=400)
+                return
+            res = set_account_gcp_project(aid, proj_id, verify=verify_flag, run_cpu_check=run_cpu_flag)
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if url.path == "/api/accounts/check-readiness":
+            aid, ok_aid = _parse_optional_account_id(data)
+            if not ok_aid:
+                self.send_json({"ok": False, "msg": "无效的账号标识（account_id 必须为合法字符串）"}, status=400)
+                return
+            if account_pool.get_account(PRIVATE_DIR, aid) is None:
+                self.send_json({"ok": False, "msg": f"未找到账号：{aid}"}, status=404)
+                return
+            run_cpu_flag, ok_cf = _parse_bool_param(data, "run_cpu_check", True)
+            async_flag, ok_af = _parse_bool_param(data, "async", False)
+            if not ok_cf or not ok_af:
+                self.send_json({"ok": False, "msg": "布尔参数格式错误"}, status=400)
+                return
+            if async_flag:
+                started = trigger_account_onboarding_check(aid, run_cpu_check=run_cpu_flag)
+                self.send_json({
+                    "ok": True,
+                    "started": started,
+                    "account_id": aid,
+                    "msg": "已启动后台账号准入与纯 CPU 零扣费实测" if started else "该账号准入检测正在进行中",
+                    "accounts": get_accounts_overview(load_config()),
+                })
+                return
+            res = run_account_readiness_probe(aid, run_cpu_check=run_cpu_flag)
+            res["accounts"] = get_accounts_overview(load_config())
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
         if url.path == "/api/setup/drive/quick/start":
             res = setup_drive_quick_start(data)
             self.send_json(res, status=200 if res.get("ok") else 400)
@@ -8834,11 +10225,6 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 if pid:
                     self.send_json({"ok": False, "msg": f"调度进程已在运行 (PID: {pid})"})
                     return
-                active_indep_start = list_active_slot_workers()
-                if active_indep_start:
-                    ids_txt = "、".join(f"#{k}" for k in sorted(active_indep_start))
-                    self.send_json({"ok": False, "msg": f"独立单槽机器（{ids_txt}）正在运行，请直接在「多机任务编排」单台启停或先全部停止"}, status=409)
-                    return
                 if is_stopping():
                     self.send_json({"ok": False, "msg": "上一轮停止仍在收尾，请等待确认完成后再启动"})
                     return
@@ -8853,36 +10239,68 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         ),
                     })
                     return
+                cfg = load_config()
+                has_config_patch = "config" in data and data.get("config") is not None
+                if has_config_patch and not isinstance(data.get("config"), dict):
+                    self.send_json({"ok": False, "msg": "config 字段必须为对象"}, status=400)
+                    return
+                patch = data.get("config") if isinstance(data.get("config"), dict) else None
+                if patch is not None and "machines" in patch and patch["machines"] is not None and not isinstance(patch["machines"], list):
+                    self.send_json({"ok": False, "msg": "machines 字段必须为数组"}, status=400)
+                    return
+                candidate = None
+                has_custom_model = False
+                if patch is not None:
+                    merged_cfg = dict(cfg)
+                    if "mode" in patch and "gpuPool" not in patch:
+                        merged_cfg.pop("gpuPool", None)
+                        if "selectedModel" not in patch:
+                            merged_cfg.pop("selectedModel", None)
+                    has_custom_model = "selectedModel" in patch
+                    merged_cfg.update(patch)
+                    try:
+                        candidate = normalize_config(merged_cfg)
+                    except ValueError as exc:
+                        self.send_json({"ok": False, "msg": str(exc)}, status=400)
+                        return
+                    # 在 normalize_config 之后再判定是否走多机/多账号分支，防止畸形 machines 元素造成前后分支不一致
+                    use_multi = _uses_multi_account_or_hetero(candidate.get("machines"))
+                else:
+                    use_multi = _uses_multi_account_or_hetero(cfg.get("machines"))
+
+                active_indep_start = list_active_slot_workers()
+                if active_indep_start and not use_multi:
+                    ids_txt = "、".join(f"#{k}" for k in sorted(active_indep_start))
+                    self.send_json({"ok": False, "msg": f"独立单槽机器（{ids_txt}）正在运行，请直接在「多机任务编排」单台启停或先全部停止"}, status=409)
+                    return
                 session_info = get_cloud_sessions(force=True)
-                if session_info["known"] and session_info["items"]:
+                if not use_multi and session_info["known"] and session_info["items"]:
                     names = "、".join(item["name"] for item in session_info["items"])
                     self.send_json({
                         "ok": False,
                         "msg": f"检测到已有活跃机器（{names}），可直接点击「重新部署」或先停止释放后再启动调度",
                     })
                     return
-                cfg = load_config()
+
                 drive_scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=False)
                 drive_files = drive_scan.get("files") or []
                 drive_map = {f["name"]: f for f in drive_files}
-                if isinstance(data.get("config"), dict):
-                    patch = data["config"]
-                    if "mode" in patch and "gpuPool" not in patch:
-                        cfg.pop("gpuPool", None)
-                        if "selectedModel" not in patch:
-                            cfg.pop("selectedModel", None)
-                    has_custom_model = "selectedModel" in patch
-                    cfg.update(patch)
+                slot_model_errors_start = {}
+                if patch is not None:
                     try:
-                        candidate = normalize_config(cfg)
                         cand_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
-                        if _uses_multi_account_or_hetero(cand_machines):
+                        if use_multi:
+                            # 允许草稿槽位存在；单台模型不兼容或 HF 校验失败下沉为该台 pending，仅账号重复绑定等结构性错误整单 400
                             m_ok, m_errs, norm_ms = evaluate_machines_config(
-                                cand_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
+                                cand_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch),
+                                allow_incomplete_draft=True, defer_model_errors=True,
                             )
                             if not m_ok:
                                 self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
                                 return
+                            for nm in norm_ms:
+                                if nm.get("model_errors"):
+                                    slot_model_errors_start[nm["slot_id"]] = list(nm["model_errors"])
                             candidate["machines"] = [
                                 {
                                     "slot_id": nm["slot_id"],
@@ -8922,41 +10340,74 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         drive_files_by_name=drive_map,
                         strict=False,
                     )
-                # 开抢前置环境门禁强校验（Colab 账号余额 + 按需云盘 + 模型显卡 + 对话通道）
+                # 开抢前置门禁（按机器判定 + 共享资源全局阻断）：统一传入账号池概况，多账号不再退回主账号余额分支
                 usage_now = get_colab_usage(force=False)
                 vps_now = get_vps_tunnel_status(force=False)
                 auth_now = get_auth_health(session_info, usage_now)
-                preflight = evaluate_preflight_gate(
-                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info(request_host=self._get_request_host())
+                accounts_overview_start = get_accounts_overview(
+                    cfg, force=False, default_usage=usage_now, default_cloud=session_info
                 )
-                if not preflight["ready"]:
+                running_ids_start = sorted(list_active_slot_workers().keys())
+                preflight = evaluate_preflight_gate(
+                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info(request_host=self._get_request_host()),
+                    accounts_overview=accounts_overview_start,
+                    running_slot_ids=running_ids_start,
+                    slot_model_errors=slot_model_errors_start,
+                )
+                if preflight.get("global_blocked") or not preflight.get("ready_slot_ids"):
+                    blocked_skips = [
+                        {
+                            "slot_id": g.get("slot_id"),
+                            "label": g.get("label"),
+                            "status": g.get("status"),
+                            "reason": (preflight["summary"] if g.get("status") == "ready" else _slot_skip_reason(g)),
+                        }
+                        for g in (preflight.get("slot_gates") or [])
+                    ]
                     self.send_json(
                         {
                             "ok": False,
                             "msg": f"开抢前置检测未通过：{preflight['summary']}",
                             "preflight": preflight,
+                            "started": [],
+                            "skipped": blocked_skips,
                         },
                         status=400,
                     )
                     return
-                if _uses_multi_account_or_hetero(cfg.get("machines")):
-                    ms_list = cfg.get("machines") or []
-                    started_s, errors_s = [], []
-                    for idx_m, m_item in enumerate(ms_list[:MAX_MACHINES], start=1):
-                        sid_m = int((m_item or {}).get("slot_id") or idx_m)
-                        ok_m, msg_m, _ = start_independent_slot(sid_m, cfg, request_host=self._get_request_host())
-                        if ok_m:
-                            started_s.append(sid_m)
-                        else:
-                            errors_s.append(f"机器 #{sid_m}：{msg_m}")
+                if use_multi:
+                    started_s, skipped_s, fail_status_s = launch_ready_slots(
+                        cfg, preflight, request_host=self._get_request_host()
+                    )
                     if not started_s:
-                        self.send_json({"ok": False, "msg": "；".join(errors_s) or "启动失败", "config": cfg}, status=409 if any("1 账号 1 台机器" in e for e in errors_s) else 400)
+                        self.send_json({
+                            "ok": False,
+                            "msg": format_skipped_text(skipped_s) or "启动失败",
+                            "config": cfg,
+                            "preflight": preflight,
+                            "started": [],
+                            "skipped": skipped_s,
+                        }, status=fail_status_s)
                         return
-                    msg_all = f"已按多账号独立槽位启动 {len(started_s)} 台机器（#{'、#'.join(str(x) for x in started_s)}）"
-                    if errors_s:
-                        msg_all += "；未启动：" + "；".join(errors_s)
-                    self.send_json({"ok": True, "msg": msg_all, "config": cfg})
+                    msg_all = f"已启动 {len(started_s)} 台就绪机器（#{'、#'.join(str(x) for x in started_s)}）"
+                    if skipped_s:
+                        msg_all += f"；跳过 {len(skipped_s)} 台：" + format_skipped_text(skipped_s)
+                    self.send_json({
+                        "ok": True,
+                        "msg": msg_all,
+                        "config": cfg,
+                        "preflight": preflight,
+                        "started": started_s,
+                        "skipped": skipped_s,
+                    })
                     return
+                # 二次兜底检查：调用旧单机启动前再核查一次独立槽位，防止并发或边界输入绕过 409
+                active_indep_final = list_active_slot_workers()
+                if active_indep_final:
+                    ids_txt = "、".join(f"#{k}" for k in sorted(active_indep_final))
+                    self.send_json({"ok": False, "msg": f"独立单槽机器（{ids_txt}）正在运行，请直接在「多机任务编排」单台启停或先全部停止"}, status=409)
+                    return
+                # 兜底防漏：旧单机启动前再核查主账号云端是否存在未纳管外部孤儿机，严守 1 账号 1 机上限
                 occ_def, occ_detail_def, occ_info_def = _check_account_cloud_occupied(
                     account_pool.DEFAULT_ACCOUNT_ID, usage_snap=usage_now, cloud_snap=session_info
                 )
@@ -8971,7 +10422,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 ok, msg = start_window_with_config(cfg)
-                self.send_json({"ok": ok, "msg": msg, "config": cfg})
+                self.send_json({"ok": ok, "msg": msg, "config": cfg, "preflight": preflight, "started": [1] if ok else [], "skipped": []})
                 return
             finally:
                 ACTIVE_OP_STATE["kind"] = ""
@@ -9009,27 +10460,39 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 cfg = load_config()
                 has_custom_model = False
                 patch = {}
-                if isinstance(data.get("config"), dict):
+                if "config" in data and data.get("config") is not None:
+                    if not isinstance(data.get("config"), dict):
+                        self.send_json({"ok": False, "msg": "config 字段必须为对象"}, status=400)
+                        return
                     patch = data["config"]
+                    if "machines" in patch and patch["machines"] is not None and not isinstance(patch["machines"], list):
+                        self.send_json({"ok": False, "msg": "machines 字段必须为数组"}, status=400)
+                        return
                     if "mode" in patch and "gpuPool" not in patch:
                         cfg.pop("gpuPool", None)
                         if "selectedModel" not in patch:
                             cfg.pop("selectedModel", None)
                     has_custom_model = "selectedModel" in patch
                     cfg.update(patch)
+                slot_model_errors_restart = {}
                 try:
                     candidate = normalize_config(cfg)
                     drive_scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=False)
                     drive_files = drive_scan.get("files") or []
                     drive_map = {f["name"]: f for f in drive_files}
                     cand_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
-                    if _uses_multi_account_or_hetero(cand_machines):
+                    multi_restart = _uses_multi_account_or_hetero(cand_machines)
+                    if multi_restart:
                         m_ok, m_errs, norm_ms = evaluate_machines_config(
-                            cand_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
+                            cand_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch),
+                            allow_incomplete_draft=True, defer_model_errors=True,
                         )
                         if not m_ok:
                             self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
                             return
+                        for nm in norm_ms:
+                            if nm.get("model_errors"):
+                                slot_model_errors_restart[nm["slot_id"]] = list(nm["model_errors"])
                         candidate["machines"] = [
                             {
                                 "slot_id": nm["slot_id"],
@@ -9063,14 +10526,27 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "msg": str(exc)}, status=400)
                     return
                 cfg = save_config(candidate)
+                pid, _ = get_running_process()
                 cloud_now = get_cloud_sessions(force=False)
                 usage_now = get_colab_usage(force=False)
                 vps_now = get_vps_tunnel_status(force=False)
                 auth_now = get_auth_health(cloud_now, usage_now)
-                preflight = evaluate_preflight_gate(
-                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info(request_host=self._get_request_host())
+                accounts_overview_restart = get_accounts_overview(
+                    cfg, force=False, default_usage=usage_now, default_cloud=cloud_now
                 )
-                if not preflight["ready"]:
+                # 存在自家运行中的 legacy pid 时，重启会先停旧调度释放自家受控实例，
+                # 因此仅排除主账号自家受控占用（外部未纳管孤儿机仍保留 cloud_managed 拦截，绝不误杀）。
+                if pid:
+                    accounts_overview_restart = _exclude_legacy_managed_occupation(
+                        accounts_overview_restart, cfg, usage_now, cloud_now
+                    )
+                preflight = evaluate_preflight_gate(
+                    cfg, auth_now, usage_now, drive_scan, vps_now, match, resolve_endpoint_info(request_host=self._get_request_host()),
+                    accounts_overview=accounts_overview_restart,
+                    running_slot_ids=[],
+                    slot_model_errors=slot_model_errors_restart,
+                )
+                if preflight.get("global_blocked") or not preflight.get("ready_slot_ids"):
                     self.send_json(
                         {
                             "ok": False,
@@ -9081,7 +10557,6 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         status=400,
                     )
                     return
-                pid, _ = get_running_process()
                 if pid:
                     wake_paused_process(pid)
                     if PAUSE_FILE.exists():
@@ -9109,7 +10584,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         return
                 else:
                     session_info = get_cloud_sessions(force=True)
-                    if session_info["known"] and session_info["items"]:
+                    if not multi_restart and session_info["known"] and session_info["items"]:
                         names = "、".join(item["name"] for item in session_info["items"])
                         self.send_json({
                             "ok": False,
@@ -9117,26 +10592,34 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                             "config": cfg,
                         })
                         return
-                if _uses_multi_account_or_hetero(cfg.get("machines")):
-                    ms_list = cfg.get("machines") or []
-                    started_s, errors_s = [], []
-                    for idx_m, m_item in enumerate(ms_list[:MAX_MACHINES], start=1):
-                        sid_m = int((m_item or {}).get("slot_id") or idx_m)
-                        ok_m, msg_m, _ = start_independent_slot(sid_m, cfg, request_host=self._get_request_host())
-                        if ok_m:
-                            started_s.append(sid_m)
-                        else:
-                            errors_s.append(f"机器 #{sid_m}：{msg_m}")
+                if multi_restart:
+                    started_s, skipped_s, fail_status_s = launch_ready_slots(
+                        cfg, preflight, request_host=self._get_request_host()
+                    )
                     if not started_s:
-                        self.send_json({"ok": False, "msg": "配置已保存，但重启未启动任何机器：" + ("；".join(errors_s) or "启动失败"), "config": cfg}, status=409 if any("1 账号 1 台机器" in e for e in errors_s) else 400)
+                        self.send_json({
+                            "ok": False,
+                            "msg": "配置已保存，但重启未启动任何机器：" + (format_skipped_text(skipped_s) or "启动失败"),
+                            "config": cfg,
+                            "preflight": preflight,
+                            "started": [],
+                            "skipped": skipped_s,
+                        }, status=fail_status_s)
                         return
-                    msg_all = f"配置已保存。已按多账号独立槽位启动 {len(started_s)} 台机器（#{'、#'.join(str(x) for x in started_s)}）"
-                    if errors_s:
-                        msg_all += "；未启动：" + "；".join(errors_s)
-                    self.send_json({"ok": True, "msg": msg_all, "config": cfg})
+                    msg_all = f"配置已保存。已启动 {len(started_s)} 台就绪机器（#{'、#'.join(str(x) for x in started_s)}）"
+                    if skipped_s:
+                        msg_all += f"；跳过 {len(skipped_s)} 台：" + format_skipped_text(skipped_s)
+                    self.send_json({
+                        "ok": True,
+                        "msg": msg_all,
+                        "config": cfg,
+                        "preflight": preflight,
+                        "started": started_s,
+                        "skipped": skipped_s,
+                    })
                     return
                 ok, msg = start_window_with_config(cfg)
-                self.send_json({"ok": ok, "msg": f"配置已保存。{msg}", "config": cfg})
+                self.send_json({"ok": ok, "msg": f"配置已保存。{msg}", "config": cfg, "started": [1] if ok else [], "skipped": []})
                 return
             finally:
                 ACTIVE_OP_STATE["kind"] = ""
@@ -9539,6 +11022,66 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(result, status=200 if result.get("ok") else 400)
             return
 
+        if action == "restart_slot":
+            sid = clamp_int(data.get("slot_id"), 1, MAX_MACHINES, 0)
+            if isinstance(data.get("config"), dict):
+                with _CONFIG_LOCK:
+                    cfg_cur = load_config()
+                    merged = dict(cfg_cur)
+                    merged.update(data["config"])
+                    try:
+                        candidate_cfg = normalize_config(merged)
+                    except ValueError as exc:
+                        self.send_json({"ok": False, "slot_id": sid, "msg": str(exc)}, status=400)
+                        return
+                    cand_ms = candidate_cfg.get("machines") if isinstance(candidate_cfg.get("machines"), list) else []
+                    if _uses_multi_account_or_hetero(cand_ms):
+                        drive_files_r = _get_drive_scan(force=False, nonblocking=True).get("files") or []
+                        m_ok_r, m_errs_r, norm_ms_r = evaluate_machines_config(
+                            cand_ms,
+                            {f["name"]: f for f in drive_files_r},
+                            strict=True,
+                            verify_remote_hf=False,
+                            allow_incomplete_draft=True,
+                        )
+                        if not m_ok_r:
+                            self.send_json({"ok": False, "slot_id": sid, "msg": "；".join(m_errs_r)}, status=400)
+                            return
+                        candidate_cfg["machines"] = [
+                            {
+                                "slot_id": nm["slot_id"],
+                                "label": nm["label"],
+                                "accountId": nm.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID,
+                                "gpuPool": nm["gpuPool"],
+                                "selectedModel": nm["selectedModel"],
+                                "keepaliveOnly": nm["keepaliveOnly"],
+                                "autoCacheDrive": nm["autoCacheDrive"],
+                            }
+                            for nm in norm_ms_r
+                        ]
+                        candidate_cfg["targetMachines"] = len(candidate_cfg["machines"])
+                    candidate_cfg = save_config(candidate_cfg)
+            else:
+                candidate_cfg = load_config()
+            slot_override = data.get("slot_config") if isinstance(data.get("slot_config"), dict) else None
+            ok_rs, msg_rs, st_rs = restart_independent_slot(sid, candidate_cfg, slot_override=slot_override, request_host=self._get_request_host())
+            self.send_json({"ok": ok_rs, "slot_id": sid, "msg": msg_rs}, status=st_rs)
+            return
+
+        if action == "defer_orphan":
+            aid, ok_aid = _parse_optional_account_id(data)
+            if not ok_aid:
+                self.send_json({"ok": False, "msg": "无效的账号标识（account_id 必须为合法字符串）"}, status=400)
+                return
+            ep = data.get("endpoint") or ""
+            def_flag, ok_df = _parse_bool_param(data, "deferred", True)
+            if not ok_df:
+                self.send_json({"ok": False, "msg": "deferred 参数必须为布尔值"}, status=400)
+                return
+            res = set_deferred_orphan(aid, ep, deferred=def_flag)
+            self.send_json(res, status=200 if res.get("ok") else 400)
+            return
+
         if action in ("pause_slot", "resume_slot"):
             sid = clamp_int(data.get("slot_id"), 1, MAX_MACHINES, 0)
             result = pause_independent_slot(sid, paused=(action == "pause_slot"))
@@ -9561,19 +11104,27 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if action == "test_inference":
-            result = run_inference_selftest()
+            req_model = str(data.get("model") or "").strip()
+            result = run_inference_selftest(requested_model=req_model)
             self.send_json(result)
             return
 
         if action == "diag_connectivity":
             target = str(data.get("target") or "cpu").lower()
-            result = run_connectivity_diag(target=target)
+            aid, ok_aid = _parse_optional_account_id(data)
+            if not ok_aid:
+                self.send_json({"ok": False, "msg": "无效的账号标识（account_id 必须为合法字符串）"}, status=400)
+                return
+            result = run_connectivity_diag(target=target, account_id=aid)
             self.send_json(result)
             return
 
         if action == "refresh_probes":
             fetch_status_probes(force=True)
-            self.send_json({"ok": True, "msg": "已强制刷新会话、余额、VPS 隧道与公网健康探针"})
+            for _a in account_pool.list_accounts(PRIVATE_DIR):
+                if _a["id"] != account_pool.DEFAULT_ACCOUNT_ID:
+                    _invalidate_account_probe_cache(_a["id"])
+            self.send_json({"ok": True, "msg": "已强制刷新全部账号会话、余额、VPS 隧道与公网健康探针"})
             return
 
         if action == "dismiss_cu_guard":
@@ -10137,9 +11688,27 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             elif round_usage.get("source") == "frozen":
                 round_usage = compute_round_usage(None, usage, running=False)
 
+        accounts_overview = get_accounts_overview(cfg, force=False, default_usage=usage, default_cloud=cloud)
+        known_aids_for_prune = []
+        if cloud.get("known"):
+            known_aids_for_prune.append(account_pool.DEFAULT_ACCOUNT_ID)
+        for _ao in accounts_overview:
+            if _ao["id"] != account_pool.DEFAULT_ACCOUNT_ID and (_ao.get("cloud_known") or not _ao.get("token_present")):
+                known_aids_for_prune.append(_ao["id"])
+        deferred_orphans_now = prune_deferred_orphans(machine_items, known_account_ids=known_aids_for_prune)
+
+        # 运行中的机器：独立槽位工作进程；旧单机配置下传统调度窗口在跑时视为机器 #1 运行中（不误判为「云端管理中」）
+        running_ids_pf = set(active_slot_workers.keys())
+        if pid and not _uses_multi_account_or_hetero(cfg.get("machines")):
+            running_ids_pf.add(1)
         preflight = evaluate_preflight_gate(
-            cfg, auth_health, usage, drive_scan_now, vps_tunnel, model_match, endpoint_info
+            cfg, auth_health, usage, drive_scan_now, vps_tunnel, model_match, endpoint_info,
+            accounts_overview=accounts_overview,
+            running_slot_ids=sorted(running_ids_pf),
         )
+
+        any_slot_dirty = any(bool(sl.get("config_dirty")) for sl in (cluster_info.get("slots") or []))
+        eff_config_dirty = is_policy_dirty(cfg, runtime_meta) if pid else any_slot_dirty
 
         self.send_json({
             "running": effective_running,
@@ -10158,6 +11727,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "has_existing_machine": has_existing_machine,
             "has_orphan_machine": has_orphan_machine,
             "orphan_items": orphan_items,
+            "deferred_orphans": deferred_orphans_now,
             "cluster": cluster_info,
             "gateway": get_gateway_status(),
             "machines": {
@@ -10179,7 +11749,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "external": external,
             "usage": usage,
             "round_usage": round_usage,
-            "cu_guard": get_cu_guard_status(cfg, round_usage, usage),
+            "cu_guard": get_cu_guard_status(cfg, round_usage, usage, accounts_overview=accounts_overview),
             "public_health": public_health,
             "vps_tunnel": vps_tunnel,
             "drive_cache": drive_cache,
@@ -10202,13 +11772,13 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 "local_port": endpoint_info["local_port"],
             },
             "runtime_meta": runtime_meta,
-            "config_dirty": is_policy_dirty(cfg, runtime_meta) if pid else False,
+            "config_dirty": eff_config_dirty,
             "config": cfg,
             "version": APP_VERSION,
             "dev_test_mode": is_dev_test_mode(),
             "modality_meta": model_catalog.MODALITY_META,
             "hf_token_configured": bool(_resolve_hf_token()),
-            "accounts": get_accounts_overview(cfg, force=False, default_usage=usage, default_cloud=cloud),
+            "accounts": accounts_overview,
             "max_accounts": account_pool.MAX_ACCOUNTS,
             "max_machines": MAX_MACHINES,
             "update": (

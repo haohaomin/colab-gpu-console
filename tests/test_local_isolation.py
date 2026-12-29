@@ -859,7 +859,19 @@ class ServerDevModeAndPhase2IntegrationTests(unittest.TestCase):
                     {"valid": True, "model": m1_mod},
                     {"access_mode": "local_forward", "base_url": "http://127.0.0.1:18081"},
                 )
-                self.assertFalse(pf["ready"], "机器 #2 需回传 20 GiB 而云盘仅剩 5 GiB 时必须拦截")
+                # 按机器门禁：机器 #2 需回传 20 GiB 而云盘仅剩 5 GiB，必须被单独拦截（模型来源 fail / drive_space），
+                # 且绝不可因机器 #1 关闭回传而提前 break 放行；机器 #1 不受影响仍可开抢
+                gate2 = next(g for g in pf["slot_gates"] if g["slot_id"] == 2)
+                src2 = next(c for c in gate2["checks"] if c["id"] == "source")
+                self.assertEqual(gate2["status"], "pending", "机器 #2 需回传 20 GiB 而云盘仅剩 5 GiB 时必须拦截")
+                self.assertEqual(src2["state"], "fail")
+                self.assertEqual(src2["fix"], "drive_space")
+                self.assertIn("不足以存下", src2["detail"])
+                self.assertNotIn(2, pf["ready_slot_ids"])
+                self.assertEqual(pf["ready_slot_ids"], [1])
+                self.assertIn(2, pf["shared"]["drive"]["dependents"])
+                drive_old = next(c for c in pf["checks"] if c["id"] == "drive")
+                self.assertFalse(drive_old["ok"])
 
                 # 2) 当进程环境变量存在 HF_TOKEN 时，网页清空必须如实标明 env_override=True
                 with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_EnvOverrideSecret99999"}):

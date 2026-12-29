@@ -111,7 +111,13 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
             cfg, auth_ok, {"known": True, "balance": 10.0, "rate": 1.9}, drive_ok, vps_ok, match_ok, ep_ok
         )
         self.assertFalse(pf_low["ready"])
-        self.assertTrue(any("保护线" in b for b in pf_low["blockers"]))
+        # 按机器门禁：余额保护线属于机器 #1 的「账号准入」失败（blockers 只承载全局阻断），summary 给出首台待处理机器原因
+        self.assertIn("保护线", pf_low["summary"])
+        self.assertEqual(pf_low["ready_slot_ids"], [])
+        adm_low = next(c for c in pf_low["slot_gates"][0]["checks"] if c["id"] == "admission")
+        self.assertEqual(adm_low["state"], "fail")
+        self.assertEqual(adm_low["fix"], "balance")
+        self.assertIn("保护线", adm_low["detail"])
 
         pf_high = server.evaluate_preflight_gate(
             cfg, auth_ok, {"known": True, "balance": 25.0, "rate": 1.9}, drive_ok, vps_ok, match_ok, ep_ok

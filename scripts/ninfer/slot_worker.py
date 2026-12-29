@@ -107,6 +107,67 @@ def is_no_runtimes_error(err_text: str) -> bool:
     )
 
 
+def classify_fatal_blocker(err_text: str):
+    """识别不可通过盲目重试解决的账号/工作区/账单/风控阻断，返回 (code, title, action_hint) 或 None。"""
+    raw = str(err_text or "")
+    # 剥离正常过程提示行（如 Creating session ... project=my-workspace-0401），防止项目 ID 含数字/关键词误触阻断
+    err_only = re.sub(r"\[colab-api\]\s+Creating session\b[^\n]*?(?=\[colab-api\]|$)", " ", raw, flags=re.I)
+    low = err_only.lower().strip()
+    if not low or is_no_runtimes_error(low):
+        return None
+    if any(k in low for k in ("429", "rate_limit", "rate limit", "network_error", "timeout", "503", "unavailable", "deadline_exceeded")):
+        return None
+    if any(k in low for k in ("captcha", "recaptcha", "are you still there", "verification required", "human verification", "terms of service", "tos_not_accepted", "abuse", "account_restricted", "challenge")):
+        return (
+            "VERIFICATION_REQUIRED",
+            "触发 Google 安全验证或条款确认",
+            "请用该账号在浏览器打开 colab.research.google.com 手动连接一次完成验证后，回到账号池点击「重新检测」解锁",
+        )
+    if any(k in low for k in ("no active gcp", "没有可用的 active gcp", "user_project_missing", "project_error", "无法列举 gcp 项目")):
+        return (
+            "NO_GCP_PROJECT",
+            "账号缺少可用的 GCP 工作区项目",
+            "请在 Google Cloud 创建至少一个项目，或在「账号与云盘」为该账号手动填写已有 GCP Project ID 并验证",
+        )
+    if any(k in low for k in ("service_disabled", "colaboratory.googleapis.com has not been used", "未能启用", "未能在账号 gcp 项目", "api has not been used")):
+        return (
+            "API_NOT_ENABLED",
+            "GCP 项目尚未启用 Colab API",
+            "请在 Google Cloud 控制台启用 colaboratory.googleapis.com 服务，或换填已启用该 API 的项目 ID 后重检",
+        )
+    if any(k in low for k in ("google workspace", "workspace admin", "workspace policy", "organization policy", "org policy", "admin has disabled", "domain policy")):
+        return (
+            "WORKSPACE_BLOCKED",
+            "Google Workspace 组织策略禁用 Colab API",
+            "当前企业/教育域账号被管理员限制，请联系管理员放行或改用个人 Google 账号",
+        )
+    if any(k in low for k in ("billing_disabled", "payment_required", "billing account", "pre-authorization", "payment profile", "billing not enabled")):
+        return (
+            "BILLING_PENDING",
+            "账单/预授权保证金未就绪或待验证",
+            "请检查该账号的 Google Pay / Colab 账单与预授权状态，确认生效后回到账号池点击「重新检测」",
+        )
+    if any(k in low for k in ("insufficient compute units", "compute units exhausted", "out of compute units", "0 compute units", "balance is 0", "not enough compute units")):
+        return (
+            "ZERO_BALANCE",
+            "账号算力余额不足（0 CU）",
+            "请为该账号充值计算单元或开通 Colab Pro/Pay-As-You-Go 后点击「重新检测」",
+        )
+    if any(k in low for k in ("auth_error", "unauthenticated", "invalid_grant", "token expired")) or re.search(r"\b(?:http\s*401|code=401)\b", low):
+        return (
+            "AUTH_EXPIRED",
+            "Colab 登录授权已过期",
+            "请在「账号与云盘」为该账号重新完成 Google 网页授权登录",
+        )
+    if ("permission_denied" in low or re.search(r"\b(?:http\s*403|code=403)\b", low)) and any(k in low for k in ("accelerator", "tier", "subscription", "plan", "eligible", "not allowed", "gpu")):
+        return (
+            "GPU_TIER_INELIGIBLE",
+            "当前账号套餐无权申请所选高配显卡",
+            "请检查该账号的 Colab 订阅与额度，或改选该账号支持的显卡型号后重试",
+        )
+    return None
+
+
 def env_int(name, default, low=0, high=10**9):
     try:
         v = int(float(os.environ.get(name, default)))
@@ -213,6 +274,9 @@ class IndependentSlotWorker:
             "fail_streak": 0,
             "next_retry_at": 0,
             "last_error": "",
+            "blocker_code": "",
+            "blocker_title": "",
+            "blocker_action": "",
             "quota_cap": False,
             "deploy_log": str(self.deploy_log),
             "updated_at": stamp(),
@@ -488,6 +552,9 @@ class IndependentSlotWorker:
             "fail_streak": 0,
             "next_retry_at": 0,
             "last_error": "",
+            "blocker_code": "",
+            "blocker_title": "",
+            "blocker_action": "",
             "quota_cap": False,
         })
         self.write_status()
@@ -540,10 +607,13 @@ class IndependentSlotWorker:
                 pass
         # 若仍归属本进程才更新状态与清理标记文件，绝不误删新启动同槽位进程的 PID 与状态
         if self._owns_pid_file():
-            preserve_circuit = self.state.get("state") in ("circuit_open", "quota_cap")
+            preserve_circuit = self.state.get("state") in ("circuit_open", "quota_cap", "blocked")
             if not preserve_circuit:
                 self.state["state"] = "stopped"
                 self.state["last_error"] = ""
+                self.state["blocker_code"] = ""
+                self.state["blocker_title"] = ""
+                self.state["blocker_action"] = ""
             self.state["session"] = ""
             self.state["pid"] = 0
             self.write_status()
@@ -688,6 +758,9 @@ class IndependentSlotWorker:
                     if is_quota_cap:
                         self.state["state"] = "quota_cap"
                         self.state["quota_cap"] = True
+                        self.state["blocker_code"] = "CLOUD_OCCUPIED"
+                        self.state["blocker_title"] = "账号云端已有运行中实例"
+                        self.state["blocker_action"] = "请接管/释放云端已有实例，或切换其他空闲账号"
                         self.state["next_retry_at"] = 0
                         self.state["last_error"] = (
                             "触发 Google 单账号并发上限（同账号云端已有活跃实例），已自动停止本台抢卡（绝不释放外部机器）；"
@@ -696,6 +769,20 @@ class IndependentSlotWorker:
                         self.write_status()
                         self.log_acquire(slug, f"OCCUPIED 触发 Google 单账号并发上限，立即自动停止本台抢卡（{one_line}）")
                         self.log_window("触发 Google 单账号并发上限（账号云端已有实例），已自动停止本台抢卡")
+                        return
+
+                    fatal_blocker = classify_fatal_blocker(one_line)
+                    if fatal_blocker is not None:
+                        b_code, b_title, b_action = fatal_blocker
+                        self.state["state"] = "blocked"
+                        self.state["blocker_code"] = b_code
+                        self.state["blocker_title"] = b_title
+                        self.state["blocker_action"] = b_action
+                        self.state["next_retry_at"] = 0
+                        self.state["last_error"] = f"{b_title}：{b_action}（原始回执：{one_line[:180]}）"
+                        self.write_status()
+                        self.log_acquire(slug, f"BLOCKED [{b_code}] {b_title}，立即优雅停抢避免空转（{one_line}）")
+                        self.log_window(f"触发不可重试阻断 [{b_code}] {b_title}，已立即停抢：{b_action}")
                         return
 
                     self.state["fail_streak"] += 1

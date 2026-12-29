@@ -1598,7 +1598,7 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         html = (repo_root / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn("saveSeq: 0", html)
         self.assertIn("busyButtons: new Set()", html)
-        self.assertIn("App.pos === 5 ? 5", html)
+        self.assertIn("computeSlotReadiness", html)
         self.assertIn("sticky-dock", html)
         self.assertIn("computeClientPreflight", html)
         self.assertIn("dd.available && dd.stale", html)
@@ -2357,8 +2357,9 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         for token in (
             "btnAdoptOrphanMain",
             "btnStopOrphanMain",
-            "clusterSlotsBar",
-            "clusterSlotsGrid",
+            "clusterCommandBar",
+            "cmdStats",
+            "sharedResourcesCard",
             "machineFleetGrid",
             "btnAddMachineSlot",
             "cfgKeepaliveMode",
@@ -2373,14 +2374,14 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         # v6.3.2：1 账号 1 机多账号编排架构下，单机抽屉内已移除过时的多台并行台数控件
         self.assertNotIn("targetCountBar", html)
         self.assertNotIn("targetMachinesSeg", html)
-        # 总控与环境自检默认展开（避免用户首屏看不到环境检测与总控状态）
-        self.assertIn('class="sys-detail-panel open" id="systemDetailPanel"', html)
-        self.assertIn('id="btnToggleSystemDetails" aria-expanded="true"', html)
-        self.assertIn("systemDetailsOpen: true,", html)
-        # 部署阶段未收到保活心跳时应显示蓝色“部署中/部署护航中”，不误弹红黄“未保活”告警
-        self.assertIn(".env-item.accent", html)
-        self.assertIn('"● 部署中"', html)
-        self.assertIn("部署护航中", html)
+        # v6.4.0：首屏升级为集群指挥条 + 共享资源区 + 按机器独立就绪检查与等高机器卡
+        self.assertIn('id="clusterCommandBar"', html)
+        self.assertIn('id="sharedResourcesCard"', html)
+        self.assertIn('id="sharedAcctRow"', html)
+        self.assertIn("computeSlotReadiness", html)
+        self.assertIn("handleSlotFix", html)
+        self.assertIn("formatStartResultToast", html)
+        self.assertIn("mc-body", html)
 
     def test_v61_logs_dynamic_keepalive_no_120_truncation_and_raw_mode(self):
         """v6.1 回归：动态扫描任意会话与宿主机保活日志、解除 120 行硬截断、支持原文模式与无错排时间戳。"""
@@ -3095,7 +3096,7 @@ class TestPerformanceOptimizations(ConsoleServerTestBase):
             "driveRenderSig",
             "clusterRenderSig",
             "logRenderSig",
-            "updateClusterSlotClocks",
+            "updateRealtimeClocks",
             "If-None-Match",
             "schedulePollTimers",
             "contain: content;",
@@ -4259,23 +4260,20 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
         for token in (
             "machineFleetCard",
             "btnAddMachineSlot",
-            "btnAddMachineTile",
+            "fleetAddHint",
             "machineFleetGrid",
-            "fleetGatewayPill",
+            "topPillGateway",
             "addMachineSlot",
             "switchActiveMachine",
             "toggleMachineKeepaliveOnly",
             "btnTopStatusOrb",
             "hasAutoOrbActivity",
             "orbPinned",
-            "一键同时申请",
-            "btnStartAllIdleSlots",
+            "startReadyMachines",
             "startSingleMachineSlot",
-            "startAllIdleMachineSlots",
-            "▶ 单独申请此台",
-            "⏹ 仅停止此台",
+            "单独申请此台",
+            "停止此台",
             "start_slot",
-            "start_slots",
             "stop_slot",
             "pause_slot",
         ):
@@ -4432,9 +4430,8 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             "topPillGateway",
             "btnTopMore",
             "topMoreMenu",
-            "systemOverviewBar",
-            "systemDetailPanel",
-            "btnToggleSystemDetails",
+            "clusterCommandBar",
+            "sharedResourcesCard",
             "configDrawerBackdrop",
             "configDrawerPanel",
             "configDrawerTabs",
@@ -4451,7 +4448,7 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             "btnMobileAddMachine",
             "setMobileTab",
             "env(safe-area-inset-bottom",
-            "⚙ 配置模型/显卡",
+            "配置",
         ):
             self.assertIn(token, html, f"前端缺少 UI 方案 A 或手机端适配关键元素：{token}")
 
@@ -4562,7 +4559,7 @@ class TestHeteroMultiMachineAndUnifiedGateway(ConsoleServerTestBase):
             "getLiveUsedSeconds",
             "updateRealtimeClocks",
             "usedSecondsSyncedAt",
-            'data-fleet-clock="',
+            'data-mc-since="',
         ):
             self.assertIn(token, html, f"前端缺少向导/实时时钟/四舍五入余额关键标记：{token}")
         # 确保余额展示不再残留未四舍五入的小数写法

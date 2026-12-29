@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-Compose_Ready-0db7ed?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
 
-**面向 Google Colab GPU 算力实例的多账号并发调度、大语言/生图/生视频多模态异构部署、统一 OpenAI 路由网关、CU 算力止损保护、双保险保活与全链路可观测网页控制台（v6.3）**
+**面向 Google Colab GPU 算力实例的多账号并发调度、按机器独立自检、大语言/生图/生视频多模态异构部署、统一 OpenAI 路由网关、按账号 CU 算力止损保护、双保险保活与全链路可观测网页控制台（v6.4）**
 
 如果这个控制台帮你省下了守着抢卡和防回收的时间，欢迎点一颗 ⭐ **Star** 支持开源！
 
@@ -21,7 +21,8 @@
 
 - **6 机型池与严格显存匹配**：支持 `G4`（96GB）、`H100`（80GB）、`A100-80GB`、`A100-40GB`、`L4`（24GB）、`T4`（16GB）多机型并行或单选池；部署前自动核验显存与引擎兼容性，杜绝降级换模型与盲目烧卡。
 - **四引擎多模态推理 + Hugging Face 模态定位筛选**：支持文本/视觉 LLM（`llama.cpp` `.gguf`、`NInfer` `.ninfer`）以及生图/生视频引擎（`stable-diffusion.cpp` GGUF 出图、`vLLM-Omni` Diffusers 生图与生视频，均经单测与本地网关验证）；内置 HF 三层模态分类器（💬 文本 / 👁️ 视觉 / 🎨 图片 / 🎬 视频）、陷阱仓（纯 LoRA/缺伴生件）自动识别置灰与可选 `HF_TOKEN` 门控仓库解锁。
-- **多账号池编排（1 账号 1 台机器 · 最多 5 账号 = 5 台机器）+ 统一多模态 OpenAI 网关**：每个新增 Google 账号独立隔离 `HOME` 沙箱（会话/keyring/SSH 密钥/GCP 项目缓存互不串号），硬拦截同账号多开与云端已有/未认领实例占坑；统一 `/v1` 入口聚合全部在线机器，按 `model` 自动流式路由 `/v1/chat/completions`、`/v1/images/*` 及异步 `/v1/videos/*`（支持 64 MiB 媒体上传与 `video_id` 亲和路由），同名模型自动轮询负载均衡。
+- **多账号池编排（1 账号 1 台机器 · 最多 5 账号 = 5 台机器）+ 统一多模态 OpenAI 网关**：每个新增 Google 账号独立隔离 `HOME` 沙箱（会话/keyring/SSH 密钥/独立 GCP Project ID 互不串号），内置账号准入 L1–L6 预检、账号独立连通自检，硬拦截同账号多开与云端已有/未认领实例占坑；统一 `/v1` 入口聚合全部在线机器，按 `model` 自动流式路由 `/v1/chat/completions`、`/v1/images/*` 及异步 `/v1/videos/*`（支持 64 MiB 媒体上传与 `video_id` 亲和路由），同名模型自动轮询负载均衡。
+- **按机器独立自检、互不阻塞开抢与配置自动保存（v6.4）**：首屏采用「集群指挥条 + 共享资源影响范围 + 宽屏等高机器卡」设计，每台机器独立检查「账号授权 / 账号准入 / 模型与显卡 / 模型来源」4 项并提供就地修复按钮；共享云盘仅影响真正依赖它的机器；主按钮「开抢 N 台就绪机器」与定时开抢自动跳过待处理与「云端管理中」的机器并在提示中列出原因；配置修改支持 400ms 防抖自动原子落盘（带保存状态徽章与弹窗脏关闭拦截），外部孤儿机「暂不处理」状态持久化到本地。
 - **零命令行网页配置向导**：启动后直接在网页「账号与云盘」弹窗完成 **Colab 登录授权**、**Google Drive 一键 OAuth 授权**与**访问入口切换**，无需手工编辑配置文件。
 - **三种访问入口灵活适配**：
   - **模式 A · 免 VPS 本机直连（默认）**：无需域名与服务器，上线后自动提供 `http://127.0.0.1:18080/v1`。
@@ -29,7 +30,7 @@
   - **模式 C · 自建 VPS + FRP 公网穿透**：支持多机共享 FRP 负载均衡组与公网 `/health` 探活。
 - **原生 Google Drive API v3 缓存加速（零 `rclone` 入 Colab）**：本地容器仅提取短效 `access_token` 与文件清单，远端 Colab 容器纯 `curl` 直连 Drive API v3 拉取与后台异步回传模型缓存，不在 Colab 内安装或运行 `rclone`。
 - **双保险保活、已有实例纳管与热重启零释放**：支持内核 `colab exec` + 短命 CUDA 微计算双保险保活；自动识别云端已有或未纳管 `[?]` 孤儿实例，支持逐台接管保活、复用部署或止损释放；控制台热重启可无感接管运行中实例，并实时统计本轮算力消耗。
-- **算力（CU）自动止损与定时启停**：支持设置「本轮最大消耗 CU 上限」与「账号最低剩余 CU 保底」，提供前置开抢拦截、后台每 15 秒监测与二次强制实时复查余额防误杀机制，命中即自动停止释放所有受控显卡（覆盖调度、多槽与独立保活机）并推送 Webhook。
+- **按账号算力（CU）自动止损与定时启停**：支持设置「本轮最大消耗 CU 上限」与「账号最低剩余 CU 保底」，提供按账号隔离的前置开抢拦截、后台每 15 秒监测与二次强制实时复查余额防误杀机制，命中即精准停止并释放触发账号对应显卡（不误杀其他余额充裕账号）并推送 Webhook。
 - **底部可拖动灵动岛 + 安全纵深防御**：不遮挡背景页的悬浮状态岛（支持自由拖动、位置记忆、定时自动展开、快捷复制入口与实时保活心跳）；内置白名单路由、写接口同源校验、控制台令牌（`COLAB_CONSOLE_AUTH_TOKEN`）、同端口 `/v1` Fail-Closed 鉴权、Webhook 防内网 SSRF、前后端统一日志脱敏与非 root 容器运行。
 - **在线版本检测与安全远程热更新**：后台定时检查 GitHub Releases 新版本，在顶栏与顶部横幅主动提醒；支持网页一键（或开启空闲自动）拉取官方归档、执行路径安全校验与语法预检、自动备份旧版并完成**不释放运行中 GPU 的原地热重启**，失败自动回滚。
 
@@ -139,8 +140,8 @@ docker compose up -d --build
 1. 在主界面 **「多机任务编排」** 中点击选择模型：
    - 可从 **Drive 已缓存模型** 秒选，或在 **Hugging Face 检索框** 按模态图标（💬 文本 / 👁️ 视觉 / 🎨 图片 / 🎬 视频）筛选公开或门控（可配可选 `HF_TOKEN`）仓库一键部署；
    - 系统会自动核算所需显存并勾选兼容的 GPU 机型池，显存不足、纯 LoRA 陷阱仓或引擎不兼容的机型会自动禁用并给出原因。
-2. 如需同时运行多台机器（最多 5 台），先在「账号与云盘」新增并授权其他 Google 账号，再点击 **「＋ 添加机器」** 为每台机器绑定不同账号、独立模型与 GPU 池；若某账号云端已存在运行中或未认领实例，系统会自动锁止该账号新开按钮以防触发并发配额错误。
-3. 点击 **「启动」**，底部会浮现 **灵动状态岛**，可实时查看抢卡、缓存恢复、服务就绪与双保险保活心跳，并随时展开全量日志排障。
+2. 如需同时运行多台机器（最多 5 台），先在「账号与云盘」新增并授权其他 Google 账号（支持手填独立 GCP Project ID 并一键重检验机），再点击 **「＋ 添加机器」** 为每台机器绑定不同账号、独立模型与 GPU 池；若某账号云端已存在运行中或未认领外部实例，对应机器卡片会自动置灰显示 **「云端管理中」** 并提供快捷跳转，互不阻塞其他就绪机器。
+3. 每台机器卡片自带 **4 项就绪检查**（账号授权 / 账号准入 / 模型与显卡 / 模型来源），未通过项旁边直接提供修复按钮；点击顶部 **「开抢 N 台就绪机器」** 或单卡 **「单独申请此台」** 即可自动放行就绪机器、跳过待处理或云端管理中的机器，并通过底部 **灵动状态岛** 与单卡 3 段进度轨实时查看抢卡、缓存恢复、服务就绪与双保险保活心跳。
 
 ### 第 4 步：接入 AI 客户端与接口验证
 
@@ -251,21 +252,21 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 启动本地开发服务（默认仅监听 127.0.0.1:18888）
+# 推荐使用本地隔离调试脚本（独立端口 18889/18081 + ./private-dev + 禁热更新，绝不碰正式数据）
+bash scripts/dev-local.sh start
+
+# 或直接启动默认端口（默认仅监听 127.0.0.1:18888）
 python3 -B app/server.py
 ```
 
-运行全套自动化测试与脚本校验：
+运行全套自动化测试、契约守卫与脚本校验（对齐 CI）：
 
 ```bash
-# 服务端、统一路由网关与安全回归测试
-python3 -B -m unittest discover -s tests -v
+# 一键全量校验（Shell/Python/内联 JS 语法 + 契约守卫 + 全量单元测试）
+bash scripts/check.sh
 
-# 底层调度、缓存与守护脚本测试
-python3 -B -m unittest discover -s scripts/ninfer/tests -v
-
-# Shell 脚本语法检查
-for f in colab.sh scripts/ninfer/*.sh; do bash -n "$f"; done
+# 改码过程快速自检（<1s）
+bash scripts/check.sh --fast
 ```
 
 ---
@@ -275,20 +276,17 @@ for f in colab.sh scripts/ninfer/*.sh; do bash -n "$f"; done
 ```text
 colab-gpu-console/
 ├── app/
-│   ├── server.py               纯标准库 HTTP 服务、网页向导 API、同端口 /v1 代理、进程调度与安全防护
+│   ├── server.py               纯标准库 HTTP 服务、按机器前置门禁、网页向导 API、同端口 /v1 代理与安全防护
+│   ├── account_pool.py         多账号隔离沙箱、原子凭据管理与 1 账号 1 机准入状态存储
 │   ├── gateway.py              单端口统一 OpenAI 模型路由网关（按 model 路由与同名轮询负载均衡）
 │   ├── updater.py              在线版本检测（GitHub Releases）、归档安全校验与原地热更新回滚引擎
 │   └── model_catalog.py        6 机型显存匹配、Drive 异步索引扫描与 Hugging Face 公开检索
 ├── web/
-│   └── index.html              单页控制台前端（向导配置、多机编排、已有实例管理、灵动状态岛与日志）
-├── scripts/ninfer/
-│   ├── acquire-gpu.sh          多机型抢卡与频控退避脚本（配套 colab_api_assign.py / rate_limiter.py）
-│   ├── deploy-unified*.sh      统一双引擎部署与远端启动脚本（配套 render_unified_config.py）
-│   ├── prepare_drive_token.py  本地短效 Drive API v3 凭据解析（零 rclone 入 Colab）
-│   ├── restore_cache.py        原生 HTTPS 拉取与后台异步原子回传 Drive 缓存
-│   ├── slot_orchestrator.py    多机槽位生命周期总控（配套独立工作进程 slot_worker.py）
-│   ├── keepalive.sh            双保险真保活与独立保活守护（配套 supervise.py / daily-window.sh）
-│   └── (兼容旧版脚本)          deploy-g4*.sh / deploy-a100*.sh / probe-a100.sh 等仅供历史兼容
+│   └── index.html              单页控制台前端（集群指挥条、共享资源区、按机器就绪检查、多机编排与灵动岛）
+├── scripts/
+│   ├── check.sh                一键全量校验脚本（语法、契约守卫与全量单元测试，对齐 CI）
+│   ├── dev-local.sh            本地完全隔离调试脚本（独立端口与 ./private-dev 沙箱）
+│   └── ninfer/                 抢卡、统一部署、原生 Drive API 缓存、多槽调度、上下文兼容代理与保活脚本
 ├── docs/
 │   ├── images/                 脱敏展示截图（桌面深浅色、配置抽屉、CU 止损设置、热更新弹窗与移动端）
 │   ├── architecture.md         v6.2 系统架构、统一路由、缓存与保活机制深度说明

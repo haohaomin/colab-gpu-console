@@ -25,7 +25,12 @@ DEFAULT_ACCOUNT_ID = "default"
 MAX_ACCOUNTS = 5
 MAX_MACHINES = 5
 ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+GCP_PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _ACCOUNTS_LOCK = threading.Lock()
+
+
+def is_valid_gcp_project_id(project_id):
+    return bool(isinstance(project_id, str) and GCP_PROJECT_ID_RE.fullmatch(project_id.strip()))
 
 
 def _now_iso():
@@ -509,6 +514,98 @@ def has_account_project_cache(private_dir, account_id):
         return False
 
 
+def get_account_project_id(private_dir, account_id):
+    """读取指定账号隔离保存的 GCP Quota Project ID（无则返回空字符串）。"""
+    try:
+        p = get_account_project_cache_path(private_dir, account_id)
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+    except (OSError, IndexError, ValueError):
+        pass
+    return ""
+
+
+def set_account_project_id(private_dir, account_id, project_id):
+    """原子写入或清空指定账号隔离的 GCP Quota Project ID（权限 0600）。"""
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        raise ValueError(f"非法账号标识：{account_id!r}")
+    p = get_account_project_cache_path(private_dir, aid)
+    clean = str(project_id or "").strip()
+    if not clean:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return ""
+    if not is_valid_gcp_project_id(clean):
+        raise ValueError("GCP 项目 ID 格式非法（需 6~30 位小写字母/数字/连字符，且以小写字母开头、字母或数字结尾）")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p.parent, 0o700)
+    except OSError:
+        pass
+    tmp = p.parent / f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(clean + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        tmp.replace(p)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return clean
+
+
+def get_account_readiness_path(private_dir, account_id):
+    """返回指定账号准入检查缓存 JSON 路径（仅存非敏感状态与诊断摘要）。"""
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        raise ValueError(f"非法账号标识：{account_id!r}")
+    if aid == DEFAULT_ACCOUNT_ID:
+        return Path(private_dir).expanduser().resolve() / "account-default-readiness.json"
+    return _accounts_dir(private_dir) / aid / "readiness.json"
+
+
+def load_account_readiness(private_dir, account_id):
+    """读取指定账号持久化的准入检查记录（无或损坏返回空字典）。"""
+    try:
+        p = get_account_readiness_path(private_dir, account_id)
+        if not p.is_file():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_account_readiness(private_dir, account_id, payload):
+    """以 0600 原子写入指定账号的准入检查快照（严禁写入任何 OAuth 令牌）。"""
+    p = get_account_readiness_path(private_dir, account_id)
+    clean = dict(payload) if isinstance(payload, dict) else {}
+    clean["updated_at"] = _now_iso()
+    _write_json_0600(p, clean)
+    return clean
+
+
+def clear_account_readiness(private_dir, account_id):
+    """清除指定账号持久化的准入检查快照。"""
+    try:
+        p = get_account_readiness_path(private_dir, account_id)
+        if p.is_file():
+            p.unlink(missing_ok=True)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def has_account_rate_cache(private_dir, account_id):
     """检查指定账号是否存在本地 API 退避冷却文件（非法 ID 安全返回 False）。"""
     try:
@@ -550,6 +647,11 @@ def clear_account_local_caches(private_dir, account_id, clear_project_cache=True
                 errors.append(f"删除 {rate_path.name} 失败：{exc.strerror or type(exc).__name__}")
     except (OSError, ValueError) as exc:
         errors.append(f"定位冷却缓存失败：{type(exc).__name__}")
+    try:
+        if clear_account_readiness(private_dir, aid):
+            cleared_items.append("账号准入体检缓存")
+    except Exception:
+        pass
     return cleared_items, errors
 
 

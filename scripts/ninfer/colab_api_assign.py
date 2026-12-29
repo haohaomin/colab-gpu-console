@@ -78,7 +78,20 @@ def _read_env_project() -> str:
 def _save_project_cache(project_id: str) -> None:
     try:
         PROJECT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        PROJECT_CACHE_FILE.write_text(project_id.strip() + "\n", encoding="utf-8")
+        tmp = PROJECT_CACHE_FILE.with_name(f".{PROJECT_CACHE_FILE.name}.tmp.{os.getpid()}")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(project_id.strip() + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            tmp.replace(PROJECT_CACHE_FILE)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     except OSError:
         pass
 
@@ -430,14 +443,187 @@ def allocate_via_colab_api(
     return 0
 
 
+def probe_account_readiness(project_override: str = "") -> dict:
+    """零扣费探测指定账号的 GCP 工作区项目、Colab API 启用状态与订阅信息（不分配任何运行时）。"""
+    auth, import_err = _ensure_colab_cli_or_reexec()
+    if auth is None:
+        return {
+            "ok": False,
+            "blocker_code": "ENV_ERROR",
+            "detail": import_err,
+            "gcp_project": "",
+            "api_enabled": False,
+            "subscription": {},
+        }
+    try:
+        sess = auth.get_credentials()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "blocker_code": "AUTH_EXPIRED",
+            "detail": f"读取或刷新 Colab 登录凭据失败：{type(exc).__name__}: {exc}",
+            "gcp_project": "",
+            "api_enabled": False,
+            "subscription": {},
+        }
+
+    forced_pid = str(project_override or "").strip()
+    project_id = ""
+    api_enabled = False
+    sub_data = {}
+
+    if forced_pid:
+        probe = sess.get(
+            f"{API_BASE}/subscription",
+            headers={"X-Goog-User-Project": forced_pid, "Accept": "application/json"},
+            timeout=12,
+        )
+        if probe.status_code == 200:
+            project_id = forced_pid
+            api_enabled = True
+            _save_project_cache(forced_pid)
+            try:
+                sub_data = probe.json() or {}
+            except Exception:
+                sub_data = {}
+        else:
+            if _ensure_api_enabled(sess, forced_pid):
+                probe2 = sess.get(
+                    f"{API_BASE}/subscription",
+                    headers={"X-Goog-User-Project": forced_pid, "Accept": "application/json"},
+                    timeout=12,
+                )
+                if probe2.status_code == 200:
+                    project_id = forced_pid
+                    api_enabled = True
+                    _save_project_cache(forced_pid)
+                    try:
+                        sub_data = probe2.json() or {}
+                    except Exception:
+                        sub_data = {}
+                else:
+                    raw_msg = (probe2.text or "")[:240]
+                    code = "WORKSPACE_BLOCKED" if "workspace" in raw_msg.lower() else (
+                        "BILLING_PENDING" if "billing" in raw_msg.lower() else "API_NOT_ENABLED"
+                    )
+                    return {
+                        "ok": False,
+                        "blocker_code": code,
+                        "detail": f"项目 {forced_pid} 探测失败（HTTP {probe2.status_code}）：{raw_msg}",
+                        "gcp_project": forced_pid,
+                        "api_enabled": False,
+                        "subscription": {},
+                    }
+            else:
+                raw_msg = (probe.text or "")[:240]
+                low_msg = raw_msg.lower()
+                if "billing" in low_msg or "payment" in low_msg:
+                    code = "BILLING_PENDING"
+                elif "workspace" in low_msg or "organization" in low_msg:
+                    code = "WORKSPACE_BLOCKED"
+                elif probe.status_code == 404:
+                    code = "NO_GCP_PROJECT"
+                else:
+                    code = "API_NOT_ENABLED"
+                return {
+                    "ok": False,
+                    "blocker_code": code,
+                    "detail": f"无法在指定项目 {forced_pid} 上验证或启用 {SERVICE_NAME}（HTTP {probe.status_code}）：{raw_msg}",
+                    "gcp_project": forced_pid,
+                    "api_enabled": False,
+                    "subscription": {},
+                }
+    else:
+        try:
+            project_id = discover_quota_project(sess)
+            api_enabled = True
+        except Exception as exc:
+            err_txt = str(exc)
+            low = err_txt.lower()
+            if "未能" in err_txt or "service_disabled" in low or "手动启用" in err_txt:
+                code = "API_NOT_ENABLED"
+            elif "workspace" in low or "organization" in low:
+                code = "WORKSPACE_BLOCKED"
+            else:
+                code = "NO_GCP_PROJECT"
+            return {
+                "ok": False,
+                "blocker_code": code,
+                "detail": err_txt,
+                "gcp_project": "",
+                "api_enabled": False,
+                "subscription": {},
+            }
+        try:
+            probe = sess.get(
+                f"{API_BASE}/subscription",
+                headers={"X-Goog-User-Project": project_id, "Accept": "application/json"},
+                timeout=12,
+            )
+            if probe.status_code == 200:
+                sub_data = probe.json() or {}
+            else:
+                raw_msg = (probe.text or "")[:240]
+                low = raw_msg.lower()
+                if probe.status_code in (403, 404) and PROJECT_CACHE_FILE.is_file():
+                    try:
+                        PROJECT_CACHE_FILE.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if probe.status_code == 401:
+                    code = "AUTH_EXPIRED"
+                elif "billing" in low or "payment" in low:
+                    code = "BILLING_PENDING"
+                elif "workspace" in low or "organization" in low:
+                    code = "WORKSPACE_BLOCKED"
+                elif probe.status_code == 404:
+                    code = "NO_GCP_PROJECT"
+                else:
+                    code = "API_NOT_ENABLED"
+                return {
+                    "ok": False,
+                    "blocker_code": code,
+                    "detail": f"项目 {project_id} 订阅/API 探测未通过（HTTP {probe.status_code}）：{raw_msg}",
+                    "gcp_project": project_id,
+                    "api_enabled": False,
+                    "subscription": {},
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "blocker_code": "NETWORK_ERROR",
+                "detail": f"探测项目 {project_id} 订阅接口网络异常：{type(exc).__name__}",
+                "gcp_project": project_id,
+                "api_enabled": False,
+                "subscription": {},
+            }
+
+    return {
+        "ok": True,
+        "blocker_code": "",
+        "detail": f"GCP 工作区项目 {project_id} 已就绪且已启用 {SERVICE_NAME}",
+        "gcp_project": project_id,
+        "api_enabled": api_enabled,
+        "subscription": sub_data if isinstance(sub_data, dict) else {},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-s", "--session", required=True, help="会话名称（如 g4-ninfer / a100-ninfer）")
+    parser.add_argument("-s", "--session", default="", help="会话名称（如 g4-ninfer / a100-ninfer）")
     parser.add_argument("--gpu", default=None, help="GPU 型号（T4/L4/G4/A100/H100）")
     parser.add_argument("--tpu", default=None, help="TPU 型号（V5E1/V6E1）")
     parser.add_argument("--high-mem", action="store_true", help="请求高内存规格（仅 NONE/T4/A100 生效）")
     parser.add_argument("--timeout", type=int, default=95, help="LRO 等待超时秒数（默认 95）")
+    parser.add_argument("--probe-readiness", action="store_true", help="零扣费探测当前账号 GCP 工作区项目与 Colab API 启用状态并输出 JSON")
+    parser.add_argument("--project", default="", help="配合 --probe-readiness 手动指定待验证的 GCP Project ID")
     args = parser.parse_args()
+    if args.probe_readiness:
+        res = probe_account_readiness(project_override=args.project)
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get("ok") else 1)
+    if not args.session:
+        parser.error("未启用 --probe-readiness 时必须指定 -s/--session")
     sys.exit(
         allocate_via_colab_api(
             session_name=args.session,
