@@ -299,7 +299,7 @@ BUILTIN_MODELS = [
             },
         ],
         "builtin": True,
-        "note": "NInfer-all 双文件版（主权重 + BF16 N-gram 表，共 54.2 GiB，兼容 A100/H100/G4）",
+        "note": "NInfer-all 双文件版（主权重 + BF16 N-gram 表，共 54.2 GiB，A100 80G 推荐；G4 96G 强烈优先选上方满血 allowA4 · 512K）",
     },
 ]
 
@@ -829,6 +829,7 @@ def _sanitize_allow_patterns(patterns, strict=False):
 _VISION_MEMORY_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
 _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
+_NINFER_ALL_KV_DTYPES = frozenset({"bf16", "int8"})
 
 
 def _parse_strict_int_range(val, low, high):
@@ -943,8 +944,11 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
             sv = v.strip().lower()
             if not sv:
                 continue
-            if sv not in _LLM_KV_DTYPES:
+            allowed_kv = _NINFER_ALL_KV_DTYPES if eng == "ninfer-all" else _LLM_KV_DTYPES
+            if sv not in allowed_kv:
                 if strict:
+                    if eng == "ninfer-all":
+                        raise ValueError(f"引擎 ninfer-all 不支持 engine_args.kv_dtype={v!r}（仅允许 bf16/int8，避免 Ampere 架构数值异常）")
                     raise ValueError(f"非法的 engine_args.kv_dtype（仅允许 fp8/bf16/int8）：{v!r}")
                 continue
             clean[k] = sv

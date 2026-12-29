@@ -630,6 +630,13 @@ class TestCatalogRenderAndSupervise(unittest.TestCase):
             mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-allowa4", "engine_args": {"kv_dtype": "fp4\nmalicious"}}, strict=True)
         with self.assertRaises(ValueError):
             mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-allowa4", "engine_args": {"max_concurrency": True}}, strict=True)
+        # ninfer-all 严禁误选 fp8（Ampere 等硬件不支持原生 fp8 KV，易引发乱码崩坏）；非严格模式自动丢弃，ninfer 仍允许 fp8
+        with self.assertRaises(ValueError):
+            mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-iq3-xxs-v3", "engine_args": {"kv_dtype": "fp8"}}, strict=True)
+        norm_drop_fp8 = mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-iq3-xxs-v3", "engine_args": {"kv_dtype": "fp8"}}, strict=False)
+        self.assertNotIn("kv_dtype", norm_drop_fp8.get("engine_args") or {})
+        norm_ninfer_fp8 = mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-allowa4", "engine_args": {"kv_dtype": "fp8"}}, strict=True)
+        self.assertEqual(norm_ninfer_fp8["engine_args"]["kv_dtype"], "fp8")
 
         spec = mc_mod.build_deploy_spec("a100", {"selectedModel": norm})
         self.assertEqual(spec["schema_version"], 1)
@@ -639,6 +646,11 @@ class TestCatalogRenderAndSupervise(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
+            # render_unified_config 同样拦截 ninfer-all 的 fp8（含 engine_args 与 KV_DTYPE 环境变量）
+            with self.assertRaises(SystemExit):
+                ruc_mod.render_config(dict(spec, engine_args={"kv_dtype": "fp8"}), out_dir, env={"API_TOKEN": "tok-1"})
+            with self.assertRaises(SystemExit):
+                ruc_mod.render_config(dict(spec, engine_args={}), out_dir, env={"API_TOKEN": "tok-1", "KV_DTYPE": "fp8"})
             # 未启 compat_proxy 时保持 18080；启用 compat_proxy 时切 18081 而 frpc 仍为 18080
             env = {"API_TOKEN": "tok-1", "VPS_HOST": "vps.example.com", "FRP_TOKEN": "frp-1", "FRP_LB_GROUP": "ninfer-256k"}
             ruc_mod.render_config(spec, out_dir, env=env)

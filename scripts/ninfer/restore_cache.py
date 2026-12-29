@@ -70,6 +70,15 @@ MODELS = {
 }
 BUILD = {'g4': Path('build/rtx5090-release'), 'a100': Path('build')}
 SERVER = Path('apps/ninfer-serve')
+NINFER_ALL_ARCH_BY_GPU = {
+    'a100': 'sm80',
+    'a100_std': 'sm80',
+    'h100': 'sm90',
+    'g4': 'sm120',
+    'l4': 'sm89',
+    't4': 'sm75',
+}
+ARCH_MARKER_FILE = '.gpu-arch'
 MOUNT = Path('/content/drive')
 _DRIVE_DIR_NAME = (os.environ.get("DRIVE_MODELS_DIR") or "LLM_Models").strip()
 if not _DRIVE_DIR_NAME or "/" in _DRIVE_DIR_NAME or "\\" in _DRIVE_DIR_NAME or ".." in _DRIVE_DIR_NAME:
@@ -898,13 +907,26 @@ def backup_a100(root, drive):
         publish(root / 'models' / weight.name, drive, weight)
 
 
+def resolve_ninfer_all_runtime(gpu_id):
+    """按实际 GPU 架构解析 ninfer-all 预编译运行时归档，严禁将 A100 sm80 二进制误用于 G4/H100 等跨架构 GPU。"""
+    gid = str(gpu_id or '').strip().lower()
+    if gid in ('', 'a100', 'a100_std'):
+        return 'sm80', RUNTIME['a100']
+    arch = NINFER_ALL_ARCH_BY_GPU.get(gid)
+    if not arch:
+        return gid or 'unknown', None
+    # 非 A100 架构仅匹配对应架构专属缓存包（由首次本机源码编译后后台回传 Drive）
+    return arch, Asset(f'ninfer-all-build-ubuntu2404-cuda13.0-{arch}.tar.zst', 0, '')
+
+
 def unpack(archive, dest, gpu):
     start = time.monotonic()
     dest.mkdir(parents=True, exist_ok=True)
     final = dest / BUILD[gpu]
+    use_zstd = str(archive.name).lower().endswith('.zst') or gpu == 'g4'
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         stage = Path(tmp)
-        if gpu == 'g4':
+        if use_zstd:
             with subprocess.Popen(['zstd', '-dc', str(archive)], stdout=subprocess.PIPE) as zstd:
                 subprocess.run(['tar', '-xf', '-', '-C', tmp], stdin=zstd.stdout, check=True)
                 if zstd.wait():
@@ -945,6 +967,47 @@ def runtime(root, gpu, drive, api_cfg=None):
     return True
 
 
+def runtime_for_ninfer_all(root, gpu_id, drive, api_cfg=None):
+    """按目标 GPU 架构安全恢复 ninfer-all 运行时：严禁跨架构复用 sm80 二进制，避免 Blackwell/Hopper 数值崩坏。"""
+    arch, asset = resolve_ninfer_all_runtime(gpu_id)
+    dest = root / 'ninfer-all'
+    build_dir = dest / BUILD['a100']
+    binary = build_dir / SERVER
+    marker = build_dir / ARCH_MARKER_FILE
+    start = time.monotonic()
+
+    if binary.is_file() and os.access(binary, os.X_OK):
+        recorded = ''
+        if marker.is_file():
+            try:
+                recorded = marker.read_text(encoding='utf-8').strip().lower()
+            except OSError:
+                recorded = ''
+        # 有架构标记时必须精确一致；无标记历史目录仅兼容 sm80（A100），非 A100 绝不盲目复用
+        if (recorded and recorded == arch) or (not recorded and arch == 'sm80'):
+            log('runtime', f'ninfer-all-{arch}', start, 'local')
+            return True
+        log('runtime', f'ninfer-all-{arch}', start, f'arch-mismatch-{recorded or "unmarked"}')
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+    if asset is None:
+        log('runtime', f'ninfer-all-{arch}', start, 'fallback-UnsupportedArch')
+        return False
+
+    try:
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            archive = fetch(asset, Path(tmp), drive, api_cfg=api_cfg)
+            unpack(archive, dest, 'a100')
+        try:
+            marker.write_text(f'{arch}\n', encoding='utf-8')
+        except OSError:
+            pass
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        log('runtime', f'ninfer-all-{arch}', start, f'fallback-{type(exc).__name__}')
+        return False
+    return True
+
+
 def restore(root, gpu, drive):
     start = time.monotonic()
     api_cfg = load_drive_api_config()
@@ -979,13 +1042,14 @@ def restore_from_spec(root, spec_path, drive, hf_token_path=None, drive_api_path
     start = time.monotonic()
     sources = {}
     runtime_ready = True
+    gpu_id = str(spec.get('gpu_id') or '').strip().lower()
     api_cfg = load_drive_api_config(Path(drive_api_path) if drive_api_path else DRIVE_API_CONF)
     with ThreadPoolExecutor(max_workers=2) as pool:
         build_future = None
         if engine == 'ninfer':
             build_future = pool.submit(runtime, root, 'g4', drive, api_cfg)
         elif engine == 'ninfer-all':
-            build_future = pool.submit(runtime, root, 'a100', drive, api_cfg)
+            build_future = pool.submit(runtime_for_ninfer_all, root, gpu_id, drive, api_cfg)
 
         weight_futures = [
             (asset.name, pool.submit(fetch_with_source, asset, root / 'models', drive, api_cfg, hf_token_path))

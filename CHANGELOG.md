@@ -1,5 +1,15 @@
 # 更新日志（Changelog）
 
+## [6.3.7] - 2026-12-29
+
+### 关键缺陷修复与防呆优化
+
+- **根治 G4（Blackwell `sm_120`）/ H100（Hopper `sm_90`）部署 `ninfer-all` 错用 A100 `sm_80` 预编译二进制导致推理乱码崩坏的问题**：
+  - `scripts/ninfer/restore_cache.py` 新增按实际 `gpu_id` 严格隔离 `ninfer-all` 预编译运行时归档机制与 `.gpu-arch` 本地架构标记：仅 `a100` / `a100_std` 复用既有 `sm80` 预编译包，G4（`sm120`）/ H100（`sm90`）绝不跨架构复用 `sm80`（遇错配残留自动清理重建），改为匹配专属架构缓存包 `ninfer-all-build-ubuntu2404-cuda13.0-<arch>.tar.zst` 或回退本机精准架构源码编译。
+  - `scripts/ninfer/deploy-unified-remote.sh` 在 `ninfer-all` 源码编译时按本机 GPU 架构显式传入 `-DCMAKE_CUDA_ARCHITECTURES` 并写入 `.gpu-arch` 标记，上线健康 `200` 后低优先级后台自动打包回传该架构 `.tar.zst` 至 Google Drive，二次部署即享秒级复用。
+- **`ninfer-all` KV 缓存精度防呆与 G4 选型提示**：
+  - `app/model_catalog.py`、`scripts/ninfer/render_unified_config.py` 与 `web/index.html` 联合禁止 `ninfer-all` 选用 `fp8` KV 精度（仅允许 `bf16` / `int8`），并在内置模型说明中明确提示 G4 96G 优先选择满血 `allowA4`（512K · 原生 Blackwell 运行时）。
+
 ## [6.3.6] - 2026-12-29
 
 ### 新增特性与关键修复

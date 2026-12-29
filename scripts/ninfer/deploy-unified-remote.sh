@@ -23,6 +23,7 @@ HANDOFF_SUPERVISE=0
 FAILED_WRITTEN=0
 SD_SERVER_FRESH_INSTALL=0
 VLLM_OMNI_FRESH_INSTALL=0
+NINFER_ALL_FRESH_BUILD=0
 ACTIVE_DRV_HDR=""
 ACTIVE_DRV_DEST=""
 ACTIVE_GET_PIP_TMP=""
@@ -74,10 +75,20 @@ if [ -f "${CONTENT_ROOT}/.hf-token" ]; then
 fi
 
 ENGINE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("engine","ninfer"))' "$SPEC_FILE")"
+GPU_ID="$(python3 -c 'import json, sys; print(str(json.load(open(sys.argv[1])).get("gpu_id") or "").strip().lower())' "$SPEC_FILE")"
 AUTO_CACHE="$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1])).get("auto_cache_drive", True) else "false")' "$SPEC_FILE")"
 DRIVE_MODELS_DIR="$(python3 -c 'import json, sys; d = str(json.load(open(sys.argv[1])).get("drive_models_dir") or "").strip(); print(d if (d and "/" not in d and "\\" not in d and ".." not in d) else "LLM_Models")' "$SPEC_FILE")"
 export DRIVE_MODELS_DIR
-log "开始远端统一部署流程（批次：${DEPLOY_ID}，引擎：${ENGINE}，自动回传 Drive：${AUTO_CACHE}，云盘目录：${DRIVE_MODELS_DIR}）"
+NINFER_ALL_ARCH=""
+NINFER_ALL_CUDA_ARCH=""
+case "$GPU_ID" in
+  a100|a100_std) NINFER_ALL_ARCH="sm80"; NINFER_ALL_CUDA_ARCH="80" ;;
+  h100) NINFER_ALL_ARCH="sm90"; NINFER_ALL_CUDA_ARCH="90" ;;
+  g4) NINFER_ALL_ARCH="sm120"; NINFER_ALL_CUDA_ARCH="120" ;;
+  l4) NINFER_ALL_ARCH="sm89"; NINFER_ALL_CUDA_ARCH="89" ;;
+  t4) NINFER_ALL_ARCH="sm75"; NINFER_ALL_CUDA_ARCH="75" ;;
+esac
+log "开始远端统一部署流程（批次：${DEPLOY_ID}，机型：${GPU_ID:-unknown}，引擎：${ENGINE}，自动回传 Drive：${AUTO_CACHE}，云盘目录：${DRIVE_MODELS_DIR}）"
 
 # 0. 磁盘水位前置 Fail-Fast 检查（S10）：拉取权重前核验可用空间 >= 缺失资产总大小 + 安全余量（默认 8 GiB）
 check_disk_headroom() {
@@ -528,15 +539,20 @@ elif [ "$ENGINE" = "ninfer" ]; then
   [ -x "${CONTENT_ROOT}/ninfer/build/rtx5090-release/apps/ninfer-serve" ] || fail "缺少 ninfer-serve"
 elif [ "$ENGINE" = "ninfer-all" ]; then
   if [ "$rc" -eq 10 ]; then
-    log "未找到预编译 NInfer-all 二进制，回退源码编译"
+    log "未找到匹配架构（${NINFER_ALL_ARCH:-native}）的预编译 NInfer-all 二进制，回退本机源码编译"
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
       build-essential cmake ninja-build pkg-config libjpeg-dev libavformat-dev \
       libavcodec-dev libavutil-dev libswscale-dev libhwloc-dev liburing-dev \
       libcurl4-openssl-dev ffmpeg >/dev/null 2>&1 || fail "安装 NInfer-all 编译依赖"
     [ -d "${CONTENT_ROOT}/ninfer-all/.git" ] || git clone --depth 1 https://github.com/Neroued/ninfer-all.git "${CONTENT_ROOT}/ninfer-all" || fail "克隆 ninfer-all"
     cd "${CONTENT_ROOT}/ninfer-all"
-    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release || fail "CMake 配置"
+    rm -rf build
+    CMAKE_ARCH_ARGS=()
+    [ -n "$NINFER_ALL_CUDA_ARCH" ] && CMAKE_ARCH_ARGS+=("-DCMAKE_CUDA_ARCHITECTURES=${NINFER_ALL_CUDA_ARCH}")
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${CMAKE_ARCH_ARGS[@]}" || fail "CMake 配置"
     cmake --build build -j"$(nproc)" || fail "编译 ninfer-all"
+    [ -n "$NINFER_ALL_ARCH" ] && printf '%s\n' "$NINFER_ALL_ARCH" > "${CONTENT_ROOT}/ninfer-all/build/.gpu-arch"
+    NINFER_ALL_FRESH_BUILD=1
   elif [ "$rc" -ne 0 ]; then
     fail "NInfer-all 缓存恢复失败 rc=$rc"
   fi
@@ -586,6 +602,16 @@ if [ "$AUTO_CACHE" = "true" ]; then
           log "后台低优先级打包并回传 sd-server-ubuntu-x64-cuda12.tar.gz 至 Drive"
           if nice -n 15 tar -czf "$BACKFILL_ARC" -C "${CONTENT_ROOT}/sd.cpp" .; then
             nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-archive "$BACKFILL_ARC" --remote-name "sd-server-ubuntu-x64-cuda12.tar.gz" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
+          fi
+          rm -f "$BACKFILL_ARC"
+          BACKFILL_ARC=""
+        fi
+        if [ "$NINFER_ALL_FRESH_BUILD" -eq 1 ] && [ -n "$NINFER_ALL_ARCH" ] && [ "$NINFER_ALL_ARCH" != "sm80" ] && [ -x "${CONTENT_ROOT}/ninfer-all/build/apps/ninfer-serve" ]; then
+          BACKFILL_ARC="$(mktemp /tmp/ninfer-all-backfill.XXXXXX)"
+          REMOTE_ARC_NAME="ninfer-all-build-ubuntu2404-cuda13.0-${NINFER_ALL_ARCH}.tar.zst"
+          log "后台低优先级打包并回传 ${REMOTE_ARC_NAME} 至 Drive"
+          if nice -n 15 tar -cf - -C "${CONTENT_ROOT}/ninfer-all" build | nice -n 15 zstd -f -T0 -3 -q -o "$BACKFILL_ARC"; then
+            nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-archive "$BACKFILL_ARC" --remote-name "$REMOTE_ARC_NAME" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
           fi
           rm -f "$BACKFILL_ARC"
           BACKFILL_ARC=""

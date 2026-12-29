@@ -31,6 +31,7 @@ SAFE_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
 SAFE_FRP_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 LLM_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp"})
 VALID_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
+VALID_NINFER_ALL_KV_DTYPES = frozenset({"bf16", "int8"})
 NINFER_ALLOWED_ENGINE_ARGS = frozenset({
     "max_concurrency",
     "kv_dtype",
@@ -276,8 +277,8 @@ def _validate_ninfer_all_engine_args(raw_args) -> dict:
             if not isinstance(val, str):
                 sys.exit(f"非法的 ninfer-all engine_args.kv_dtype：{val!r}")
             sval = no_control_chars(val, "engine_args.kv_dtype").strip().lower()
-            if sval not in VALID_LLM_KV_DTYPES:
-                sys.exit(f"非法的 ninfer-all engine_args.kv_dtype：{val!r}")
+            if sval not in VALID_NINFER_ALL_KV_DTYPES:
+                sys.exit(f"非法的 ninfer-all engine_args.kv_dtype（仅允许 bf16/int8）：{val!r}")
             cleaned[k] = sval
         elif k == "vision":
             cleaned[k] = _validate_bool(val, "engine_args.vision")
@@ -617,8 +618,8 @@ def render_config(spec: dict, out_dir: Path, env=None):
         else:
             raw_kv = no_control_chars(str(source_env.get("KV_DTYPE", "bf16")), "KV_DTYPE").strip().lower()
             kv_dtype = raw_kv or "bf16"
-            if kv_dtype not in VALID_LLM_KV_DTYPES:
-                sys.exit(f"非法的环境变量 KV_DTYPE：{source_env.get('KV_DTYPE')!r}")
+            if kv_dtype not in VALID_NINFER_ALL_KV_DTYPES:
+                sys.exit(f"非法的环境变量 KV_DTYPE（ninfer-all 仅允许 bf16/int8）：{source_env.get('KV_DTYPE')!r}")
         vision_enabled = ea.get("vision", True)
         lines = [f"model = {model_path}"]
         if ngram_path:

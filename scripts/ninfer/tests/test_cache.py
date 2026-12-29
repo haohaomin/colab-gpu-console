@@ -166,3 +166,52 @@ esac
         self.assertEqual(mount('yes'), 0)
         self.assertEqual(mount('yes'), 0)
         self.assertEqual((self.root / 'events').read_text().splitlines().count('drivemount'), 2)
+
+    def test_ninfer_all_never_reuses_sm80_binary_on_g4_or_h100(self):
+        """回归防呆：G4(sm120) / H100(sm90) 跑 ninfer-all 绝不能误复用 A100 的 sm80 预编译包。"""
+        import json
+
+        drive = self.root / 'drive/MyDrive/LLM_Models'
+        drive.mkdir(parents=True)
+        vm = self.root / 'content'
+        vm.mkdir()
+
+        # 仅在 Drive 放置 A100 sm80 预编译包与合法权重
+        sm80_pkg = self.package('a100', 'build/apps/ninfer-serve')
+        sm80_pkg = sm80_pkg.rename(drive / 'ninfer-all-build-ubuntu2404-cuda13.0-sm80.tar.gz')
+        sm80_asset = cache.Asset(
+            sm80_pkg.name,
+            sm80_pkg.stat().st_size,
+            hashlib.sha256(sm80_pkg.read_bytes()).hexdigest(),
+        )
+        weight_path = drive / 'model.ninfer'
+        weight_path.write_bytes(b'good')
+        weight_sha = hashlib.sha256(b'good').hexdigest()
+
+        spec_base = {
+            'engine': 'ninfer-all',
+            'assets': [{'role': 'model', 'name': 'model.ninfer', 'size': 4, 'sha256': weight_sha}],
+        }
+
+        with patch.dict(os.environ, PATH='/bin:/usr/bin:/opt/homebrew/bin'), \
+                patch.dict(cache.RUNTIME, a100=sm80_asset):
+            # 1) A100 应命中 sm80 预编译包并写入 .gpu-arch=sm80
+            spec_a100 = vm / 'spec-a100.json'
+            spec_a100.write_text(json.dumps({**spec_base, 'gpu_id': 'a100'}), encoding='utf-8')
+            self.assertTrue(cache.restore_from_spec(vm, spec_a100, drive))
+            self.assertEqual((vm / 'ninfer-all/build/.gpu-arch').read_text(encoding='utf-8').strip(), 'sm80')
+
+            # 2) G4 (sm120) 即使本地已有 sm80 残留二进制、Drive 有 sm80 包，也必须拒绝复用并清理后回退源码编译（返回 False）
+            spec_g4 = vm / 'spec-g4.json'
+            spec_g4.write_text(json.dumps({**spec_base, 'gpu_id': 'g4'}), encoding='utf-8')
+            self.assertFalse(cache.restore_from_spec(vm, spec_g4, drive))
+            self.assertFalse((vm / 'ninfer-all/build/apps/ninfer-serve').exists())
+
+            # 3) H100 (sm90) 同样不能复用 sm80，若 Drive 存在专属 sm90.tar.zst 则应精准恢复并标记 sm90
+            sm90_pkg = self.package('g4', 'build/apps/ninfer-serve')
+            sm90_pkg = sm90_pkg.rename(drive / 'ninfer-all-build-ubuntu2404-cuda13.0-sm90.tar.zst')
+            spec_h100 = vm / 'spec-h100.json'
+            spec_h100.write_text(json.dumps({**spec_base, 'gpu_id': 'h100'}), encoding='utf-8')
+            self.assertTrue(cache.restore_from_spec(vm, spec_h100, drive))
+            self.assertTrue(os.access(vm / 'ninfer-all/build/apps/ninfer-serve', os.X_OK))
+            self.assertEqual((vm / 'ninfer-all/build/.gpu-arch').read_text(encoding='utf-8').strip(), 'sm90')
