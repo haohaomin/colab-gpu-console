@@ -14,6 +14,7 @@
 from collections import OrderedDict
 from email.message import Message
 import gzip
+import hashlib
 import http.client
 import http.server
 import hmac
@@ -40,15 +41,17 @@ def _parse_positive_float_env(name, default):
     return float(default)
 
 
-MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB 文本请求体上限防打爆内存
+MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB 文本请求体上限（适配长上下文对话）
 MAX_MEDIA_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB 图片/视频媒体请求体上限
 MAX_VIDEO_CREATE_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB 视频创建 JSON 响应解析上限
 MAX_CONCURRENT_REQUESTS = 64
 CLIENT_READ_TIMEOUT_SEC = 30.0
-UPSTREAM_STREAM_TIMEOUT_SEC = 300.0
+UPSTREAM_STREAM_TIMEOUT_SEC = _parse_positive_float_env("COLAB_GATEWAY_STREAM_TIMEOUT_SEC", 600.0)
 UPSTREAM_MEDIA_TIMEOUT_SEC = _parse_positive_float_env("COLAB_GATEWAY_MEDIA_TIMEOUT_SEC", 600.0)
 MAX_VIDEO_TASK_ROUTES = 2000
 VIDEO_TASK_TTL_SEC = 7200.0
+MAX_SESSION_ROUTES = 2000
+SESSION_ROUTE_TTL_SEC = 7200.0
 HOP_BY_HOP_HEADERS = frozenset({
     "connection",
     "keep-alive",
@@ -66,6 +69,243 @@ _VIDEO_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RESERVED_VIDEO_PATH_SEGMENTS = frozenset({"generations"})
 _MAX_MULTIPART_HEADER_BYTES = 16 * 1024
 _MAX_MULTIPART_MODEL_VALUE_BYTES = 4096
+_MODEL_CONTEXT_SUFFIX_RE = re.compile(r"\[[0-9]+[kKmM]\]$")
+_CHUNK_HEX_RE = re.compile(r"^[0-9a-fA-F]{1,16}$")
+_MAX_CHUNK_LINE_BYTES = 8192
+_MAX_CHUNK_TRAILERS = 64
+
+
+def strip_model_context_suffix(model_name):
+    """剥离模型名尾部的上下文修饰符（如 qwen4-35b-a3b-uncensored[1m] -> qwen4-35b-a3b-uncensored）。"""
+    s = str(model_name or "").strip()
+    if not s:
+        return ""
+    return _MODEL_CONTEXT_SUFFIX_RE.sub("", s).strip()
+
+
+def rewrite_json_model_for_route(content_type, body, requested_model, route):
+    """当请求体为 JSON 且 model 含 [1m] 等后缀或命中槽位别名时，仅改写顶层 model 为目标槽位真实 model_id（不碰 messages）。"""
+    if not body or not isinstance(route, dict):
+        return body
+    ct_low = str(content_type or "").lower()
+    if "multipart/form-data" in ct_low:
+        return body
+    target_model = str(route.get("model_id") or "").strip()
+    req_raw = str(requested_model or "").strip()
+    if not target_model or not req_raw or req_raw == target_model:
+        return body
+    req_stripped = strip_model_context_suffix(req_raw)
+    aliases_low = {str(a).strip().lower() for a in (route.get("aliases") or []) if str(a).strip()}
+    should_rewrite = (
+        req_stripped.lower() == target_model.lower()
+        or req_raw.lower() in aliases_low
+        or req_stripped.lower() in aliases_low
+    )
+    if not should_rewrite:
+        return body
+    try:
+        payload = json.loads(body.decode("utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("model"), str) and payload["model"] != target_model:
+            payload["model"] = target_model
+            return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        pass
+    return body
+
+
+def _get_header_ci(headers, name):
+    """大小写无关地读取请求头，兼容 HTTPMessage 与普通 dict。"""
+    if not headers:
+        return ""
+    val = headers.get(name) if hasattr(headers, "get") else None
+    if val is not None:
+        return str(val).strip()
+    low = name.lower()
+    items = headers.items() if hasattr(headers, "items") else ()
+    for k, v in items:
+        if str(k).lower() == low:
+            return str(v or "").strip()
+    return ""
+
+
+def read_chunked_body(rfile, max_bytes):
+    """按 HTTP/1.1 chunked 规范安全流式读取请求体，超限立即返回 413 而不耗尽内存。"""
+    limit = max(0, int(max_bytes or 0))
+    buf = bytearray()
+    try:
+        while True:
+            line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+            if not line:
+                return None, "chunked 请求体提前结束", 400
+            if len(line) > _MAX_CHUNK_LINE_BYTES or not line.endswith(b"\n"):
+                return None, "chunked 块头过长或格式错误", 400
+            raw_line = line[:-2] if line.endswith(b"\r\n") else line[:-1]
+            size_part = raw_line.split(b";", 1)[0].strip()
+            try:
+                size_text = size_part.decode("ascii")
+            except UnicodeDecodeError:
+                return None, "无效的 chunked 块大小", 400
+            if not _CHUNK_HEX_RE.fullmatch(size_text):
+                return None, "无效的 chunked 块大小", 400
+            chunk_size = int(size_text, 16)
+
+            if chunk_size == 0:
+                # 读取并跳过可选 trailer headers，直至空行结束
+                for _ in range(_MAX_CHUNK_TRAILERS + 1):
+                    tline = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                    if not tline or tline in (b"\r\n", b"\n"):
+                        return bytes(buf), "", 200
+                    if len(tline) > _MAX_CHUNK_LINE_BYTES or not tline.endswith(b"\n"):
+                        return None, "chunked 尾部头格式错误", 400
+                return None, "chunked 尾部头过多", 400
+
+            if len(buf) + chunk_size > limit:
+                return None, f"请求体超出限制（最大 {limit // (1024 * 1024)} MiB）", 413
+
+            remaining = chunk_size
+            while remaining > 0:
+                piece = rfile.read(min(remaining, 65536))
+                if not piece:
+                    return None, "chunked 请求体数据不完整", 400
+                buf.extend(piece)
+                remaining -= len(piece)
+
+            # 消费 chunk 结尾的 CRLF（兼容裸 LF）
+            term1 = rfile.read(1)
+            if term1 == b"\r":
+                term2 = rfile.read(1)
+                if term2 != b"\n":
+                    return None, "chunked 块结尾缺少 LF", 400
+            elif term1 != b"\n":
+                return None, "chunked 块结尾缺少换行符", 400
+    except (socket.timeout, TimeoutError):
+        return None, "读取 chunked 请求体超时", 408
+    except OSError:
+        return None, "读取 chunked 请求体失败", 400
+
+
+def _extract_text_preview(content, max_chars=2048):
+    """从消息内容（字符串或内容块数组）中提取稳定文本前缀，跳过图片二进制数据。"""
+    if isinstance(content, str):
+        return content[:max_chars]
+    if isinstance(content, list):
+        parts = []
+        acc = 0
+        for blk in content:
+            if acc >= max_chars:
+                break
+            if isinstance(blk, str):
+                seg = blk[: max_chars - acc]
+                if seg:
+                    parts.append(seg)
+                    acc += len(seg)
+            elif isinstance(blk, dict):
+                btype = str(blk.get("type") or "").lower()
+                if btype in ("image", "image_url", "input_image"):
+                    continue
+                txt = blk.get("text")
+                if isinstance(txt, str) and txt:
+                    seg = txt[: max_chars - acc]
+                    parts.append(seg)
+                    acc += len(seg)
+                elif btype == "tool_result":
+                    sub = _extract_text_preview(blk.get("content"), max_chars - acc)
+                    if sub:
+                        parts.append(sub)
+                        acc += len(sub)
+        return "\n".join(parts)
+    return ""
+
+
+def _estimate_json_text_chars(obj, depth=0):
+    """保守估算 JSON 文本有效字符数，跳过超长 base64 图片 data/url 字段。"""
+    if depth > 16 or obj is None:
+        return 0
+    if isinstance(obj, str):
+        if obj.startswith("data:image/") and len(obj) > 256:
+            return 0
+        return len(obj)
+    if isinstance(obj, list):
+        total = 0
+        for item in obj:
+            total += _estimate_json_text_chars(item, depth + 1)
+        return total
+    if isinstance(obj, dict):
+        btype = str(obj.get("type") or "").lower()
+        if btype in ("image", "image_url", "input_image"):
+            # 图片块不按 base64 字符算成海量文本 token，仅计保守视觉占位开销
+            return 1024
+        total = 0
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl == "data" and isinstance(v, str) and (len(v) > 1024 or v.startswith("data:image/")):
+                continue
+            if kl == "url" and isinstance(v, str) and v.startswith("data:image/"):
+                continue
+            total += _estimate_json_text_chars(v, depth + 1)
+        return total
+    return 0
+
+
+def _clean_session_key(raw_key):
+    s = re.sub(r"[\r\n\x00]+", "", str(raw_key or "")).strip()
+    return s[:128]
+
+
+def extract_routing_hints(content_type, body, headers=None):
+    """单次解析请求体与请求头，返回 (requested_model, session_key, estimated_tokens)。"""
+    hdr_session = _clean_session_key(
+        _get_header_ci(headers, "X-Session-Id") or _get_header_ci(headers, "X-Claude-Session-Id")
+    )
+    if not body:
+        return "", hdr_session, 0
+    ct_low = str(content_type or "").lower()
+    if "multipart/form-data" in ct_low:
+        return extract_model_from_multipart(content_type, body), hdr_session, 0
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return "", hdr_session, 0
+    if not isinstance(payload, dict):
+        return "", hdr_session, 0
+
+    requested_model = str(payload.get("model") or "").strip()
+
+    session_key = hdr_session
+    if not session_key:
+        meta = payload.get("metadata")
+        if isinstance(meta, dict):
+            session_key = _clean_session_key(meta.get("user_id"))
+    if not session_key:
+        fp_parts = []
+        sys_val = payload.get("system")
+        if sys_val:
+            sys_txt = _extract_text_preview(sys_val, 2048).strip()
+            if sys_txt:
+                fp_parts.append(f"system:{sys_txt}")
+        msgs = payload.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if len(fp_parts) >= 2:
+                    break
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role") or "").strip().lower()
+                if role not in ("system", "user"):
+                    continue
+                txt = _extract_text_preview(msg.get("content"), 2048).strip()
+                if txt:
+                    fp_parts.append(f"{role}:{txt}")
+        if fp_parts:
+            session_key = hashlib.sha256("\n---\n".join(fp_parts).encode("utf-8")).hexdigest()[:16]
+
+    total_chars = 0
+    for field in ("system", "messages", "prompt", "input", "tools"):
+        if field in payload:
+            total_chars += _estimate_json_text_chars(payload.get(field))
+    estimated_tokens = total_chars // 3 if total_chars > 0 else 0
+    return requested_model, session_key, estimated_tokens
 
 
 def _has_unsafe_path_chars(raw_path):
@@ -298,6 +538,8 @@ class UnifiedModelGateway:
         max_workers=MAX_CONCURRENT_REQUESTS,
         video_task_ttl_sec=VIDEO_TASK_TTL_SEC,
         max_video_task_routes=MAX_VIDEO_TASK_ROUTES,
+        session_route_ttl_sec=SESSION_ROUTE_TTL_SEC,
+        max_session_routes=MAX_SESSION_ROUTES,
     ):
         self._route_provider = route_provider
         self.bind_host = str(bind_host or "127.0.0.1")
@@ -309,9 +551,17 @@ class UnifiedModelGateway:
         self._video_task_routes = OrderedDict()
         self._video_task_ttl_sec = max(0.01, float(VIDEO_TASK_TTL_SEC if video_task_ttl_sec is None else video_task_ttl_sec))
         self._max_video_task_routes = max(1, int(MAX_VIDEO_TASK_ROUTES if max_video_task_routes is None else max_video_task_routes))
+        self._session_routes = OrderedDict()
+        self._session_route_ttl_sec = max(0.01, float(SESSION_ROUTE_TTL_SEC if session_route_ttl_sec is None else session_route_ttl_sec))
+        self._max_session_routes = max(1, int(MAX_SESSION_ROUTES if max_session_routes is None else max_session_routes))
         self._server = None
         self._thread = None
         self._last_error = ""
+
+    def _prune_expired_session_routes_locked(self, now):
+        expired = [sk for sk, entry in self._session_routes.items() if entry.get("expires_at", 0.0) <= now]
+        for sk in expired:
+            self._session_routes.pop(sk, None)
 
     def _prune_expired_video_routes_locked(self, now):
         expired = [vid for vid, entry in self._video_task_routes.items() if entry.get("expires_at", 0.0) <= now]
@@ -379,14 +629,18 @@ class UnifiedModelGateway:
         return None, "slot_offline"
 
     def _check_auth(self, headers):
-        """配置了 api_token 时要求 Authorization: Bearer <token> 校验；未配置时放行。"""
+        """配置了 api_token 时兼容 Authorization: Bearer <token> 与 x-api-key: <token> 校验；未配置时放行。"""
         if not self.api_token:
             return True
-        auth = str(headers.get("Authorization") or "").strip()
-        if not auth.lower().startswith("bearer "):
-            return False
-        token = auth[7:].strip()
-        return hmac.compare_digest(token, self.api_token)
+        auth = _get_header_ci(headers, "Authorization")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+            if hmac.compare_digest(token, self.api_token):
+                return True
+        x_api_key = _get_header_ci(headers, "x-api-key")
+        if x_api_key and hmac.compare_digest(x_api_key, self.api_token):
+            return True
+        return False
 
     def _build_upstream_auth(self, client_headers=None):
         if client_headers:
@@ -432,6 +686,7 @@ class UnifiedModelGateway:
                 "model_name": model_name,
                 "modality": modality,
                 "engine": engine,
+                "max_context": int(item.get("max_context") or 0),
                 "aliases": [
                     str(a).strip() for a in (item.get("aliases") or []) if str(a).strip()
                 ],
@@ -493,13 +748,13 @@ class UnifiedModelGateway:
                 }]
         return []
 
-    def select_route(self, requested_model):
-        """按 model 字段匹配在线就绪槽位；同名模型自动轮询负载均衡。"""
+    def select_route(self, requested_model, session_key="", estimated_tokens=0):
+        """按 model 字段匹配在线就绪槽位，支持后缀剥离、容量过滤、会话亲和与轮询均衡。"""
         routes = self._ready_routes()
         if not routes:
             return None, []
 
-        req = str(requested_model or "").strip()
+        req = strip_model_context_suffix(requested_model)
         req_low = req.lower()
 
         def _keys_for(r):
@@ -540,11 +795,61 @@ class UnifiedModelGateway:
                     avail.append(mid)
             return None, avail
 
+        # 容量过滤：若估算 token 为正，优先筛选可容纳的槽位；全部不足时挑容量最大组（绝不误返 404）
+        try:
+            est_tok = int(estimated_tokens or 0)
+        except (TypeError, ValueError):
+            est_tok = 0
+        candidates = matched
+        if est_tok > 0:
+            required_ctx = int(est_tok * 1.05)
+            fit = [
+                r for r in matched
+                if int(r.get("max_context") or 0) <= 0 or int(r.get("max_context") or 0) >= required_ctx
+            ]
+            if fit:
+                candidates = fit
+            else:
+                max_ctx_val = max(int(r.get("max_context") or 0) for r in matched)
+                candidates = [r for r in matched if int(r.get("max_context") or 0) == max_ctx_val]
+
         rr_key = req_low or "__default__"
+        sk = _clean_session_key(session_key)
+        aff_key = f"{rr_key}::{sk}" if sk else ""
+        now = time.monotonic()
+
         with self._lock:
+            if aff_key:
+                self._prune_expired_session_routes_locked(now)
+                entry = self._session_routes.get(aff_key)
+                if entry is not None:
+                    for r in candidates:
+                        if (
+                            r.get("slot_id") == entry["slot_id"]
+                            and r.get("host") == entry["host"]
+                            and r.get("port") == entry["port"]
+                            and (r.get("session") or "") == entry["session"]
+                        ):
+                            entry["expires_at"] = now + self._session_route_ttl_sec
+                            self._session_routes.move_to_end(aff_key)
+                            return r, []
+
             idx = self._rr_counters.get(rr_key, 0)
-            chosen = matched[idx % len(matched)]
+            chosen = candidates[idx % len(candidates)]
             self._rr_counters[rr_key] = (idx + 1) % 1000000
+
+            if aff_key:
+                self._session_routes[aff_key] = {
+                    "slot_id": chosen.get("slot_id"),
+                    "host": chosen.get("host"),
+                    "port": chosen.get("port"),
+                    "session": chosen.get("session") or "",
+                    "expires_at": now + self._session_route_ttl_sec,
+                }
+                self._session_routes.move_to_end(aff_key)
+                while len(self._session_routes) > self._max_session_routes:
+                    self._session_routes.popitem(last=False)
+
         return chosen, []
 
     def snapshot_status(self, probe_health=False):
@@ -596,7 +901,7 @@ class UnifiedModelGateway:
                 def _send_auth_error(self):
                     self._send_json({
                         "error": {
-                            "message": "缺少或无效的 API Token（Authorization: Bearer ...）",
+                            "message": "缺少或无效的 API Token（Authorization: Bearer ... 或 x-api-key）",
                             "type": "authentication_error",
                         }
                     }, status=401)
@@ -604,7 +909,10 @@ class UnifiedModelGateway:
                 def _read_body(self, max_bytes=MAX_REQUEST_BODY_BYTES):
                     te = (self.headers.get("Transfer-Encoding") or "").lower()
                     if "chunked" in te:
-                        return None, "暂不支持 chunked 编码请求体", 400
+                        body, err, err_status = read_chunked_body(self.rfile, max_bytes)
+                        if err:
+                            self.close_connection = True
+                        return body, err, err_status
                     cl_raw = self.headers.get("Content-Length")
                     if not cl_raw:
                         return b"", "", 200
@@ -831,7 +1139,7 @@ class UnifiedModelGateway:
                     self.send_response(204)
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, X-Session-Id, X-Claude-Session-Id")
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()
@@ -883,15 +1191,36 @@ class UnifiedModelGateway:
                                 return
                             routes = gateway._ready_routes()
                             auth_header = gateway._build_upstream_auth(self.headers)
-                            seen = set()
+                            seen = {}
+                            ctxs_by_mid = {}
                             models = []
+                            online_routes_with_ctx = []
                             for r in routes:
                                 items = gateway._fetch_backend_models(r, timeout=1.5, auth_header=auth_header)
+                                if not items:
+                                    continue
+                                route_ctx = int(r.get("max_context") or 0)
+                                slot_best_ctx = route_ctx
                                 for m in items:
                                     mid = str((m or {}).get("id") or r.get("model_id") or "").strip()
-                                    if not mid or mid in seen:
+                                    if not mid:
                                         continue
-                                    seen.add(mid)
+                                    item_ctx = route_ctx
+                                    if item_ctx <= 0 and isinstance(m, dict):
+                                        for ck in ("context_length", "max_context", "max_model_len"):
+                                            try:
+                                                cv = int(m.get(ck) or 0)
+                                            except (TypeError, ValueError):
+                                                cv = 0
+                                            if cv > 0:
+                                                item_ctx = cv
+                                                break
+                                    if item_ctx > 0:
+                                        ctxs_by_mid.setdefault(mid, []).append(item_ctx)
+                                        if slot_best_ctx <= 0:
+                                            slot_best_ctx = item_ctx
+                                    if mid in seen:
+                                        continue
                                     entry = dict(m) if isinstance(m, dict) else {"id": mid, "object": "model"}
                                     entry.setdefault("object", "model")
                                     entry["x_slot_id"] = r["slot_id"]
@@ -899,7 +1228,60 @@ class UnifiedModelGateway:
                                     entry["x_session"] = r["session"]
                                     entry["x_modality"] = r.get("modality") or "text"
                                     entry["x_engine"] = r.get("engine") or ""
+                                    seen[mid] = entry
                                     models.append(entry)
+                                online_routes_with_ctx.append((r, slot_best_ctx))
+
+                            # 为聚合主条目回填公共安全容量（min）及异构上下界
+                            for mid, ctxs in ctxs_by_mid.items():
+                                pos_ctxs = [c for c in ctxs if c > 0]
+                                if pos_ctxs and mid in seen:
+                                    min_c = min(pos_ctxs)
+                                    max_c = max(pos_ctxs)
+                                    seen[mid]["context_length"] = min_c
+                                    seen[mid]["max_context"] = min_c
+                                    seen[mid]["x_min_context"] = min_c
+                                    seen[mid]["x_max_context"] = max_c
+
+                            # 为在线槽位的独立别名（如 -512k / -256k）追加明确条目及对应槽位真实容量
+                            alias_ctxs = {}
+                            for r, slot_ctx in online_routes_with_ctx:
+                                for alias in (r.get("aliases") or []):
+                                    a = str(alias or "").strip()
+                                    if not a:
+                                        continue
+                                    if slot_ctx > 0:
+                                        alias_ctxs.setdefault(a, []).append(slot_ctx)
+                                    if a in seen:
+                                        continue
+                                    alias_entry = {
+                                        "id": a,
+                                        "object": "model",
+                                        "owned_by": f"colab-slot-{r['slot_id']}",
+                                        "x_slot_id": r["slot_id"],
+                                        "x_gpu": r["gpu"],
+                                        "x_session": r["session"],
+                                        "x_modality": r.get("modality") or "text",
+                                        "x_engine": r.get("engine") or "",
+                                    }
+                                    if slot_ctx > 0:
+                                        alias_entry["context_length"] = slot_ctx
+                                        alias_entry["max_context"] = slot_ctx
+                                        alias_entry["x_min_context"] = slot_ctx
+                                        alias_entry["x_max_context"] = slot_ctx
+                                    seen[a] = alias_entry
+                                    models.append(alias_entry)
+
+                            for a, ctxs in alias_ctxs.items():
+                                pos_ctxs = [c for c in ctxs if c > 0]
+                                if pos_ctxs and a in seen:
+                                    min_c = min(pos_ctxs)
+                                    max_c = max(pos_ctxs)
+                                    seen[a]["context_length"] = min_c
+                                    seen[a]["max_context"] = min_c
+                                    seen[a]["x_min_context"] = min_c
+                                    seen[a]["x_max_context"] = max_c
+
                             self._send_json({"object": "list", "data": models}, status=200)
                             return
 
@@ -999,9 +1381,17 @@ class UnifiedModelGateway:
                             self._send_json({"error": {"message": err, "type": "invalid_request_error"}}, status=err_status)
                             return
 
-                        requested_model = extract_requested_model(self.headers.get("Content-Type"), body)
+                        requested_model, session_key, estimated_tokens = extract_routing_hints(
+                            self.headers.get("Content-Type"),
+                            body,
+                            self.headers,
+                        )
 
-                        route, available = gateway.select_route(requested_model)
+                        route, available = gateway.select_route(
+                            requested_model,
+                            session_key=session_key,
+                            estimated_tokens=estimated_tokens,
+                        )
                         if not route:
                             if available:
                                 msg = f"未找到匹配模型「{requested_model}」的在线机器；当前可用模型：{', '.join(available)}"
@@ -1018,10 +1408,16 @@ class UnifiedModelGateway:
                             }, status=status)
                             return
 
+                        forward_body = rewrite_json_model_for_route(
+                            self.headers.get("Content-Type"),
+                            body,
+                            requested_model,
+                            route,
+                        )
                         self._proxy_request(
                             "POST",
                             route,
-                            body=body,
+                            body=forward_body,
                             timeout=upstream_timeout,
                             capture_video_id=_is_video_create_path(self.path),
                         )

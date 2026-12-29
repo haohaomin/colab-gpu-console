@@ -601,6 +601,7 @@ fi
 
 # 4. 启动后台守护（等待残留旧进程彻底退出，再交由 supervise.py 拉起新服务并写入本批次 SUPERVISING 状态）
 pkill -f '[p]ython3 /content/supervise\.py' 2>/dev/null || true
+pkill -f '[p]ython3 /content/compat_proxy\.py' 2>/dev/null || true
 pkill -x ninfer-serve 2>/dev/null || true
 pkill -x llama-server 2>/dev/null || true
 pkill -x sd-server 2>/dev/null || true
@@ -608,10 +609,10 @@ pkill -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true
 pkill -x vllm 2>/dev/null || true
 pkill -x frpc 2>/dev/null || true
 for _i in 1 2 3 4 5 6 7 8 9 10; do
-  if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x sd-server >/dev/null 2>&1 && ! pgrep -f '/content/vllm-omni-venv/bin/[v]llm' >/dev/null 2>&1 && ! pgrep -x vllm >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
+  if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x sd-server >/dev/null 2>&1 && ! pgrep -f '/content/vllm-omni-venv/bin/[v]llm' >/dev/null 2>&1 && ! pgrep -x vllm >/dev/null 2>&1 && ! pgrep -f '[p]ython3 /content/compat_proxy\.py' >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
     break
   fi
-  [ "$_i" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
+  [ "$_i" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -f '[p]ython3 /content/compat_proxy\.py' 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
   sleep 1
 done
 log "启动 supervise.py 守护服务（批次：${DEPLOY_ID}，引擎：${ENGINE}）"

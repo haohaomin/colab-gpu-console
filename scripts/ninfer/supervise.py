@@ -14,6 +14,7 @@ from pathlib import Path
 
 FRPC = ["frpc", "-c", "/content/frpc.toml"]
 LOGDIR = "/content/logs"
+LLM_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp"})
 _BEARER_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
 _HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
 _SECRET_RE = re.compile(
@@ -31,10 +32,10 @@ def redact_secrets(text):
     return _SECRET_RE.sub(r"\1***", s)
 
 
-def write_restart_count(count, logdir=LOGDIR):
+def write_restart_count(count, logdir=LOGDIR, filename="serve.restarts"):
     try:
         Path(logdir).mkdir(parents=True, exist_ok=True)
-        Path(os.path.join(logdir, "serve.restarts")).write_text(f"{int(count)}\n", encoding="utf-8")
+        Path(os.path.join(logdir, filename)).write_text(f"{int(count)}\n", encoding="utf-8")
     except OSError:
         pass
 
@@ -202,6 +203,48 @@ def resolve_serve_command(content_dir="/content"):
     ], os.environ.copy()
 
 
+def resolve_compat_proxy_command(content_dir="/content"):
+    """当 LLM 引擎在 deploy-spec.json 中启用 compat_proxy 且脚本存在时，返回兼容代理启动命令与环境。"""
+    root = Path(content_dir)
+    spec_path = root / "deploy-spec.json"
+    proxy_script = root / "compat_proxy.py"
+    if not spec_path.is_file() or not proxy_script.is_file():
+        return None
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(spec, dict):
+        return None
+    engine = str(spec.get("engine") or "").strip()
+    if engine not in LLM_ENGINES or spec.get("compat_proxy") is not True:
+        return None
+
+    raw_up = spec.get("upstream_port")
+    if isinstance(raw_up, int) and not isinstance(raw_up, bool) and 1024 <= raw_up <= 65535:
+        upstream_port = raw_up
+    else:
+        upstream_port = 18081
+
+    env = os.environ.copy()
+    env.pop("HF_TOKEN", None)
+    cmd = [
+        "python3",
+        str(proxy_script),
+        "--listen-host",
+        "127.0.0.1",
+        "--listen-port",
+        "18080",
+        "--upstream-host",
+        "127.0.0.1",
+        "--upstream-port",
+        str(upstream_port),
+        "--spec",
+        str(spec_path),
+    ]
+    return cmd, env
+
+
 def start(name, cmd, env=None):
     os.makedirs(LOGDIR, exist_ok=True)
     with open(os.path.join(LOGDIR, f"{name}.log"), "a", buffering=1) as log:
@@ -215,14 +258,20 @@ def main():
     subprocess.run(["pkill", "-f", "llama-server"], check=False)
     subprocess.run(["pkill", "-f", "sd-server"], check=False)
     subprocess.run(["pkill", "-f", "vllm-omni-venv/bin/vllm"], check=False)
+    subprocess.run(["pkill", "-f", "[p]ython3 /content/compat_proxy\\.py"], check=False)
     subprocess.run(["pkill", "-f", "frpc -c"], check=False)
     time.sleep(2)
 
     use_frpc = os.path.isfile("/content/frpc.toml")
     serve_restarts = 0
+    proxy_restarts = 0
     write_restart_count(serve_restarts)
+    write_restart_count(proxy_restarts, filename="compat_proxy.restarts")
     serve_cmd, serve_env = resolve_serve_command()
     serve = start("serve", serve_cmd, env=serve_env)
+    proxy_spec = resolve_compat_proxy_command()
+    use_proxy = proxy_spec is not None
+    compat_proxy = start("compat_proxy", proxy_spec[0], env=proxy_spec[1]) if use_proxy else None
     frpc = start("frpc", FRPC) if use_frpc else None
 
     deploy_id = (os.environ.get("NINFER_DEPLOY_ID") or "").strip()
@@ -240,18 +289,29 @@ def main():
         time.sleep(8)
         serve_rc = serve.poll()
         serve_alive = serve_rc is None
+        proxy_rc = (compat_proxy.poll()) if use_proxy and compat_proxy is not None else None
+        proxy_alive = (proxy_rc is None) if use_proxy and compat_proxy is not None else True
         frpc_rc = (frpc.poll()) if use_frpc and frpc is not None else None
         frpc_alive = (frpc_rc is None) if use_frpc and frpc is not None else True
         if not serve_alive:
             serve_restarts += 1
             write_restart_count(serve_restarts)
-        print(
+        if use_proxy and not proxy_alive:
+            proxy_restarts += 1
+            write_restart_count(proxy_restarts, filename="compat_proxy.restarts")
+        status_parts = [
             time.strftime("%H:%M:%S"),
-            "serve", serve_alive,
-            "frpc", frpc_alive if use_frpc else "local-forward",
+            "serve",
+            serve_alive,
+        ]
+        if use_proxy:
+            status_parts += ["compat_proxy", proxy_alive, f"proxy_restarts={proxy_restarts}"]
+        status_parts += [
+            "frpc",
+            frpc_alive if use_frpc else "local-forward",
             f"restarts={serve_restarts}",
-            flush=True,
-        )
+        ]
+        print(*status_parts, flush=True)
         if not serve_alive:
             tail = read_log_tail_summary("serve")
             print(
@@ -260,6 +320,18 @@ def main():
             )
             serve_cmd, serve_env = resolve_serve_command()
             serve = start("serve", serve_cmd, env=serve_env)
+        if use_proxy and not proxy_alive:
+            tail = read_log_tail_summary("compat_proxy")
+            print(
+                f"compat_proxy exited rc={proxy_rc}" + (f" tail={tail}" if tail else ""),
+                flush=True,
+            )
+            proxy_spec = resolve_compat_proxy_command()
+            if proxy_spec is not None:
+                compat_proxy = start("compat_proxy", proxy_spec[0], env=proxy_spec[1])
+            else:
+                use_proxy = False
+                compat_proxy = None
         if use_frpc and not frpc_alive:
             tail = read_log_tail_summary("frpc")
             print(

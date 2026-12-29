@@ -4724,6 +4724,203 @@ body.config-drawer-open {
     flex: 1.5;
   }
 }
+
+/* ===== 高级上下文与视觉参数折叠面板（C1） ===== */
+.adv-ctx-box[hidden],
+.adv-ctx-field[hidden],
+.fleet-ctx-warn[hidden] {
+  display: none !important;
+}
+.adv-ctx-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.adv-ctx-box[open] {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.adv-ctx-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--fg);
+  border-radius: var(--radius-md);
+}
+.adv-ctx-summary::-webkit-details-marker {
+  display: none;
+}
+.adv-ctx-summary:hover {
+  background: var(--surface-hover);
+}
+.adv-ctx-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.adv-ctx-caret {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 150ms ease;
+}
+.adv-ctx-box[open] .adv-ctx-caret {
+  transform: rotate(90deg);
+}
+.adv-ctx-summary-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.adv-ctx-body {
+  padding: 10px 11px 11px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+}
+.adv-ctx-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.adv-ctx-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.adv-ctx-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.adv-ctx-field .form-select {
+  height: 31px;
+  padding: 0 8px;
+  font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.adv-ctx-field .form-select:disabled {
+  background: var(--disabled-bg);
+  border-color: var(--disabled-border);
+  color: var(--dim);
+  cursor: not-allowed;
+}
+.adv-ctx-check-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 31px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-input);
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
+}
+.adv-ctx-check-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.adv-ctx-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* ===== 多机异构上下文混跑提示条（C2） ===== */
+.fleet-ctx-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 1.55;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.fleet-ctx-warn-icon {
+  flex-shrink: 0;
+  font-size: 14px;
+  line-height: 1.35;
+}
+.fleet-ctx-warn-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.fleet-ctx-warn code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--warn-border);
+  color: var(--fg);
+}
+@media (max-width: 520px) {
+  .adv-ctx-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+  .adv-ctx-summary {
+    padding: 7px 9px;
+    font-size: 12px;
+  }
+  .adv-ctx-body {
+    padding: 8px 9px 9px;
+  }
+  .fleet-ctx-warn {
+    padding: 8px 10px;
+    font-size: 11.5px;
+  }
+}
 </style>
 </head>
 <body>
@@ -5098,6 +5295,7 @@ body.config-drawer-open {
           <button type="button" class="btn btn-primary btn-sm" id="btnAddMachineSlot">＋ 添加机器</button>
         </div>
       </div>
+      <div id="fleetCtxWarnBanner" class="fleet-ctx-warn" role="alert" hidden></div>
       <div class="fleet-grid" id="machineFleetGrid"></div>
     </section>
 
@@ -5190,6 +5388,86 @@ body.config-drawer-open {
           <div class="drive-bar" id="hfStatusBar">自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿秒启。</div>
           <div class="model-scroll" id="hfRepoList"></div>
         </div>
+
+        <!-- 高级上下文与视觉参数（默认收起，仅文本/视觉 LLM 显示，不影响首屏选模型） -->
+        <details id="advContextBox" class="adv-ctx-box" hidden>
+          <summary class="adv-ctx-summary">
+            <span class="adv-ctx-summary-left">
+              <span class="adv-ctx-caret" aria-hidden="true">▸</span>
+              <span>高级上下文与视觉参数</span>
+            </span>
+            <span class="adv-ctx-summary-badge mono" id="advCtxSummaryBadge">默认配置</span>
+          </summary>
+          <div class="adv-ctx-body">
+            <div class="adv-ctx-grid">
+              <div class="adv-ctx-field" data-adv-field="max_context">
+                <label class="adv-ctx-label" for="advMaxContext">上下文上限 (max_context)</label>
+                <select class="form-select" id="advMaxContext">
+                  <option value="">模型默认</option>
+                  <option value="65536">65536 (64K)</option>
+                  <option value="131072">131072 (128K)</option>
+                  <option value="262144">262144 (256K)</option>
+                  <option value="393216">393216 (384K)</option>
+                  <option value="524288">524288 (512K)</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="max_concurrency" hidden>
+                <label class="adv-ctx-label" for="advMaxConcurrency">最大并发 (max_concurrency)</label>
+                <select class="form-select" id="advMaxConcurrency">
+                  <option value="">模型默认 (8)</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="4">4</option>
+                  <option value="8">8</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="kv_dtype" hidden>
+                <label class="adv-ctx-label" for="advKvDtype">KV 缓存精度 (kv_dtype)</label>
+                <select class="form-select" id="advKvDtype">
+                  <option value="">引擎默认</option>
+                  <option value="fp8">FP8 (省显存)</option>
+                  <option value="bf16">BF16 (高精度)</option>
+                  <option value="int8">INT8 (Ampere 省显存)</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="vision" hidden>
+                <span class="adv-ctx-label">视觉理解 (vision)</span>
+                <label class="adv-ctx-check-row" for="advVisionEnabled">
+                  <input type="checkbox" id="advVisionEnabled" checked>
+                  <span>启用多模态视觉</span>
+                </label>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="vision_memory_budget" hidden>
+                <label class="adv-ctx-label" for="advVisionBudget">视觉显存预算 (vision_memory_budget)</label>
+                <select class="form-select" id="advVisionBudget">
+                  <option value="">默认 1GiB</option>
+                  <option value="2GiB">2GiB</option>
+                  <option value="4GiB">4GiB</option>
+                  <option value="6GiB">6GiB</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="llama_parallel" hidden>
+                <label class="adv-ctx-label" for="advLlamaParallel">并发槽位 (parallel)</label>
+                <select class="form-select" id="advLlamaParallel">
+                  <option value="">默认 4</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="4">4</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="llama_ctx_size" hidden>
+                <label class="adv-ctx-label" for="advLlamaCtxSize">显式上下文 (ctx_size)</label>
+                <select class="form-select" id="advLlamaCtxSize">
+                  <option value="">跟随上限</option>
+                  <option value="32768">32768 (32K)</option>
+                  <option value="65536">65536 (64K)</option>
+                  <option value="131072">131072 (128K)</option>
+                </select>
+              </div>
+            </div>
+            <div class="adv-ctx-hint" id="advClientCtxHint"></div>
+          </div>
+        </details>
 
         <!-- 左栏底栏锚定：自动回传开关 + 云盘剩余空间实时校验 -->
         <div class="panel-foot">
@@ -8419,9 +8697,10 @@ async function refreshMatchPreview(autoSaveWhenIdle = false) {
     if (seq !== App.matchSeq) return;
     const m = res.match;
     App.matchPreview = m;
-    App.draftModel = m.model;
+    App.draftModel = m.model ? cloneModelDraft(m.model) : null;
     App.draftPool = [...(m.gpu_pool || [])];
     syncCurrentDraftToActiveMachine();
+    syncAdvContextPanel();
     renderMachineFleet();
     renderGpuStage();
     renderDriveModels();
@@ -8678,34 +8957,434 @@ function getAccountById(aid) {
   return getAccountsPool().find(a => a.id === id) || { id, label: id === "default" ? "主账号" : id, email: "" };
 }
 
+const BUILTIN_DEFAULT_MAX_CONTEXT = {
+  "qwen4-35b-a3b-allowa4": 524288,
+  "qwen4-35b-a3b-iq3-xxs-v3": 262144,
+};
+const ADV_LLM_ENGINE_ARG_KEYS = ["max_concurrency", "kv_dtype", "vision", "vision_memory_budget", "parallel", "ctx_size"];
+
+function cloneModelDraft(m) {
+  if (!m || typeof m !== "object") return null;
+  const copy = { ...m };
+  if (m.engine_args && typeof m.engine_args === "object") {
+    copy.engine_args = { ...m.engine_args };
+  }
+  if (Array.isArray(m.compatible_gpus)) {
+    copy.compatible_gpus = [...m.compatible_gpus];
+  }
+  if (Array.isArray(m.aliases)) {
+    copy.aliases = [...m.aliases];
+  }
+  if (Array.isArray(m.assets)) {
+    copy.assets = m.assets.map(a => (a && typeof a === "object" ? { ...a } : a));
+  }
+  return copy;
+}
+
+function resolveAdvEngine(m) {
+  if (!m || typeof m !== "object") return "";
+  const eng = String(m.engine || "").trim().toLowerCase();
+  if (eng) return eng;
+  const mod = String(m.modality || "").trim().toLowerCase();
+  const fmt = String(m.format || "").trim().toLowerCase();
+  if (fmt === "diffusers") return "vllm-omni";
+  if (fmt === "safetensors") return "sd.cpp";
+  if (fmt === "gguf") return mod === "image" ? "sd.cpp" : "llama.cpp";
+  if (fmt === "ninfer") {
+    const fn = String(m.file || m.id || "").toLowerCase();
+    return (fn.includes("allowa4") || fn.includes("rtx5090")) ? "ninfer" : "ninfer-all";
+  }
+  return "";
+}
+
+function isLlmModelForAdvPanel(m) {
+  if (!m || typeof m !== "object") return false;
+  const eng = resolveAdvEngine(m);
+  const mod = String(m.modality || "").trim().toLowerCase();
+  if (eng === "sd.cpp" || eng === "vllm-omni" || mod === "image" || mod === "video") return false;
+  if (eng === "ninfer" || eng === "ninfer-all" || eng === "llama.cpp") return true;
+  if (mod === "text" || mod === "vision") return true;
+  const fmt = String(m.format || "").trim().toLowerCase();
+  return fmt === "ninfer" || fmt === "gguf";
+}
+
+function formatContextKLabel(tokens) {
+  const n = Number(tokens || 0);
+  if (!Number.isFinite(n) || n <= 0) return "默认";
+  if (n % 1024 === 0) return `${n / 1024}K`;
+  return `${Math.round(n / 1024)}K`;
+}
+
+function computeRecommendedClientCtxK(tokens) {
+  const n = Number(tokens || 0);
+  if (!Number.isFinite(n) || n <= 0) return 55;
+  if (n >= 524288) return 440;
+  if (n >= 393216) return 330;
+  if (n >= 262144) return 220;
+  if (n >= 131072) return 110;
+  if (n >= 65536) return 55;
+  if (n >= 32768) return 28;
+  return Math.max(4, Math.floor((n * 0.85) / 1024));
+}
+
+function rememberModelDefaultMaxContext(m) {
+  if (!m || typeof m !== "object") return;
+  const key = String(m.id || m.file || "").trim();
+  const mc = Number(m.max_context || 0);
+  if (!key || !Number.isFinite(mc) || mc <= 0) return;
+  if (!App.advModelDefaults) App.advModelDefaults = {};
+  if (!App.advModelDefaults[key]) {
+    App.advModelDefaults[key] = mc;
+  }
+}
+
+function getModelDefaultMaxContext(m) {
+  if (!m || typeof m !== "object") return 0;
+  const key = String(m.id || "").trim();
+  const fileKey = String(m.file || "").trim();
+  if (key && BUILTIN_DEFAULT_MAX_CONTEXT[key]) {
+    return BUILTIN_DEFAULT_MAX_CONTEXT[key];
+  }
+  const driveModels = Array.isArray(App.driveData?.models) ? App.driveData.models : [];
+  const hit = driveModels.find(dm => (key && dm.id === key) || (fileKey && dm.file === fileKey));
+  if (hit && Number(hit.max_context) > 0) {
+    return Number(hit.max_context);
+  }
+  if (App.advModelDefaults) {
+    if (key && App.advModelDefaults[key] > 0) return App.advModelDefaults[key];
+    if (fileKey && App.advModelDefaults[fileKey] > 0) return App.advModelDefaults[fileKey];
+  }
+  const eng = resolveAdvEngine(m);
+  if (eng === "ninfer") return 524288;
+  if (eng === "ninfer-all") return 262144;
+  if (eng === "llama.cpp") return 32768;
+  return Number(m.max_context) > 0 ? Number(m.max_context) : 32768;
+}
+
+function getEffectiveModelMaxContext(m, liveSlot = null) {
+  if (!m || typeof m !== "object") {
+    return Number(liveSlot?.max_context) > 0 ? Number(liveSlot.max_context) : 0;
+  }
+  const eng = resolveAdvEngine(m);
+  const args = (m.engine_args && typeof m.engine_args === "object") ? m.engine_args : {};
+  if (eng === "llama.cpp" && Number(args.ctx_size) > 0) {
+    return Number(args.ctx_size);
+  }
+  const explicitMc = Number(m.max_context || 0);
+  if (explicitMc > 0) return explicitMc;
+  const defMc = getModelDefaultMaxContext(m);
+  if (defMc > 0) return defMc;
+  return Number(liveSlot?.max_context) > 0 ? Number(liveSlot.max_context) : 0;
+}
+
+function syncAdvContextPanel() {
+  const box = document.getElementById("advContextBox");
+  if (!box) return;
+  const cur = Array.isArray(App.draftMachines) ? App.draftMachines[App.activeMachineIdx] : null;
+  const m = cur?.keepaliveOnly ? null : App.draftModel;
+  if (!m || !isLlmModelForAdvPanel(m)) {
+    box.hidden = true;
+    box.open = false;
+    return;
+  }
+  box.hidden = false;
+  const eng = resolveAdvEngine(m);
+  const isNinfer = eng === "ninfer";
+  const isNinferFamily = eng === "ninfer" || eng === "ninfer-all";
+  const isLlama = eng === "llama.cpp";
+  const args = (m.engine_args && typeof m.engine_args === "object") ? m.engine_args : {};
+
+  const showField = (name, visible) => {
+    const el = box.querySelector(`[data-adv-field="${name}"]`);
+    if (el) el.hidden = !visible;
+  };
+  showField("max_context", true);
+  showField("max_concurrency", isNinferFamily);
+  showField("kv_dtype", isNinferFamily);
+  showField("vision", isNinferFamily);
+  showField("vision_memory_budget", isNinfer);
+  showField("llama_parallel", isLlama);
+  showField("llama_ctx_size", isLlama);
+
+  const defaultCtx = getModelDefaultMaxContext(m);
+  const ctxSel = document.getElementById("advMaxContext");
+  if (ctxSel) {
+    ctxSel.querySelectorAll('option[data-adv-custom="1"]').forEach(opt => opt.remove());
+    const defOpt = ctxSel.querySelector('option[value=""]');
+    if (defOpt) {
+      defOpt.textContent = defaultCtx > 0 ? `模型默认 (${formatContextKLabel(defaultCtx)})` : "模型默认";
+    }
+    const rawCtx = Number(m.max_context || 0);
+    const isOverridden = rawCtx > 0 && rawCtx !== defaultCtx;
+    if (isOverridden) {
+      const strVal = String(rawCtx);
+      const exists = Array.from(ctxSel.options).some(o => o.value === strVal);
+      if (!exists) {
+        const opt = document.createElement("option");
+        opt.value = strVal;
+        opt.dataset.advCustom = "1";
+        opt.textContent = `${rawCtx} (${formatContextKLabel(rawCtx)})`;
+        ctxSel.appendChild(opt);
+      }
+      ctxSel.value = strVal;
+    } else {
+      ctxSel.value = "";
+    }
+  }
+
+  const concSel = document.getElementById("advMaxConcurrency");
+  if (concSel) {
+    concSel.value = args.max_concurrency != null && args.max_concurrency !== "" ? String(args.max_concurrency) : "";
+  }
+
+  const kvSel = document.getElementById("advKvDtype");
+  if (kvSel) {
+    const defKvOpt = kvSel.querySelector('option[value=""]');
+    if (defKvOpt) {
+      defKvOpt.textContent = isNinfer ? "引擎默认 (FP8)" : "引擎默认 (BF16)";
+    }
+    kvSel.value = args.kv_dtype ? String(args.kv_dtype).toLowerCase() : "";
+  }
+
+  const visChk = document.getElementById("advVisionEnabled");
+  const visOn = args.vision !== false;
+  if (visChk) {
+    visChk.checked = visOn;
+  }
+
+  const visBudgetSel = document.getElementById("advVisionBudget");
+  if (visBudgetSel) {
+    visBudgetSel.value = args.vision_memory_budget ? String(args.vision_memory_budget) : "";
+    visBudgetSel.disabled = !visOn;
+  }
+
+  const llamaParSel = document.getElementById("advLlamaParallel");
+  if (llamaParSel) {
+    llamaParSel.value = args.parallel != null && args.parallel !== "" ? String(args.parallel) : "";
+  }
+
+  const llamaCtxSel = document.getElementById("advLlamaCtxSize");
+  if (llamaCtxSel) {
+    llamaCtxSel.value = args.ctx_size != null && args.ctx_size !== "" ? String(args.ctx_size) : "";
+  }
+
+  // 计算生效上下文、摘要徽章与实时客户端校准提示
+  const rawEffCtx = getEffectiveModelMaxContext(m);
+  const backendEffCtx = (isLlama && !(Number(args.ctx_size) > 0) && rawEffCtx > 65536)
+    ? 65536
+    : (rawEffCtx || defaultCtx || 65536);
+  const effLabel = formatContextKLabel(backendEffCtx);
+  const badgeParts = [effLabel];
+  if (isNinferFamily) {
+    const kvLabel = (args.kv_dtype ? String(args.kv_dtype) : (isNinfer ? "fp8" : "bf16")).toUpperCase();
+    badgeParts.push(`${kvLabel} KV`);
+    if (!visOn) {
+      badgeParts.push("纯文本");
+    } else if (isNinfer) {
+      badgeParts.push(`视觉 ${args.vision_memory_budget || "1GiB"}`);
+    } else {
+      badgeParts.push("视觉开");
+    }
+    if (args.max_concurrency != null && Number(args.max_concurrency) > 0 && Number(args.max_concurrency) !== 8) {
+      badgeParts.push(`并发 ${Number(args.max_concurrency)}`);
+    }
+  } else if (isLlama) {
+    const par = Number(args.parallel) > 0 ? Number(args.parallel) : 4;
+    badgeParts.push(`并发槽位 ${par}`);
+  }
+  const badgeEl = document.getElementById("advCtxSummaryBadge");
+  if (badgeEl) {
+    setTextIfChanged(badgeEl, badgeParts.join(" · "));
+  }
+
+  const hintEl = document.getElementById("advClientCtxHint");
+  if (hintEl) {
+    const recK = computeRecommendedClientCtxK(backendEffCtx);
+    const llamaCapNote = (isLlama && !(Number(args.ctx_size) > 0) && rawEffCtx > 65536)
+      ? "（llama.cpp 默认上限 64K，如需更大请调整 ctx_size）"
+      : "";
+    setTextIfChanged(
+      hintEl,
+      `当前后端上限 ${effLabel}${llamaCapNote}，建议客户端（Claude Code / Magpie）上下文阈值设为 ≤ ${recK}K 并关闭 [1m] 后缀以防压缩死锁`
+    );
+  }
+}
+
+function applyAdvContextFromControls() {
+  const cur = Array.isArray(App.draftMachines) ? App.draftMachines[App.activeMachineIdx] : null;
+  if (cur?.keepaliveOnly || !App.draftModel || !isLlmModelForAdvPanel(App.draftModel)) return;
+  const next = cloneModelDraft(App.draftModel);
+  const eng = resolveAdvEngine(next);
+  const isNinfer = eng === "ninfer";
+  const isNinferFamily = eng === "ninfer" || eng === "ninfer-all";
+  const isLlama = eng === "llama.cpp";
+  const defaultCtx = getModelDefaultMaxContext(next);
+
+  const ctxVal = String(document.getElementById("advMaxContext")?.value || "").trim();
+  if (ctxVal) {
+    const parsed = parseInt(ctxVal, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      next.max_context = parsed;
+    }
+  } else if (defaultCtx > 0) {
+    next.max_context = defaultCtx;
+  } else {
+    delete next.max_context;
+  }
+
+  const nextArgs = {};
+  if (next.engine_args && typeof next.engine_args === "object") {
+    Object.keys(next.engine_args).forEach(k => {
+      if (!ADV_LLM_ENGINE_ARG_KEYS.includes(k)) {
+        nextArgs[k] = next.engine_args[k];
+      }
+    });
+  }
+
+  if (isNinferFamily) {
+    const concVal = String(document.getElementById("advMaxConcurrency")?.value || "").trim();
+    if (concVal) {
+      const parsedConc = parseInt(concVal, 10);
+      if (Number.isFinite(parsedConc) && parsedConc >= 1 && parsedConc <= 16) {
+        nextArgs.max_concurrency = parsedConc;
+      }
+    }
+    const kvVal = String(document.getElementById("advKvDtype")?.value || "").trim().toLowerCase();
+    if (kvVal === "fp8" || kvVal === "bf16" || kvVal === "int8") {
+      nextArgs.kv_dtype = kvVal;
+    }
+    const visOn = document.getElementById("advVisionEnabled")?.checked !== false;
+    if (!visOn) {
+      nextArgs.vision = false;
+    }
+    if (isNinfer && visOn) {
+      const vbVal = String(document.getElementById("advVisionBudget")?.value || "").trim();
+      if (vbVal && vbVal !== "1GiB") {
+        nextArgs.vision_memory_budget = vbVal;
+      }
+    }
+  } else if (isLlama) {
+    const parVal = String(document.getElementById("advLlamaParallel")?.value || "").trim();
+    if (parVal) {
+      const parsedPar = parseInt(parVal, 10);
+      if (Number.isFinite(parsedPar) && parsedPar >= 1 && parsedPar <= 8) {
+        nextArgs.parallel = parsedPar;
+      }
+    }
+    const csVal = String(document.getElementById("advLlamaCtxSize")?.value || "").trim();
+    if (csVal) {
+      const parsedCs = parseInt(csVal, 10);
+      if (Number.isFinite(parsedCs) && parsedCs >= 2048) {
+        nextArgs.ctx_size = parsedCs;
+      }
+    }
+  }
+
+  if (Object.keys(nextArgs).length > 0) {
+    next.engine_args = nextArgs;
+  } else {
+    delete next.engine_args;
+  }
+
+  App.draftModel = next;
+  App.draftDirty = true;
+  syncCurrentDraftToActiveMachine();
+  syncAdvContextPanel();
+  renderMachineFleet();
+  updateConfigDrawerSummary();
+}
+
+function renderFleetContextWarning(list) {
+  const banner = document.getElementById("fleetCtxWarnBanner");
+  if (!banner) return;
+  const groups = new Map();
+  (Array.isArray(list) ? list : []).forEach((m, idx) => {
+    if (!m || m.keepaliveOnly || !m.selectedModel) return;
+    const mod = m.selectedModel;
+    const hasMod = Boolean(mod.id || mod.file || mod.name);
+    if (!hasMod || !isLlmModelForAdvPanel(mod)) return;
+    const modelId = String(mod.model_id || mod.id || mod.name || "").trim();
+    if (!modelId) return;
+    const slotId = getMachineSlotId(m, idx);
+    const ls = getLiveSlotForId(slotId);
+    const effCtx = getEffectiveModelMaxContext(mod, ls);
+    if (!(effCtx > 0)) return;
+    if (!groups.has(modelId)) groups.set(modelId, []);
+    const declaredAliases = Array.isArray(mod.aliases)
+      ? mod.aliases.map(a => String(a || "").trim()).filter(Boolean)
+      : [];
+    groups.get(modelId).push({
+      label: m.label || `机器 #${slotId}`,
+      ctx: effCtx,
+      aliases: declaredAliases,
+    });
+  });
+
+  const warnings = [];
+  groups.forEach((items, modelId) => {
+    const uniqueCtxs = [...new Set(items.map(it => it.ctx))].sort((a, b) => b - a);
+    if (uniqueCtxs.length < 2) return;
+    const ctxCompare = uniqueCtxs.map(formatContextKLabel).join(" vs ");
+    const slotDetails = items.map(it => `${escapeHtml(it.label)} ${formatContextKLabel(it.ctx)}`).join(" / ");
+    const realAliases = [...new Set(items.flatMap(it => it.aliases || []))];
+    const aliasHint = realAliases.length
+      ? `改用已声明的容量别名（${realAliases.map(a => `<code>${escapeHtml(a)}</code>`).join(" / ")}）或`
+      : "";
+    const minCtx = uniqueCtxs[uniqueCtxs.length - 1];
+    const safeRecK = computeRecommendedClientCtxK(minCtx);
+    warnings.push(
+      `<div class="fleet-ctx-warn-item">检测到多台机器共用模型名 <code>${escapeHtml(modelId)}</code> 但上下文上限不一致（${escapeHtml(ctxCompare)}：${slotDetails}），建议在客户端${aliasHint}将客户端上下文阈值控制在 ${safeRecK}K 以内，避免跨机切换触发压缩死锁。</div>`
+    );
+  });
+
+  if (!warnings.length) {
+    banner.hidden = true;
+    setHtmlIfChanged(banner, "");
+    return;
+  }
+  banner.hidden = false;
+  setHtmlIfChanged(
+    banner,
+    `<span class="fleet-ctx-warn-icon" aria-hidden="true">⚠</span><div class="fleet-ctx-warn-body">${warnings.join("")}</div>`
+  );
+}
+
 function ensureDraftMachinesFromPolicy(cfg) {
   const maxM = Math.max(1, Number(App.maxMachines || 5));
   const rawList = Array.isArray(cfg?.machines) ? cfg.machines : [];
   if (rawList.length) {
-    App.draftMachines = rawList.slice(0, maxM).map((m, idx) => ({
-      slot_id: idx + 1,
-      label: m.label || `机器 #${idx + 1}`,
-      accountId: String(m.accountId || "default").trim().toLowerCase() || "default",
-      gpuPool: Array.isArray(m.gpuPool) && m.gpuPool.length ? [...m.gpuPool] : ["g4"],
-      selectedModel: m.keepaliveOnly ? null : (m.selectedModel || null),
-      keepaliveOnly: Boolean(m.keepaliveOnly),
-      autoCacheDrive: m.autoCacheDrive !== false,
-    }));
+    App.draftMachines = rawList.slice(0, maxM).map((m, idx) => {
+      const cloned = m.keepaliveOnly ? null : cloneModelDraft(m.selectedModel);
+      if (cloned) rememberModelDefaultMaxContext(cloned);
+      return {
+        slot_id: idx + 1,
+        label: m.label || `机器 #${idx + 1}`,
+        accountId: String(m.accountId || "default").trim().toLowerCase() || "default",
+        gpuPool: Array.isArray(m.gpuPool) && m.gpuPool.length ? [...m.gpuPool] : ["g4"],
+        selectedModel: cloned,
+        keepaliveOnly: Boolean(m.keepaliveOnly),
+        autoCacheDrive: m.autoCacheDrive !== false,
+      };
+    });
   } else {
     const pool = getAccountsPool();
     const rawN = Math.max(1, Math.min(maxM, Number(cfg?.targetMachines || 1)));
     // 硬限制 1 账号 1 台机器：老配置升级回退时按可用账号数封顶，绝不为多台重复分配 default
     const n = Math.max(1, Math.min(rawN, pool.length || 1));
     const basePool = [...getPoolOf(cfg || App.policy)];
-    App.draftMachines = Array.from({ length: n }, (_, idx) => ({
-      slot_id: idx + 1,
-      label: `机器 #${idx + 1}`,
-      accountId: pool[idx]?.id || "default",
-      gpuPool: [...basePool],
-      selectedModel: cfg?.selectedModel || null,
-      keepaliveOnly: false,
-      autoCacheDrive: cfg?.autoCacheDrive !== false,
-    }));
+    App.draftMachines = Array.from({ length: n }, (_, idx) => {
+      const cloned = cloneModelDraft(cfg?.selectedModel);
+      if (cloned) rememberModelDefaultMaxContext(cloned);
+      return {
+        slot_id: idx + 1,
+        label: `机器 #${idx + 1}`,
+        accountId: pool[idx]?.id || "default",
+        gpuPool: [...basePool],
+        selectedModel: cloned,
+        keepaliveOnly: false,
+        autoCacheDrive: cfg?.autoCacheDrive !== false,
+      };
+    });
   }
   if (App.activeMachineIdx >= App.draftMachines.length) App.activeMachineIdx = 0;
 }
@@ -8812,6 +9491,7 @@ function openConfigDrawer(idx, tab = "model") {
     }
   }
   setConfigDrawerTab(tab);
+  syncAdvContextPanel();
   updateConfigDrawerSummary();
   App.configDrawerOpen = true;
   document.getElementById("configDrawerBackdrop")?.classList.add("open");
@@ -8998,10 +9678,11 @@ function switchActiveMachine(idx) {
   syncCurrentDraftToActiveMachine();
   App.activeMachineIdx = idx;
   const target = App.draftMachines[idx];
-  App.draftModel = target.keepaliveOnly ? null : (target.selectedModel || null);
+  App.draftModel = target.keepaliveOnly ? null : cloneModelDraft(target.selectedModel);
   App.draftPool = Array.isArray(target.gpuPool) && target.gpuPool.length ? [...target.gpuPool] : ["g4"];
   App.draftAutoCache = target.autoCacheDrive !== false;
   App.gpuStageRenderSig = "";
+  syncAdvContextPanel();
   renderMachineFleet();
   if (target.keepaliveOnly || !App.draftModel) {
     App.matchPreview = target.keepaliveOnly ? { valid: true, gpu_pool: [...App.draftPool], model: null } : { unselected: true, valid: false, gpu_pool: [...App.draftPool], model: null };
@@ -9102,11 +9783,12 @@ function toggleMachineKeepaliveOnly(idx, enabled) {
   }
   App.draftDirty = true;
   if (idx === App.activeMachineIdx) {
-    App.draftModel = target.keepaliveOnly ? null : target.selectedModel;
+    App.draftModel = target.keepaliveOnly ? null : cloneModelDraft(target.selectedModel);
     App.gpuStageRenderSig = "";
     App.matchPreview = target.keepaliveOnly
       ? { valid: true, gpu_pool: [...target.gpuPool], model: null }
       : { unselected: true, valid: false, gpu_pool: [...target.gpuPool], model: null };
+    syncAdvContextPanel();
     renderGpuStage();
     renderDriveModels();
     renderHfRepos();
@@ -9298,6 +9980,8 @@ function renderMachineFleet() {
     setTextIfChanged(gpuTag, curLabel);
   }
 
+  renderFleetContextWarning(list);
+
   const busyKey = [...App.busyButtons].filter(k => k.startsWith("fleet:")).sort().join(",");
   const acctsSig = getAccountsPool().map(a => [
     a.id, a.label, a.email || "", a.authorized ? 1 : 0,
@@ -9314,6 +9998,7 @@ function renderMachineFleet() {
       String(m.accountId || "default").trim().toLowerCase() || "default",
       (m.gpuPool || []).join(","),
       m.selectedModel?.id || m.selectedModel?.name || "",
+      getEffectiveModelMaxContext(m.selectedModel, ls),
       m.keepaliveOnly ? 1 : 0,
       isLiveSlotActive(ls) ? 1 : 0,
       isStandaloneOccupiedSlot(ls) ? 1 : 0,
@@ -9660,13 +10345,17 @@ function chooseDraftModel(modelObj, autoSelectCompat = true) {
   if (cur && cur.keepaliveOnly) {
     cur.keepaliveOnly = false;
   }
-  App.draftModel = modelObj;
+  rememberModelDefaultMaxContext(modelObj);
+  App.draftModel = cloneModelDraft(modelObj);
   if (autoSelectCompat) {
     const compat = Array.isArray(modelObj.compatible_gpus) ? modelObj.compatible_gpus : [];
     App.draftPool = compat.length ? [...compat] : [];
   }
   App.draftDirty = true;
   syncCurrentDraftToActiveMachine();
+  const advBox = document.getElementById("advContextBox");
+  if (advBox) advBox.open = false;
+  syncAdvContextPanel();
   renderMachineFleet();
   refreshMatchPreview(true);
   showToast(`已为「${cur?.label || "机器 #1"}」选中「${modelObj.name}」，自动匹配 ${App.draftPool.length} 种兼容显卡`);
@@ -11459,11 +12148,12 @@ async function syncStatus() {
         App.draftInitialized = true;
         ensureDraftMachinesFromPolicy(s.config);
         const curSlot = App.draftMachines[App.activeMachineIdx] || App.draftMachines[0];
-        App.draftModel = curSlot?.keepaliveOnly ? null : (curSlot?.selectedModel || s.model_match?.model || s.config.selectedModel);
+        App.draftModel = curSlot?.keepaliveOnly ? null : cloneModelDraft(curSlot?.selectedModel || s.model_match?.model || s.config.selectedModel);
         App.draftPool = curSlot?.gpuPool?.length ? [...curSlot.gpuPool] : [...getPoolOf(s.config)];
         App.draftAutoCache = curSlot ? curSlot.autoCacheDrive !== false : s.config.autoCacheDrive !== false;
         App.draftTargetMachines = App.draftMachines.length || Number(s.config.targetMachines || 1);
         App.matchPreview = s.model_match || null;
+        syncAdvContextPanel();
       } else if (!App.draftDirty && !App.configDrawerOpen && s.model_match) {
         const hasSavedMachines = Array.isArray(s.config.machines) && s.config.machines.length > 0;
         const maxM = Math.max(1, Number(App.maxMachines || 5));
@@ -11480,11 +12170,12 @@ async function syncStatus() {
         const curSlot = App.draftMachines[App.activeMachineIdx] || App.draftMachines[0];
         if (App.activeMachineIdx === 0) {
           App.matchPreview = s.model_match;
-          App.draftModel = curSlot?.keepaliveOnly ? null : (curSlot?.selectedModel || s.model_match.model);
+          App.draftModel = curSlot?.keepaliveOnly ? null : cloneModelDraft(curSlot?.selectedModel || s.model_match.model);
           App.draftPool = curSlot?.gpuPool?.length ? [...curSlot.gpuPool] : [...(s.model_match.gpu_pool || [])];
           App.draftAutoCache = curSlot ? curSlot.autoCacheDrive !== false : s.config.autoCacheDrive !== false;
         }
         App.draftTargetMachines = App.draftMachines.length || Number(s.config.targetMachines || 1);
+        syncAdvContextPanel();
       }
     }
     if (Array.isArray(s.gpu_catalog) && s.gpu_catalog.length) App.gpuCatalog = s.gpu_catalog;
@@ -13062,6 +13753,18 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("#configDrawerTabs .config-drawer-tab").forEach(btn => {
     btn.addEventListener("click", () => setConfigDrawerTab(btn.dataset.drawerTab));
   });
+  [
+    "advMaxContext",
+    "advMaxConcurrency",
+    "advKvDtype",
+    "advVisionEnabled",
+    "advVisionBudget",
+    "advLlamaParallel",
+    "advLlamaCtxSize",
+  ].forEach(id => {
+    document.getElementById(id)?.addEventListener("change", () => applyAdvContextFromControls());
+  });
+  syncAdvContextPanel();
   document.getElementById("btnDrawerSaveDone")?.addEventListener("click", async () => {
     syncCurrentDraftToActiveMachine();
     const hasUnfinished = App.draftMachines.some(m => !m.keepaliveOnly && !(m.selectedModel && (m.selectedModel.id || m.selectedModel.file || m.selectedModel.name)));

@@ -59,6 +59,10 @@ dump_remote_diag() {
     else
       echo "(serve.log 为空或不存在)"
     fi
+    if [ -s /content/logs/compat_proxy.log ]; then
+      echo "----- REMOTE /content/logs/compat_proxy.log (tail 15) -----"
+      tail -n 15 /content/logs/compat_proxy.log 2>/dev/null
+    fi
     echo "----- REMOTE /content/logs/frpc.log (tail 10) -----"
     if [ -s /content/logs/frpc.log ]; then
       tail -n 10 /content/logs/frpc.log 2>/dev/null
@@ -176,6 +180,7 @@ TMPD="$(mktemp -d)"
 SPEC_JSON="$TMPD/deploy-spec.json"
 python3 - "$ROOT" "$GPU_ID" "$SPEC_JSON" "${NINFER_DEPLOY_SPEC:-}" "$PRIVATE_DIR" >>"$LOG" 2>&1 <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -187,6 +192,23 @@ private_dir = Path(sys.argv[5]) if (len(sys.argv) > 5 and sys.argv[5].strip()) e
 sys.path.insert(0, str(root / "app"))
 import model_catalog
 
+LLM_ENGINES = {"ninfer", "ninfer-all", "llama.cpp"}
+
+
+def apply_compat_proxy(spec_obj: dict) -> dict:
+    engine = str(spec_obj.get("engine") or "").strip()
+    disable_proxy = str(os.environ.get("COLAB_DISABLE_COMPAT_PROXY", "")).strip() == "1"
+    if engine in LLM_ENGINES:
+        if disable_proxy:
+            spec_obj.pop("compat_proxy", None)
+            spec_obj.pop("upstream_port", None)
+        else:
+            spec_obj["compat_proxy"] = True
+            if spec_obj.get("upstream_port") is None:
+                spec_obj["upstream_port"] = 18081
+    return spec_obj
+
+
 explicit_spec = Path(explicit_env) if explicit_env else (private_dir / "deploy-spec.json")
 active_plan = private_dir / "active-deploy-plan.json"
 config_file = private_dir / "console_config.json"
@@ -194,6 +216,7 @@ config_file = private_dir / "console_config.json"
 if explicit_spec.is_file():
     data = json.loads(explicit_spec.read_text(encoding="utf-8"))
     if data.get("gpu_id") == gpu_id:
+        data = apply_compat_proxy(data)
         out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         explicit_spec.unlink(missing_ok=True)
         print(f"使用指定 deploy-spec.json（{data.get('model_name')} / {data.get('engine')}）")
@@ -206,7 +229,7 @@ elif config_file.is_file():
 else:
     plan_cfg = {}
 
-spec = model_catalog.build_deploy_spec(gpu_id, plan_cfg)
+spec = apply_compat_proxy(model_catalog.build_deploy_spec(gpu_id, plan_cfg))
 out_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
 print(f"已生成 deploy-spec.json：gpu={gpu_id} engine={spec['engine']} model={spec['model_name']}")
 PY
@@ -236,6 +259,7 @@ except Exception:
 PY
 )"
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/supervise.py" /content/supervise.py >>"$LOG" 2>&1
+colab upload -s "$SESSION" "$ROOT/scripts/ninfer/compat_proxy.py" /content/compat_proxy.py >>"$LOG" 2>&1
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/restore_cache.py" /content/restore_cache.py >>"$LOG" 2>&1
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/deploy-unified-remote.sh" /content/deploy-unified-remote.sh >>"$LOG" 2>&1
 
@@ -296,6 +320,7 @@ ssh_exec bash -lc "
   # 使用字符类正则防止 pkill -f 误杀自身 bash -lc；等待旧服务彻底退出后再启动新批次
   pkill -f '^[b]ash /content/deploy-unified-remote\.sh' 2>/dev/null || true
   pkill -f '[p]ython3 /content/supervise\.py' 2>/dev/null || true
+  pkill -f '[p]ython3 /content/compat_proxy\.py' 2>/dev/null || true
   pkill -x ninfer-serve 2>/dev/null || true
   pkill -x llama-server 2>/dev/null || true
   pkill -x sd-server 2>/dev/null || true
@@ -303,10 +328,10 @@ ssh_exec bash -lc "
   pkill -x vllm 2>/dev/null || true
   pkill -x frpc 2>/dev/null || true
   for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x sd-server >/dev/null 2>&1 && ! pgrep -f '/content/vllm-omni-venv/bin/[v]llm' >/dev/null 2>&1 && ! pgrep -x vllm >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
+    if ! pgrep -x ninfer-serve >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1 && ! pgrep -x sd-server >/dev/null 2>&1 && ! pgrep -f '/content/vllm-omni-venv/bin/[v]llm' >/dev/null 2>&1 && ! pgrep -x vllm >/dev/null 2>&1 && ! pgrep -f '[p]ython3 /content/compat_proxy\.py' >/dev/null 2>&1 && ! pgrep -x frpc >/dev/null 2>&1; then
       break
     fi
-    [ \"\$_i\" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
+    [ \"\$_i\" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -f '[p]ython3 /content/compat_proxy\.py' 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
     sleep 1
   done
   printf 'STARTING:%s\n' '${DEPLOY_ID}' > /content/logs/deploy-unified.state
@@ -340,7 +365,9 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     fi
     restarts=\"\$(cat /content/logs/serve.restarts 2>/dev/null | tr -dc '0-9' || true)\"
     [ -n \"\$restarts\" ] || restarts=0
-    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__SERVE_RESTARTS__=%s\n__TAIL_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$restarts\"
+    proxy_restarts=\"\$(cat /content/logs/compat_proxy.restarts 2>/dev/null | tr -dc '0-9' || true)\"
+    [ -n \"\$proxy_restarts\" ] || proxy_restarts=0
+    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__SERVE_RESTARTS__=%s\n__PROXY_RESTARTS__=%s\n__TAIL_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$restarts\" \"\$proxy_restarts\"
     tail -n 5 /content/logs/deploy-unified.log 2>/dev/null || true
   " 2>/dev/null)" || probe_rc=$?
 
@@ -348,6 +375,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   remote_alive="1"
   remote_health="0"
   remote_restarts="0"
+  remote_proxy_restarts="0"
   tail_out=""
   if [ "$probe_rc" -eq 0 ] && [ -n "$probe_out" ]; then
     state_line="$(printf '%s\n' "$probe_out" | sed -n 's/^__STATE__=//p' | head -n 1)"
@@ -355,6 +383,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     remote_health="$(printf '%s\n' "$probe_out" | sed -n 's/^__HEALTH__=//p' | head -n 1)"
     remote_restarts="$(printf '%s\n' "$probe_out" | sed -n 's/^__SERVE_RESTARTS__=//p' | head -n 1)"
     [[ "$remote_restarts" =~ ^[0-9]+$ ]] || remote_restarts=0
+    remote_proxy_restarts="$(printf '%s\n' "$probe_out" | sed -n 's/^__PROXY_RESTARTS__=//p' | head -n 1)"
+    [[ "$remote_proxy_restarts" =~ ^[0-9]+$ ]] || remote_proxy_restarts=0
     tail_out="$(printf '%s\n' "$probe_out" | sed -n '/^__TAIL_START__$/,$p' | tail -n +2)"
     offline_streak=0
   else
@@ -423,15 +453,21 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
           done
         fi
       else
-        if [ "$remote_restarts" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then
-          note "检测到推理服务累计崩溃重启 ${remote_restarts} 次（阈值 ${DEPLOY_CRASH_STREAK_LIMIT}）且仍未就绪，提前中止本轮等待并拉取远端报错日志"
-          dump_remote_diag "serve 累计崩溃重启 ${remote_restarts} 次"
+        total_remote_restarts=$((remote_restarts + remote_proxy_restarts))
+        if [ "$total_remote_restarts" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then
+          if [ "$remote_proxy_restarts" -gt 0 ]; then
+            note "检测到推理服务或兼容代理累计崩溃重启 ${total_remote_restarts} 次（serve=${remote_restarts}, proxy=${remote_proxy_restarts}，阈值 ${DEPLOY_CRASH_STREAK_LIMIT}）且仍未就绪，提前中止本轮等待并拉取远端报错日志"
+            dump_remote_diag "服务或代理累计崩溃重启 ${total_remote_restarts} 次（serve=${remote_restarts}, proxy=${remote_proxy_restarts}）"
+          else
+            note "检测到推理服务累计崩溃重启 ${remote_restarts} 次（阈值 ${DEPLOY_CRASH_STREAK_LIMIT}）且仍未就绪，提前中止本轮等待并拉取远端报错日志"
+            dump_remote_diag "serve 累计崩溃重启 ${remote_restarts} 次"
+          fi
           exit 1
-        elif printf '%s' "$tail_out" | grep -qE 'serve False|serve exited rc='; then
+        elif printf '%s' "$tail_out" | grep -qE 'serve False|serve exited rc=|compat_proxy False|compat_proxy exited rc='; then
           serve_crash_streak=$((serve_crash_streak + 1))
           if [ "$serve_crash_streak" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then
-            note "检测到推理服务持续崩溃重启（连续 ${serve_crash_streak} 次轮询 serve False），提前中止本轮等待并拉取远端报错日志"
-            dump_remote_diag "serve 连续崩溃（${serve_crash_streak} 次）"
+            note "检测到推理服务或兼容代理持续崩溃重启（连续 ${serve_crash_streak} 次轮询异常），提前中止本轮等待并拉取远端报错日志"
+            dump_remote_diag "服务或代理连续崩溃（${serve_crash_streak} 次）"
             exit 1
           fi
         else

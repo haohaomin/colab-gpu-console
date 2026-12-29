@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+"""OpenSpec ai-context-compression-guard 全量单元与真实本地 HTTP 接缝测试（覆盖 S1～S14）。"""
+
+import http.client
+import http.server
+import json
+import os
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(ROOT / "scripts" / "ninfer"))
+
+import compat_proxy as cp_mod
+import gateway as gw_mod
+import model_catalog as mc_mod
+import render_unified_config as ruc_mod
+import supervise as sup_mod
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _start_mock_upstream(handler_cls):
+    port = _free_port()
+    srv = _ThreadedHTTPServer(("127.0.0.1", port), handler_cls)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    return srv, port
+
+
+def _stop_server(srv):
+    if srv is None:
+        return
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+
+
+def _http_json(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        req_headers = dict(headers or {})
+        raw_body = None
+        if body is not None:
+            raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8") if isinstance(body, (dict, list)) else body
+            req_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw_body, headers=req_headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except Exception:
+            parsed = data.decode("utf-8", errors="replace")
+        return resp.status, dict(resp.getheaders()), parsed
+    finally:
+        conn.close()
+
+
+def _send_chunked_raw(port, path, chunks, headers=None):
+    hdrs = [
+        f"POST {path} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        "Content-Type: application/json",
+        "Transfer-Encoding: chunked",
+        "Connection: close",
+    ]
+    for k, v in (headers or {}).items():
+        hdrs.append(f"{k}: {v}")
+    wire = ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii")
+    body_parts = []
+    for c in chunks:
+        b = c.encode("utf-8") if isinstance(c, str) else c
+        body_parts.append(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+    body_parts.append(b"0\r\n\r\n")
+    payload = wire + b"".join(body_parts)
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        try:
+            sock.sendall(payload)
+        except OSError:
+            pass
+        out = bytearray()
+        while True:
+            try:
+                buf = sock.recv(8192)
+            except OSError:
+                break
+            if not buf:
+                break
+            out.extend(buf)
+    head, _, body = bytes(out).partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+    status = int(status_line.split()[1])
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        parsed = body.decode("utf-8", errors="replace")
+    return status, parsed
+
+
+class TestCompatProxyEndToEnd(unittest.TestCase):
+    """覆盖 S1、S2、S3、S4、S5、S8、S10、S12、S14：真实 HTTP 兼容代理接缝。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.spec_path = Path(self.tmp.name) / "deploy-spec.json"
+        self.spec_path.write_text(
+            json.dumps(
+                {
+                    "engine": "ninfer-all",
+                    "model_id": "qwen4-35b-a3b-uncensored",
+                    "max_context": 262144,
+                    "aliases": ["qwen4-35b-a3b-uncensored-256k"],
+                    "engine_args": {"vision_memory_budget": "2GiB"},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _start_proxy(self, up_port, **kwargs):
+        port = _free_port()
+        srv = cp_mod.CompatProxyServer(
+            ("127.0.0.1", port),
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            spec_path=str(self.spec_path),
+            **kwargs,
+        )
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        return srv, port
+
+    def test_s1_s2_s3_s4_s5_s10_s12_s14_real_http_flows(self):
+        state = {
+            "health_ok": True,
+            "calls": [],
+            "mode": "ok",
+            "attempt": 0,
+            "required_token": "sec-token-123",
+        }
+
+        class MockNInfer(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, status, obj, ct="application/json"):
+                raw = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _authed(self):
+                auth = (self.headers.get("Authorization") or "").strip()
+                xkey = (self.headers.get("x-api-key") or "").strip()
+                return auth == f"Bearer {state['required_token']}" or xkey == state["required_token"]
+
+            def do_GET(self):
+                if self.path == "/health":
+                    if state["health_ok"]:
+                        self._send(200, {"ok": True})
+                    else:
+                        self._send(503, {"ok": False})
+                    return
+                if self.path == "/v1/models":
+                    if not self._authed():
+                        self._send(401, {"error": {"message": "unauthorized"}})
+                        return
+                    self._send(200, {"object": "list", "data": [{"id": "qwen4-35b-a3b-uncensored", "object": "model"}]})
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                if not self._authed():
+                    self._send(401, {"error": {"type": "authentication_error", "message": "invalid token"}})
+                    return
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                state["calls"].append((self.path, payload))
+                state["attempt"] += 1
+                mode = state["mode"]
+
+                if mode == "ok":
+                    self._send(200, {"id": "msg_ok", "model": payload.get("model"), "content": [{"type": "text", "text": "ok"}]})
+                elif mode == "sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"event: message_start\ndata: {\"ok\":true}\n\n")
+                    self.wfile.flush()
+                    self.wfile.write(b"event: message_stop\ndata: {}\n\n")
+                    self.wfile.flush()
+                elif mode == "max_ctx_always":
+                    self._send(
+                        400,
+                        {"error": {"type": "invalid_request_error", "message": "prepared prompt exceeds Engine max_context 262144 Bearer sec-token-123"}},
+                    )
+                elif mode == "vision_recover":
+                    # 首次含多张图报视觉预算超限，剥离旧图重试后成功
+                    img_cnt = json.dumps(payload).count('"type": "image"')
+                    if img_cnt >= 2:
+                        self._send(400, {"error": {"type": "invalid_request_error", "message": "messages: vision raw patches exceed processor budget"}})
+                    else:
+                        self._send(200, {"id": "msg_vision_ok", "remaining_images": img_cnt})
+                elif mode == "thinking_recover":
+                    th_cnt = json.dumps(payload).count('"type": "thinking"')
+                    if th_cnt >= 2:
+                        self._send(400, {"error": {"type": "invalid_request_error", "message": "prepared prompt exceeds Engine max_context 262144"}})
+                    else:
+                        self._send(200, {"id": "msg_think_ok", "remaining_thinking": th_cnt})
+                elif mode == "plain_400":
+                    self._send(400, {"error": {"type": "invalid_request_error", "message": "temperature must be between 0 and 2"}})
+                elif mode == "html_502":
+                    self._send(502, b"<html><body>502 Bad Gateway Cloudflare</body></html>", ct="text/html")
+
+        up_srv, up_port = _start_mock_upstream(MockNInfer)
+        proxy_srv, proxy_port = self._start_proxy(up_port, max_body_bytes=4096)
+        auth_h = {"x-api-key": "sec-token-123"}
+        try:
+            # S5: /health 穿透 200 & 503
+            st, _, obj = _http_json(proxy_port, "GET", "/health")
+            self.assertEqual(st, 200)
+            state["health_ok"] = False
+            st, _, obj = _http_json(proxy_port, "GET", "/health")
+            self.assertEqual(st, 503)
+            state["health_ok"] = True
+
+            # S10: 鉴权透传（无凭据返 401）
+            st, _, _ = _http_json(proxy_port, "GET", "/v1/models")
+            self.assertEqual(st, 401)
+
+            # S6: /v1/models 注入真实容量元数据
+            st, _, obj = _http_json(proxy_port, "GET", "/v1/models", headers=auth_h)
+            self.assertEqual(st, 200)
+            m0 = obj["data"][0]
+            self.assertEqual(m0["context_length"], 262144)
+            self.assertEqual(m0["max_context"], 262144)
+            self.assertEqual(m0["max_model_len"], 262144)
+            self.assertEqual(m0["x_engine"], "ninfer-all")
+            self.assertEqual(m0["x_vision_budget"], "2GiB")
+
+            # S2 + S14: 无损协议清洗 + [1m] 剥离 + messages 字节级零改动
+            orig_messages = [
+                {"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "image", "source": {"type": "base64", "data": "AAAA"}}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "chain1"}, {"type": "text", "text": "hi"}]},
+                {"role": "user", "content": "next"},
+            ]
+            state["calls"].clear()
+            state["mode"] = "ok"
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={
+                    "model": "qwen4-35b-a3b-uncensored[1m]",
+                    "messages": orig_messages,
+                    "tools": [{"name": "bash", "defer_loading": True}],
+                    "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    "output_config": {"effort": "high"},
+                },
+                headers=auth_h,
+            )
+            self.assertEqual(st, 200)
+            forwarded = state["calls"][-1][1]
+            self.assertEqual(forwarded["model"], "qwen4-35b-a3b-uncensored")
+            self.assertNotIn("defer_loading", forwarded["tools"][0])
+            self.assertNotIn("output_config", forwarded)
+            self.assertEqual(forwarded["messages"], orig_messages)
+
+            # 别名自动映射回上游 model_id
+            state["calls"].clear()
+            st, _, _ = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored-256k", "messages": [{"role": "user", "content": "hi"}]},
+                headers=auth_h,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(state["calls"][-1][1]["model"], "qwen4-35b-a3b-uncensored")
+
+            # S1 + S4 + S10: ninfer-all 超限报错归一化 + 单次重试封顶 + 脱敏不漏 Bearer 令牌
+            state["calls"].clear()
+            state["mode"] = "max_ctx_always"
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={
+                    "model": "qwen4-35b-a3b-uncensored",
+                    "messages": [
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "old"}, {"type": "text", "text": "a"}]},
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "new"}, {"type": "text", "text": "b"}]},
+                    ],
+                },
+                headers=auth_h,
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(len(state["calls"]), 2)  # 首次 + 最多 1 次兜底重试
+            self.assertEqual(obj["type"], "error")
+            self.assertEqual(obj["error"]["type"], "invalid_request_error")
+            self.assertIn("prompt is too long", obj["error"]["message"].lower())
+            self.assertIn("maximum context length", obj["error"]["message"].lower())
+            self.assertIn("262144", obj["error"]["message"])
+            self.assertNotIn("sec-token-123", obj["error"]["message"])
+
+            # S1b: OpenAI 路径映射为 context_length_exceeded
+            state["calls"].clear()
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/chat/completions",
+                body={"model": "qwen4-35b-a3b-uncensored[1m]", "messages": [{"role": "user", "content": "hi"}]},
+                headers=auth_h,
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(obj["error"]["code"], "context_length_exceeded")
+
+            # S3: 视觉预算超限剥离早期图片后重试成功（保留最后一张）
+            state["calls"].clear()
+            state["mode"] = "vision_recover"
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={
+                    "model": "qwen4-35b-a3b-uncensored",
+                    "messages": [
+                        {"role": "user", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {"type": "base64", "data": "OLDIMG"}}]}]},
+                        {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "NEWIMG"}}]},
+                    ],
+                },
+                headers=auth_h,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(state["calls"]), 2)
+            self.assertEqual(obj["remaining_images"], 1)
+            self.assertIn("早期历史截图已自动省略", json.dumps(state["calls"][1][1], ensure_ascii=False))
+
+            # S3b: 上下文超限剥离早期 thinking 重试成功
+            state["calls"].clear()
+            state["mode"] = "thinking_recover"
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={
+                    "model": "qwen4-35b-a3b-uncensored",
+                    "messages": [
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "old_chain"}, {"type": "text", "text": "r1"}]},
+                        {"role": "user", "content": "q2"},
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "latest_chain"}, {"type": "text", "text": "r2"}]},
+                    ],
+                },
+                headers=auth_h,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(state["calls"]), 2)
+            self.assertEqual(obj["remaining_thinking"], 1)
+
+            # S12: 普通非超限 400 原样透传、不重试
+            state["calls"].clear()
+            state["mode"] = "plain_400"
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored", "messages": [{"role": "user", "content": "hi"}]},
+                headers=auth_h,
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(len(state["calls"]), 1)
+            self.assertEqual(obj["error"]["message"], "temperature must be between 0 and 2")
+
+            # S12b: 上游返回 HTML 502 不崩且安全返回 JSON 502
+            state["mode"] = "html_502"
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored", "messages": [{"role": "user", "content": "hi"}]},
+                headers=auth_h,
+            )
+            self.assertEqual(st, 502)
+            self.assertEqual(obj["type"], "error")
+
+            # S8: chunked 合法请求与超上限 413 熔断 + SSE 透传
+            state["mode"] = "ok"
+            st, obj = _send_chunked_raw(
+                proxy_port,
+                "/v1/messages",
+                ['{"model":"qwen4-35b-a3b-uncensored",', '"messages":[{"role":"user","content":"chunked"}]}'],
+                headers=auth_h,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(obj["id"], "msg_ok")
+
+            st, obj = _send_chunked_raw(
+                proxy_port,
+                "/v1/messages",
+                ["A" * 3000, "B" * 3000],  # 6000 > max_body_bytes(4096)
+                headers=auth_h,
+            )
+            self.assertEqual(st, 413)
+
+            state["mode"] = "sse"
+            st, hdrs, raw_text = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                headers=auth_h,
+            )
+            self.assertEqual(st, 200)
+            self.assertIn("message_start", raw_text)
+            self.assertIn("message_stop", raw_text)
+        finally:
+            _stop_server(proxy_srv)
+            _stop_server(up_srv)
+
+
+class TestGatewayAffinityAndCapacity(unittest.TestCase):
+    """覆盖 S6、S7、S8、S9、S10、S14：统一网关亲和、容量避坑、别名聚合与 chunked。"""
+
+    def _make_node(self, node_name, model_id, max_ctx):
+        hits = []
+
+        class NodeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    raw = b'{"ok":true}'
+                elif self.path == "/v1/models":
+                    raw = json.dumps(
+                        {"object": "list", "data": [{"id": model_id, "object": "model", "context_length": max_ctx}]}
+                    ).encode("utf-8")
+                else:
+                    raw = b'{"error":"not found"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                hits.append(raw)
+                out = json.dumps({"node": node_name, "bytes": len(raw)}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv, port = _start_mock_upstream(NodeHandler)
+        return srv, port, hits
+
+    def test_s6_s7_s8_s9_s10_s14_gateway_routing(self):
+        srv_g4, port_g4, _ = self._make_node("g4-512k", "qwen4-35b-a3b-uncensored", 524288)
+        srv_a100, port_a100, _ = self._make_node("a100-256k", "qwen4-35b-a3b-uncensored", 262144)
+        routes_ref = [
+            {
+                "slot_id": 1,
+                "session": "g4-ninfer",
+                "gpu": "g4",
+                "model_id": "qwen4-35b-a3b-uncensored",
+                "model_name": "Qwen4 G4",
+                "aliases": ["qwen4-35b-a3b-uncensored-512k"],
+                "max_context": 524288,
+                "engine": "ninfer",
+                "internal_port": port_g4,
+                "state": "online",
+            },
+            {
+                "slot_id": 2,
+                "session": "a100-ninfer",
+                "gpu": "a100",
+                "model_id": "qwen4-35b-a3b-uncensored",
+                "model_name": "Qwen4 A100",
+                "aliases": ["qwen4-35b-a3b-uncensored-256k"],
+                "max_context": 262144,
+                "engine": "ninfer-all",
+                "internal_port": port_a100,
+                "state": "online",
+            },
+        ]
+        gw_port = _free_port()
+        gw = gw_mod.UnifiedModelGateway(lambda: list(routes_ref), bind_host="127.0.0.1", port=gw_port, api_token="gw-tok")
+        ok, err = gw.start()
+        self.assertTrue(ok, err)
+        try:
+            # S10: 未鉴权 401，x-api-key 放行
+            st, _, _ = _http_json(gw_port, "GET", "/v1/models")
+            self.assertEqual(st, 401)
+            st, _, models_resp = _http_json(gw_port, "GET", "/v1/models", headers={"x-api-key": "gw-tok"})
+            self.assertEqual(st, 200)
+            by_id = {m["id"]: m for m in models_resp["data"]}
+            # S6: 主条目暴露安全最小公共值 + 独立别名暴露真实容量
+            self.assertEqual(by_id["qwen4-35b-a3b-uncensored"]["context_length"], 262144)
+            self.assertEqual(by_id["qwen4-35b-a3b-uncensored"]["x_min_context"], 262144)
+            self.assertEqual(by_id["qwen4-35b-a3b-uncensored"]["x_max_context"], 524288)
+            self.assertEqual(by_id["qwen4-35b-a3b-uncensored-512k"]["context_length"], 524288)
+            self.assertEqual(by_id["qwen4-35b-a3b-uncensored-256k"]["context_length"], 262144)
+
+            # S7: 同会话连续 10 次请求固定命中同一槽位（保 prefix_reuse）
+            auth = {"Authorization": "Bearer gw-tok", "X-Session-Id": "sess-alpha"}
+            seen_nodes = set()
+            for i in range(10):
+                st, _, resp = _http_json(
+                    gw_port,
+                    "POST",
+                    "/v1/messages",
+                    body={"model": "qwen4-35b-a3b-uncensored", "messages": [{"role": "user", "content": f"turn {i}"}]},
+                    headers=auth,
+                )
+                self.assertEqual(st, 200)
+                seen_nodes.add(resp["node"])
+            self.assertEqual(len(seen_nodes), 1)
+
+            # S7b: 估算 > 256K 的长请求自动避开 A100，精准命中 G4 (512K)
+            big_text = "x" * (280000 * 3)  # ~280K tokens
+            st, _, resp = _http_json(
+                gw_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored", "messages": [{"role": "user", "content": big_text}]},
+                headers={"Authorization": "Bearer gw-tok", "X-Session-Id": "sess-big"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["node"], "g4-512k")
+
+            # S14: 带 [1m] 后缀的模型名可正常路由
+            st, _, resp = _http_json(
+                gw_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored[1m]", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": "Bearer gw-tok"},
+            )
+            self.assertEqual(st, 200)
+
+            # S8: 网关原生支持 Transfer-Encoding: chunked
+            st, resp = _send_chunked_raw(
+                gw_port,
+                "/v1/messages",
+                ['{"model":"qwen4-35b-a3b-uncensored-256k",', '"messages":[{"role":"user","content":"ok"}]}'],
+                headers={"x-api-key": "gw-tok"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["node"], "a100-256k")
+
+            # S9: 亲和槽位下线后平滑漂移至剩余在线槽位
+            pinned = next(iter(seen_nodes))
+            for r in routes_ref:
+                if (pinned == "g4-512k" and r["slot_id"] == 1) or (pinned == "a100-256k" and r["slot_id"] == 2):
+                    r["state"] = "deploying"
+            st, _, resp = _http_json(
+                gw_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "qwen4-35b-a3b-uncensored", "messages": [{"role": "user", "content": "after drop"}]},
+                headers=auth,
+            )
+            self.assertEqual(st, 200)
+            self.assertNotEqual(resp["node"], pinned)
+        finally:
+            gw.stop()
+            _stop_server(srv_g4)
+            _stop_server(srv_a100)
+
+
+class TestCatalogRenderAndSupervise(unittest.TestCase):
+    """覆盖 S5、S11、S13：模型目录白名单、引擎配置渲染与双进程守护。"""
+
+    def test_s11_s13_builtin_overrides_and_render_compat(self):
+        # 内置模型包含别名，且支持安全覆写 max_context 与 engine_args
+        raw = {
+            "id": "qwen4-35b-a3b-iq3-xxs-v3",
+            "max_context": 393216,
+            "engine_args": {
+                "max_concurrency": 4,
+                "kv_dtype": "INT8",
+                "vision": False,
+            },
+        }
+        norm = mc_mod.normalize_selected_model(raw, strict=True)
+        self.assertEqual(norm["max_context"], 393216)
+        self.assertIn("qwen4-35b-a3b-uncensored-256k", norm.get("aliases") or [])
+        self.assertEqual(norm["engine_args"], {"max_concurrency": 4, "kv_dtype": "int8", "vision": False})
+
+        # 非法值 Fail-Fast 拦截
+        with self.assertRaises(ValueError):
+            mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-allowa4", "engine_args": {"kv_dtype": "fp4\nmalicious"}}, strict=True)
+        with self.assertRaises(ValueError):
+            mc_mod.normalize_selected_model({"id": "qwen4-35b-a3b-allowa4", "engine_args": {"max_concurrency": True}}, strict=True)
+
+        spec = mc_mod.build_deploy_spec("a100", {"selectedModel": norm})
+        self.assertEqual(spec["schema_version"], 1)
+        self.assertEqual(spec["max_context"], 393216)
+        self.assertEqual(spec["engine_args"]["kv_dtype"], "int8")
+        self.assertIn("qwen4-35b-a3b-uncensored-256k", spec["aliases"])
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            # 未启 compat_proxy 时保持 18080；启用 compat_proxy 时切 18081 而 frpc 仍为 18080
+            env = {"API_TOKEN": "tok-1", "VPS_HOST": "vps.example.com", "FRP_TOKEN": "frp-1", "FRP_LB_GROUP": "ninfer-256k"}
+            ruc_mod.render_config(spec, out_dir, env=env)
+            ini_default = (out_dir / "ninfer-a100.ini").read_text(encoding="utf-8")
+            self.assertIn("port = 18080", ini_default)
+            self.assertIn("max-context = 393216", ini_default)
+            self.assertIn("max-concurrency = 4", ini_default)
+            self.assertIn("kv-dtype = int8", ini_default)
+            self.assertIn("vision = false", ini_default)
+            frpc_txt = (out_dir / "frpc.toml").read_text(encoding="utf-8")
+            self.assertIn('loadBalancer.group = "ninfer-256k"', frpc_txt)
+            self.assertIn("localPort = 18080", frpc_txt)
+
+            spec_proxy = dict(spec, compat_proxy=True, upstream_port=18081)
+            ruc_mod.render_config(spec_proxy, out_dir, env=env)
+            ini_proxy = (out_dir / "ninfer-a100.ini").read_text(encoding="utf-8")
+            self.assertIn("port = 18081", ini_proxy)
+
+            # S5: supervise.py 仅对 LLM + compat_proxy=True 返回代理启动命令，媒体引擎返回 None
+            (out_dir / "compat_proxy.py").write_text("# stub\n", encoding="utf-8")
+            (out_dir / "deploy-spec.json").write_text(json.dumps(spec_proxy), encoding="utf-8")
+            proxy_cmd, _ = sup_mod.resolve_compat_proxy_command(str(out_dir))
+            self.assertIsNotNone(proxy_cmd)
+            self.assertIn("18081", proxy_cmd)
+
+            (out_dir / "deploy-spec.json").write_text(json.dumps({"engine": "sd.cpp", "compat_proxy": True}), encoding="utf-8")
+            self.assertIsNone(sup_mod.resolve_compat_proxy_command(str(out_dir)))
+
+            # P2 #1: 跨引擎 engine_args 提早在 normalize_selected_model(strict=True) 拦截
+            with self.assertRaises(ValueError):
+                mc_mod.normalize_selected_model(
+                    {"id": "qwen4-35b-a3b-iq3-xxs-v3", "engine_args": {"vision_memory_budget": "4GiB"}},
+                    strict=True,
+                )
+
+            # P2 #5: render_unified_config 对非法注入 Fail-Fast 退出
+            bad_spec = dict(spec, engine_args={"kv_dtype": "bf16\nbad=1"})
+            with self.assertRaises(SystemExit):
+                ruc_mod.render_config(bad_spec, out_dir, env=env)
+
+
+class TestSecurityTimeoutAndEdgeBoundaries(unittest.TestCase):
+    """补齐 P1/P2 审查专项边界：客户端读超时 408、非法 chunk 400、多行 base64 脱敏、网关 chunked 413/400 与上游断流 502。"""
+
+    def test_compat_proxy_timeout_bad_chunk_eof_and_multiline_base64_redact(self):
+        # 多行折行 base64 与 x-api-key 脱敏
+        multiline_b64 = ("A" * 76 + "\n") * 3 + "AAAA=="
+        redacted = cp_mod.redact_sensitive(f"x-api-key: sk-secret-999 data={multiline_b64}")
+        self.assertNotIn("sk-secret-999", redacted)
+        self.assertNotIn("A" * 40, redacted)
+        self.assertIn("[REDACTED_BASE64]", redacted)
+
+        # 上游直接关闭连接模拟断流 EOF
+        class DropHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                self.connection.close()
+
+        up_srv, up_port = _start_mock_upstream(DropHandler)
+        proxy_port = _free_port()
+        proxy_srv = cp_mod.CompatProxyServer(
+            ("127.0.0.1", proxy_port),
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            spec_path="",
+            client_read_timeout_sec=0.35,
+        )
+        t = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # 上游断流 EOF -> 安全返回 502
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages",
+                body={"model": "demo", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st, 502)
+            self.assertEqual(obj["type"], "error")
+
+            # 非标十六进制 chunk size (0x10) -> 400
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0x10\r\nabc\r\n0\r\n\r\n"
+                )
+                resp = sock.recv(4096).decode("utf-8", errors="replace")
+            self.assertIn("400", resp.splitlines()[0])
+
+            # 半开 chunked 超时 -> 408
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\npart"
+                )
+                resp = sock.recv(4096).decode("utf-8", errors="replace")
+            self.assertIn("408", resp.splitlines()[0])
+
+            # Content-Length 截断 EOF -> 400
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort"
+                )
+                sock.shutdown(socket.SHUT_WR)
+                resp = sock.recv(4096).decode("utf-8", errors="replace")
+            self.assertIn("400", resp.splitlines()[0])
+        finally:
+            _stop_server(proxy_srv)
+            _stop_server(up_srv)
+
+    def test_gateway_chunked_413_and_invalid_chunk_400(self):
+        # 直接校验 gateway.read_chunked_body 严格 413 与非法 chunk 400
+        import io
+
+        body, err, status = gw_mod.read_chunked_body(io.BytesIO(b"10\r\n" + b"a" * 16 + b"\r\n0\r\n\r\n"), max_bytes=10)
+        self.assertIsNone(body)
+        self.assertEqual(status, 413)
+
+        body2, err2, status2 = gw_mod.read_chunked_body(io.BytesIO(b"0x10\r\nabc\r\n0\r\n\r\n"), max_bytes=1024)
+        self.assertIsNone(body2)
+        self.assertEqual(status2, 400)
+
+    def test_ocr_fixes_count_tokens_no_retry_and_204_no_chunked(self):
+        """OCR #1 & #3 回归：/v1/messages/count_tokens 400 绝不裁剪重试；204 No Content 严禁加 chunked 头和 body。"""
+        calls = []
+
+        class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                calls.append((self.path, json.loads(raw.decode("utf-8"))))
+                err = json.dumps({"error": {"message": "prepared prompt exceeds Engine max_context 262144"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err)
+
+            def do_DELETE(self):
+                self.send_response(204)
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+        up_srv, up_port = _start_mock_upstream(UpstreamHandler)
+        proxy_port = _free_port()
+        proxy_srv = cp_mod.CompatProxyServer(
+            ("127.0.0.1", proxy_port),
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            spec_path="",
+        )
+        t = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # #1: count_tokens 即使带历史 thinking 与图片，也只发 1 次绝不静默降载重试
+            st, _, obj = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/messages/count_tokens",
+                body={
+                    "model": "qwen4-35b-a3b-uncensored[1m]",
+                    "messages": [
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "old"}, {"type": "text", "text": "a"}]},
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "new"}, {"type": "text", "text": "b"}]},
+                    ],
+                },
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1]["model"], "qwen4-35b-a3b-uncensored")
+            self.assertIn("maximum context length", obj["error"]["message"].lower())
+
+            # #3: DELETE 返回 204 无 Content-Length 时不得出现 Transfer-Encoding: chunked 或 0\r\n\r\n
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as sock:
+                sock.sendall(b"DELETE /v1/videos/vid_1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+            head, _, body = raw_resp.partition(b"\r\n\r\n")
+            self.assertIn(b"204", head.splitlines()[0])
+            self.assertNotIn(b"transfer-encoding", head.lower())
+            self.assertEqual(body, b"")
+        finally:
+            _stop_server(proxy_srv)
+            _stop_server(up_srv)
+
+    def test_ocr_fixes_gateway_model_rewrite_and_catalog_bool_and_deploy_early_stop(self):
+        """OCR #2/#4/#5/#6 回归：网关转发改写 [1m]/别名、非内置 bool max_context 拒收、早停监控 compat_proxy、前端 GGUF 默认 32K。"""
+        # #4: gateway.rewrite_json_model_for_route 仅改写顶层 model 不碰 messages
+        route = {"model_id": "qwen4-35b-a3b-uncensored", "aliases": ["qwen4-35b-a3b-uncensored-512k"]}
+        msgs = [{"role": "user", "content": "keep exact prefix"}]
+        raw_1m = json.dumps({"model": "qwen4-35b-a3b-uncensored[1m]", "messages": msgs}).encode("utf-8")
+        rewritten_1m = json.loads(
+            gw_mod.rewrite_json_model_for_route("application/json", raw_1m, "qwen4-35b-a3b-uncensored[1m]", route).decode("utf-8")
+        )
+        self.assertEqual(rewritten_1m["model"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(rewritten_1m["messages"], msgs)
+
+        raw_alias = json.dumps({"model": "qwen4-35b-a3b-uncensored-512k", "messages": msgs}).encode("utf-8")
+        rewritten_alias = json.loads(
+            gw_mod.rewrite_json_model_for_route("application/json", raw_alias, "qwen4-35b-a3b-uncensored-512k", route).decode("utf-8")
+        )
+        self.assertEqual(rewritten_alias["model"], "qwen4-35b-a3b-uncensored")
+
+        # #5: 非内置模型 max_context 传入 bool 严格报错
+        with self.assertRaises(ValueError):
+            mc_mod.normalize_selected_model(
+                {
+                    "name": "custom.gguf",
+                    "file": "custom.gguf",
+                    "max_context": True,
+                    "assets": [{"role": "model", "name": "custom.gguf", "size": 1024 * 1024 * 1024}],
+                },
+                strict=True,
+            )
+
+        # #2: supervise.py 与 deploy-unified.sh 同步纳入 compat_proxy.restarts 早停
+        with tempfile.TemporaryDirectory() as td:
+            sup_mod.write_restart_count(5, logdir=td, filename="compat_proxy.restarts")
+            self.assertEqual((Path(td) / "compat_proxy.restarts").read_text(encoding="utf-8").strip(), "5")
+        deploy_txt = (ROOT / "scripts" / "ninfer" / "deploy-unified.sh").read_text(encoding="utf-8")
+        self.assertIn("compat_proxy.restarts", deploy_txt)
+        self.assertIn("compat_proxy False|compat_proxy exited rc=", deploy_txt)
+
+        # #6: 前端 llama.cpp 默认上下文与后端对齐为 32768
+        ui_txt = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('if (eng === "llama.cpp") return 32768;', ui_txt)
+
+    def test_ocr_fixes_server_multi_machine_strict_validation_and_truncated_body_400(self):
+        """OCR #5 & #7 回归：多机 POST /api/config 严格拒收跨引擎 engine_args(400)，同端口 /v1/* 截断 Content-Length 返 400。"""
+        import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            priv = Path(td)
+            (priv / "credentials").mkdir(parents=True, exist_ok=True)
+            (priv / "logs").mkdir(parents=True, exist_ok=True)
+            import account_pool
+            ok_a, _, acct2 = account_pool.add_account(priv, label="测试2")
+            self.assertTrue(ok_a)
+
+            orig_priv = srv_mod.PRIVATE_DIR
+            orig_cfg = srv_mod.CONFIG_FILE
+            orig_tok = srv_mod.CONSOLE_AUTH_TOKEN
+            srv_mod.PRIVATE_DIR = priv
+            srv_mod.CONFIG_FILE = priv / "console_config.json"
+            srv_mod.CONSOLE_AUTH_TOKEN = ""
+            port = _free_port()
+            httpd = _ThreadedHTTPServer(("127.0.0.1", port), srv_mod.ConsoleHandler)
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                # #5: 多机配置给 ninfer-all 误传 ninfer 专属 vision_memory_budget，必须返回 400 而非静默丢弃返回 200
+                bad_cfg = {
+                    "machines": [
+                        {
+                            "slot_id": 1,
+                            "label": "机器 #1",
+                            "accountId": "default",
+                            "gpuPool": ["g4"],
+                            "selectedModel": {"id": "qwen4-35b-a3b-allowa4"},
+                            "keepaliveOnly": False,
+                            "autoCacheDrive": False,
+                        },
+                        {
+                            "slot_id": 2,
+                            "label": "机器 #2",
+                            "accountId": acct2["id"],
+                            "gpuPool": ["a100"],
+                            "selectedModel": {
+                                "id": "qwen4-35b-a3b-iq3-xxs-v3",
+                                "engine_args": {"vision_memory_budget": "4GiB"},
+                            },
+                            "keepaliveOnly": False,
+                            "autoCacheDrive": False,
+                        },
+                    ]
+                }
+                st, _, obj = _http_json(
+                    port,
+                    "POST",
+                    "/api/config",
+                    body={"config": bad_cfg},
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                )
+                self.assertEqual(st, 400)
+                self.assertIn("vision_memory_budget", obj.get("msg", ""))
+
+                # #7: 同端口 /v1/chat/completions 声明 Content-Length: 200 但客户端提前断连只发 10 字节 -> 400
+                (priv / "credentials" / "local-api.token").write_text("tok-eof\n", encoding="utf-8")
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(
+                        b"POST /v1/chat/completions HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Authorization: Bearer tok-eof\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 200\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b'{"model":"'
+                    )
+                    sock.shutdown(socket.SHUT_WR)
+                    resp = sock.recv(4096).decode("utf-8", errors="replace")
+                self.assertIn("400", resp.splitlines()[0])
+            finally:
+                _stop_server(httpd)
+                srv_mod.PRIVATE_DIR = orig_priv
+                srv_mod.CONFIG_FILE = orig_cfg
+                srv_mod.CONSOLE_AUTH_TOKEN = orig_tok
+
+
+if __name__ == "__main__":
+    unittest.main()

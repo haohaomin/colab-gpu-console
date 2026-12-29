@@ -126,9 +126,9 @@ class TestMediaGatewayHelpers(unittest.TestCase):
     """纯工具函数、常量与安全边界单测。"""
 
     def test_constants_and_defaults(self):
-        self.assertEqual(gw_mod.MAX_REQUEST_BODY_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(gw_mod.MAX_REQUEST_BODY_BYTES, 32 * 1024 * 1024)
         self.assertEqual(gw_mod.MAX_MEDIA_REQUEST_BODY_BYTES, 64 * 1024 * 1024)
-        self.assertEqual(gw_mod.UPSTREAM_STREAM_TIMEOUT_SEC, 300.0)
+        self.assertEqual(gw_mod.UPSTREAM_STREAM_TIMEOUT_SEC, 600.0)
         self.assertGreaterEqual(gw_mod.UPSTREAM_MEDIA_TIMEOUT_SEC, 1.0)
         self.assertEqual(gw_mod.MAX_VIDEO_TASK_ROUTES, 2000)
         self.assertEqual(gw_mod.VIDEO_TASK_TTL_SEC, 7200.0)
@@ -559,7 +559,7 @@ class TestMediaGatewayIntegration(unittest.TestCase):
             self.assertEqual(obj4["error"]["type"], "invalid_request_error")
             self.assertIn("64 MiB", obj4["error"]["message"])
 
-            # 5. 文本路由仍保持 16 MiB 上限：17 MiB 被拒收（413）
+            # 5. 文本路由保持 32 MiB 上限：超出即拒收（413）
             st5, obj5 = _send_raw_oversized_header(
                 gw_port,
                 "/v1/chat/completions",
@@ -568,7 +568,7 @@ class TestMediaGatewayIntegration(unittest.TestCase):
             )
             self.assertEqual(st5, 413)
             self.assertEqual(obj5["error"]["type"], "invalid_request_error")
-            self.assertIn("16 MiB", obj5["error"]["message"])
+            self.assertIn("32 MiB", obj5["error"]["message"])
         finally:
             gw.stop()
             for s in (txt_srv, img1_srv, img2_srv):

@@ -198,6 +198,10 @@ class IndependentSlotWorker:
             "model_name": "仅保活（不部署模型）" if self.keepalive_only else str((self.selected_model or {}).get("name") or ""),
             "modality": "" if self.keepalive_only else str((self.selected_model or {}).get("modality") or ""),
             "engine": "" if self.keepalive_only else str((self.selected_model or {}).get("engine") or ""),
+            "max_context": 0 if self.keepalive_only else int((self.selected_model or {}).get("max_context") or 0),
+            "aliases": [] if self.keepalive_only else [
+                str(a).strip() for a in ((self.selected_model or {}).get("aliases") or []) if str(a).strip()
+            ],
             "keepalive_only": self.keepalive_only,
             "internal_port": self.internal_port,
             "round": 1,
@@ -473,6 +477,10 @@ class IndependentSlotWorker:
             "state": "acquiring",
             "session": "",
             "gpu": "",
+            "max_context": 0 if self.keepalive_only else int((self.selected_model or {}).get("max_context") or 0),
+            "aliases": [] if self.keepalive_only else [
+                str(a).strip() for a in ((self.selected_model or {}).get("aliases") or []) if str(a).strip()
+            ],
             "acquire_started_at": now,
             "acquired_at": 0,
             "online_since": 0,
@@ -731,6 +739,20 @@ class IndependentSlotWorker:
                     deployed_ok = True
                     recycled_during_deploy = False
                 else:
+                    slot_spec = self.specs_by_gpu.get(acquired_slug)
+                    if isinstance(slot_spec, dict) and slot_spec:
+                        spec_ctx = int(slot_spec.get("max_context") or 0)
+                        if str(slot_spec.get("engine") or "").strip() == "llama.cpp":
+                            ea = slot_spec.get("engine_args") if isinstance(slot_spec.get("engine_args"), dict) else {}
+                            if ea.get("ctx_size"):
+                                spec_ctx = int(ea["ctx_size"])
+                            elif spec_ctx > 0:
+                                spec_ctx = min(spec_ctx, 65536)
+                        if spec_ctx > 0:
+                            self.state["max_context"] = spec_ctx
+                        spec_aliases = slot_spec.get("aliases")
+                        if isinstance(spec_aliases, list):
+                            self.state["aliases"] = [str(a).strip() for a in spec_aliases if str(a).strip()]
                     self.state["state"] = "deploying"
                     self.write_status()
                     self.log_window(f"抢到 {acquired_sess}（{acquired_slug.upper()}），开始部署到内部端口 {self.internal_port}")

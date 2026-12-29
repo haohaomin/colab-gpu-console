@@ -254,6 +254,7 @@ BUILTIN_MODELS = [
         "size_bytes": 34205650948,
         "min_vram_gb": 44,
         "max_context": 524288,
+        "aliases": ["qwen4-35b-a3b-uncensored-512k"],
         "assets": [
             {
                 "role": "model",
@@ -278,6 +279,7 @@ BUILTIN_MODELS = [
         "size_bytes": 17282912512 + 40960921600,
         "min_vram_gb": 68,
         "max_context": 262144,
+        "aliases": ["qwen4-35b-a3b-uncensored-256k"],
         "assets": [
             {
                 "role": "model",
@@ -354,6 +356,9 @@ def _clone_model_dict(model):
     engine_args = model.get("engine_args")
     if isinstance(engine_args, dict):
         cloned["engine_args"] = dict(engine_args)
+    aliases = model.get("aliases")
+    if isinstance(aliases, list):
+        cloned["aliases"] = list(aliases)
     return cloned
 
 
@@ -821,8 +826,64 @@ def _sanitize_allow_patterns(patterns, strict=False):
     return out
 
 
-def _sanitize_engine_args(raw_args, strict=False):
-    """清洗媒体引擎启动参数（白名单字段，严禁控制字符与未知注入键）。"""
+_VISION_MEMORY_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
+_SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
+
+
+def _parse_strict_int_range(val, low, high):
+    """严格解析指定范围内的整数（排除 bool、浮点与含控制字符的注入串）。"""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        num = val
+    elif isinstance(val, str):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            return None
+        s = val.strip()
+        if not s or not re.fullmatch(r"[0-9]+", s):
+            return None
+        num = int(s)
+    else:
+        return None
+    if low <= num <= high:
+        return num
+    return None
+
+
+def _sanitize_aliases(raw_aliases, strict=False):
+    """清洗模型路由别名列表（最多 8 个安全 slug）。"""
+    if not raw_aliases:
+        return []
+    if not isinstance(raw_aliases, list):
+        if strict:
+            raise ValueError("aliases 必须为字符串列表")
+        return []
+    out = []
+    seen = set()
+    for item in raw_aliases[:16]:
+        if not isinstance(item, str) or any(ch in item for ch in ("\r", "\n", "\x00")):
+            if strict:
+                raise ValueError(f"非法的模型别名：{item!r}")
+            continue
+        s = item.strip()
+        if not s:
+            continue
+        if not _SAFE_ALIAS_RE.fullmatch(s):
+            if strict:
+                raise ValueError(f"非法的模型别名：{item!r}")
+            continue
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+            if len(out) >= 8:
+                break
+    return out
+
+
+def _sanitize_engine_args(raw_args, strict=False, engine=""):
+    """清洗媒体与 LLM 引擎启动参数（白名单字段，严禁控制字符与未知注入键；按 engine 精确隔离跨引擎字段）。"""
     if not raw_args:
         return {}
     if not isinstance(raw_args, dict):
@@ -830,10 +891,28 @@ def _sanitize_engine_args(raw_args, strict=False):
             raise ValueError("engine_args 必须为对象")
         return {}
     clean = {}
-    allowed_str_keys = ("quantization", "precision_variant")
-    allowed_bool_keys = ("cpu_offload", "vae_tiling")
+    eng = str(engine or "").strip().lower()
+    allowed_by_engine = {
+        "ninfer": frozenset({"max_concurrency", "kv_dtype", "vision", "vision_memory_budget"}),
+        "ninfer-all": frozenset({"max_concurrency", "kv_dtype", "vision"}),
+        "llama.cpp": frozenset({"ctx_size", "parallel"}),
+        "sd.cpp": frozenset({"quantization", "precision_variant", "cpu_offload", "vae_tiling"}),
+        "vllm-omni": frozenset({"quantization", "precision_variant", "cpu_offload", "vae_tiling"}),
+    }
+    engine_allowed = allowed_by_engine.get(eng)
+    allowed_media_str_keys = ("quantization", "precision_variant")
+    allowed_media_bool_keys = ("cpu_offload", "vae_tiling")
+    llm_int_ranges = {
+        "max_concurrency": (1, 16),
+        "ctx_size": (2048, 262144),
+        "parallel": (1, 8),
+    }
     for k, v in raw_args.items():
-        if k in allowed_str_keys:
+        if engine_allowed is not None and k not in engine_allowed:
+            if strict:
+                raise ValueError(f"引擎 {eng} 不支持的 engine_args 字段：{k!r}")
+            continue
+        if k in allowed_media_str_keys:
             sv = str(v or "").strip()
             if not sv:
                 continue
@@ -842,8 +921,56 @@ def _sanitize_engine_args(raw_args, strict=False):
                     raise ValueError(f"非法的 engine_args.{k}：{v!r}")
                 continue
             clean[k] = sv
-        elif k in allowed_bool_keys:
+        elif k in allowed_media_bool_keys:
             clean[k] = bool(v)
+        elif k in llm_int_ranges:
+            if v is None or v == "":
+                continue
+            low, high = llm_int_ranges[k]
+            parsed = _parse_strict_int_range(v, low, high)
+            if parsed is None:
+                if strict:
+                    raise ValueError(f"非法的 engine_args.{k}（需为 {low}..{high} 整数）：{v!r}")
+                continue
+            clean[k] = parsed
+        elif k == "kv_dtype":
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.kv_dtype：{v!r}")
+                continue
+            sv = v.strip().lower()
+            if not sv:
+                continue
+            if sv not in _LLM_KV_DTYPES:
+                if strict:
+                    raise ValueError(f"非法的 engine_args.kv_dtype（仅允许 fp8/bf16/int8）：{v!r}")
+                continue
+            clean[k] = sv
+        elif k == "vision":
+            if v is None:
+                continue
+            if not isinstance(v, bool):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.vision（需为布尔值）：{v!r}")
+                continue
+            clean[k] = v
+        elif k == "vision_memory_budget":
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.vision_memory_budget：{v!r}")
+                continue
+            sv = v.strip()
+            if not sv:
+                continue
+            if not _VISION_MEMORY_BUDGET_RE.fullmatch(sv):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.vision_memory_budget：{v!r}")
+                continue
+            clean[k] = sv
         elif strict:
             raise ValueError(f"不支持的 engine_args 字段：{k!r}")
     return clean
@@ -1014,6 +1141,17 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
         base = _clone_model_dict(BUILTIN_BY_ID[mid])
         if raw.get("model_id"):
             base["model_id"] = slugify_model_id(str(raw.get("model_id")))
+        if raw.get("max_context") is not None and raw.get("max_context") != "":
+            raw_ctx_val = raw.get("max_context")
+            parsed_ctx = _parse_strict_int_range(raw_ctx_val, 2048, 524288)
+            if parsed_ctx is None:
+                if strict:
+                    raise ValueError(f"非法的 max_context（需为 2048..524288 整数）：{raw_ctx_val!r}")
+            else:
+                base["max_context"] = parsed_ctx
+        clean_ea = _sanitize_engine_args(raw.get("engine_args"), strict=strict, engine=base.get("engine", ""))
+        if clean_ea:
+            base["engine_args"] = clean_ea
         return enrich_model_with_drive(base, drive_map)
 
     raw_file = str(raw.get("file") or "").strip()
@@ -1177,9 +1315,19 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
         raise ValueError("模型体积必须大于 0 字节")
 
     min_vram = estimate_min_vram_gb(total_size, fmt, modality=modality, engine=engine)
-    raw_ctx = _safe_int(raw.get("max_context"), 32768 if fmt == "gguf" else 262144)
-    max_context = max(2048, min(524288, raw_ctx))
-    clean_engine_args = _sanitize_engine_args(raw.get("engine_args"), strict=strict)
+    default_ctx = 32768 if fmt == "gguf" else 262144
+    raw_ctx_val = raw.get("max_context")
+    if raw_ctx_val is None or raw_ctx_val == "":
+        max_context = default_ctx
+    else:
+        parsed_ctx = _parse_strict_int_range(raw_ctx_val, 2048, 524288)
+        if parsed_ctx is None:
+            if strict:
+                raise ValueError(f"非法的 max_context（需为 2048..524288 整数）：{raw_ctx_val!r}")
+            max_context = default_ctx
+        else:
+            max_context = parsed_ctx
+    clean_engine_args = _sanitize_engine_args(raw.get("engine_args"), strict=strict, engine=engine)
     hf_auth_required = bool(raw.get("hf_auth_required") or raw.get("gated") or authoritative_auth_required)
     mod_meta = get_modality_meta(modality)
 
@@ -1206,6 +1354,9 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
     }
     if clean_engine_args:
         model_obj["engine_args"] = clean_engine_args
+    clean_aliases = _sanitize_aliases(raw.get("aliases"), strict=strict)
+    if clean_aliases:
+        model_obj["aliases"] = clean_aliases
     return enrich_model_with_drive(model_obj, drive_map)
 
 
@@ -2707,6 +2858,9 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
     if model.get("hf_auth_required"):
         spec["hf_auth_required"] = True
 
+    if model.get("aliases"):
+        spec["aliases"] = list(model["aliases"])
+
     if model["engine"] in MEDIA_ENGINES:
         engine_args = dict(model.get("engine_args") or {})
         if model["engine"] == "vllm-omni":
@@ -2720,5 +2874,7 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
         spec["modality"] = model.get("modality") or "image"
         spec["engine_args"] = engine_args
         spec["hf_auth_required"] = bool(model.get("hf_auth_required"))
+    elif model.get("engine_args"):
+        spec["engine_args"] = dict(model["engine_args"])
 
     return spec

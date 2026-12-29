@@ -28,6 +28,24 @@ SAFE_PATTERN_RE = re.compile(r"^[A-Za-z0-9._*/?+\[\]-]{1,160}$")
 SAFE_TOKEN_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 SAFE_SESSION_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 SAFE_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
+SAFE_FRP_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+LLM_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp"})
+VALID_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
+NINFER_ALLOWED_ENGINE_ARGS = frozenset({
+    "max_concurrency",
+    "kv_dtype",
+    "vision",
+    "vision_memory_budget",
+})
+NINFER_ALL_ALLOWED_ENGINE_ARGS = frozenset({
+    "max_concurrency",
+    "kv_dtype",
+    "vision",
+})
+LLAMA_ALLOWED_ENGINE_ARGS = frozenset({
+    "ctx_size",
+    "parallel",
+})
 VALID_MODALITIES = frozenset({"text", "vision", "image", "video", "unknown"})
 SD_ASSET_ROLES = frozenset({"model", "diffusion_model", "clip", "clip_l", "clip_g", "t5", "t5xxl", "vae"})
 SD_ALLOWED_ENGINE_ARGS = frozenset({
@@ -207,6 +225,104 @@ def _validate_vllm_omni_engine_args(raw_args) -> dict:
     return cleaned
 
 
+def _validate_ninfer_engine_args(raw_args) -> dict:
+    if raw_args is None:
+        return {}
+    if not isinstance(raw_args, dict):
+        sys.exit("ninfer 的 engine_args 必须为对象")
+    cleaned = {}
+    for key, val in raw_args.items():
+        k = no_control_chars(str(key), "engine_args.key")
+        if k not in NINFER_ALLOWED_ENGINE_ARGS:
+            sys.exit(f"未知的 ninfer engine_args 参数：{k!r}")
+        if val is None:
+            continue
+        if k == "max_concurrency":
+            cleaned[k] = _validate_int(val, "engine_args.max_concurrency", 1, 16)
+        elif k == "kv_dtype":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.kv_dtype：{val!r}")
+            sval = no_control_chars(val, "engine_args.kv_dtype").strip().lower()
+            if sval not in VALID_LLM_KV_DTYPES:
+                sys.exit(f"非法的 ninfer engine_args.kv_dtype：{val!r}")
+            cleaned[k] = sval
+        elif k == "vision":
+            cleaned[k] = _validate_bool(val, "engine_args.vision")
+        elif k == "vision_memory_budget":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.vision_memory_budget：{val!r}")
+            sval = no_control_chars(val, "engine_args.vision_memory_budget").strip()
+            if not SAFE_BUDGET_RE.fullmatch(sval):
+                sys.exit(f"非法的 ninfer engine_args.vision_memory_budget：{val!r}")
+            cleaned[k] = sval
+    return cleaned
+
+
+def _validate_ninfer_all_engine_args(raw_args) -> dict:
+    if raw_args is None:
+        return {}
+    if not isinstance(raw_args, dict):
+        sys.exit("ninfer-all 的 engine_args 必须为对象")
+    cleaned = {}
+    for key, val in raw_args.items():
+        k = no_control_chars(str(key), "engine_args.key")
+        if k not in NINFER_ALL_ALLOWED_ENGINE_ARGS:
+            sys.exit(f"未知的 ninfer-all engine_args 参数：{k!r}")
+        if val is None:
+            continue
+        if k == "max_concurrency":
+            cleaned[k] = _validate_int(val, "engine_args.max_concurrency", 1, 16)
+        elif k == "kv_dtype":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer-all engine_args.kv_dtype：{val!r}")
+            sval = no_control_chars(val, "engine_args.kv_dtype").strip().lower()
+            if sval not in VALID_LLM_KV_DTYPES:
+                sys.exit(f"非法的 ninfer-all engine_args.kv_dtype：{val!r}")
+            cleaned[k] = sval
+        elif k == "vision":
+            cleaned[k] = _validate_bool(val, "engine_args.vision")
+    return cleaned
+
+
+def _validate_llama_engine_args(raw_args) -> dict:
+    if raw_args is None:
+        return {}
+    if not isinstance(raw_args, dict):
+        sys.exit("llama.cpp 的 engine_args 必须为对象")
+    cleaned = {}
+    for key, val in raw_args.items():
+        k = no_control_chars(str(key), "engine_args.key")
+        if k not in LLAMA_ALLOWED_ENGINE_ARGS:
+            sys.exit(f"未知的 llama.cpp engine_args 参数：{k!r}")
+        if val is None:
+            continue
+        if k == "ctx_size":
+            cleaned[k] = _validate_int(val, "engine_args.ctx_size", 2048, 262144)
+        elif k == "parallel":
+            cleaned[k] = _validate_int(val, "engine_args.parallel", 1, 8)
+    return cleaned
+
+
+def _resolve_env_concurrency(source_env, default: int = 8) -> int:
+    raw = source_env.get("CONCURRENCY")
+    if raw is None or str(raw).strip() == "":
+        return default
+    sval = no_control_chars(str(raw), "CONCURRENCY").strip()
+    try:
+        num = int(sval)
+    except ValueError:
+        sys.exit(f"非法的环境变量 CONCURRENCY：{raw!r}")
+    return _validate_int(num, "CONCURRENCY", 1, 16)
+
+
+def _resolve_llm_port(spec: dict, engine: str) -> int:
+    if spec.get("compat_proxy") is True and engine in LLM_ENGINES:
+        raw_port = spec.get("upstream_port")
+        port_val = 18081 if raw_port is None else raw_port
+        return _validate_int(port_val, "upstream_port", 1024, 65535)
+    return 18080
+
+
 def _render_sd_cpp(spec: dict, out_dir: Path, api_token: str, model_id: str) -> Path:
     assets = spec.get("assets") or []
     if not isinstance(assets, list) or not assets:
@@ -366,7 +482,13 @@ def render_config(spec: dict, out_dir: Path, env=None):
             proxy_name = f"ninfer-{session_raw}" if acct_raw == "default" else f"ninfer-{acct_raw}--{session_raw}"
         else:
             proxy_name = "ninfer" if acct_raw == "default" else f"ninfer-{acct_raw}"
-        lb_group = "ninfer-pool"
+        raw_lb_group = source_env.get("FRP_LB_GROUP")
+        if raw_lb_group is None or str(raw_lb_group).strip() == "":
+            lb_group = "ninfer-pool"
+        else:
+            lb_group = no_control_chars(str(raw_lb_group), "FRP_LB_GROUP").strip()
+            if not SAFE_FRP_GROUP_RE.fullmatch(lb_group):
+                sys.exit(f"非法的环境变量 FRP_LB_GROUP：{raw_lb_group!r}")
         lb_key = hashlib.sha256(f"{frp_token}:{lb_group}".encode("utf-8")).hexdigest()[:24]
         try:
             frp_server_port = int(source_env.get("FRP_SERVER_PORT", "7000") or 7000)
@@ -435,19 +557,33 @@ def render_config(spec: dict, out_dir: Path, env=None):
             sys.exit(f"非法 ngram 文件名：{ngram_name!r}")
         ngram_path = f"/content/models/{ngram_name}"
 
+    engine_port = _resolve_llm_port(spec, engine)
+
     if engine == "ninfer":
-        vision_budget = no_newlines(source_env.get("VISION_MEMORY_BUDGET", "1GiB").strip() or "1GiB", "VISION_MEMORY_BUDGET")
-        if not SAFE_BUDGET_RE.fullmatch(vision_budget):
-            vision_budget = "1GiB"
+        ea = _validate_ninfer_engine_args(spec.get("engine_args"))
+        if "vision_memory_budget" in ea:
+            vision_budget = ea["vision_memory_budget"]
+        else:
+            vision_budget = no_newlines(
+                source_env.get("VISION_MEMORY_BUDGET", "1GiB").strip() or "1GiB",
+                "VISION_MEMORY_BUDGET",
+            )
+            if not SAFE_BUDGET_RE.fullmatch(vision_budget):
+                vision_budget = "1GiB"
+        max_concurrency = (
+            ea["max_concurrency"] if "max_concurrency" in ea else _resolve_env_concurrency(source_env, 8)
+        )
+        kv_dtype = ea.get("kv_dtype", "fp8")
+        vision_enabled = ea.get("vision", True)
         toml = (
             "[model]\n"
             f"path = {toml_str(model_path, 'model_path')}\n"
-            "vision = true\n\n"
+            f"vision = {'true' if vision_enabled else 'false'}\n\n"
             "[engine]\n"
             "device = 0\n"
             f"max_context = {max_context}\n"
-            "max_concurrency = 8\n"
-            'kv_dtype = "fp8"\n'
+            f"max_concurrency = {max_concurrency}\n"
+            f"kv_dtype = {toml_str(kv_dtype, 'kv_dtype')}\n"
             'linear_state_dtype = "fp32"\n'
             'ple_placement = "auto"\n'
             'context_capacity = "auto"\n'
@@ -466,25 +602,37 @@ def render_config(spec: dict, out_dir: Path, env=None):
             "max_tokens = 32768\n\n"
             "[server]\n"
             'host = "127.0.0.1"\n'
-            "port = 18080\n"
+            f"port = {engine_port}\n"
             f"api_key = {toml_str(api_token, 'API_TOKEN')}\n"
             f"model_id = {toml_str(model_id, 'model_id')}\n"
         )
         write_secret_file(out_dir / "ninfer.local.toml", toml)
     elif engine == "ninfer-all":
+        ea = _validate_ninfer_all_engine_args(spec.get("engine_args"))
+        max_concurrency = (
+            ea["max_concurrency"] if "max_concurrency" in ea else _resolve_env_concurrency(source_env, 8)
+        )
+        if "kv_dtype" in ea:
+            kv_dtype = ea["kv_dtype"]
+        else:
+            raw_kv = no_control_chars(str(source_env.get("KV_DTYPE", "bf16")), "KV_DTYPE").strip().lower()
+            kv_dtype = raw_kv or "bf16"
+            if kv_dtype not in VALID_LLM_KV_DTYPES:
+                sys.exit(f"非法的环境变量 KV_DTYPE：{source_env.get('KV_DTYPE')!r}")
+        vision_enabled = ea.get("vision", True)
         lines = [f"model = {model_path}"]
         if ngram_path:
             lines.append(f"ngram-table = {ngram_path}")
         lines += [
             f"model-id = {model_id}",
             "host = 127.0.0.1",
-            "port = 18080",
+            f"port = {engine_port}",
             f"api-key = {api_token}",
             f"max-context = {max_context}",
             "kv-capacity = auto",
-            f"max-concurrency = {no_newlines(source_env.get('CONCURRENCY', '8'), 'CONCURRENCY')}",
-            f"kv-dtype = {no_newlines(source_env.get('KV_DTYPE', 'bf16'), 'KV_DTYPE')}",
-            "vision = true",
+            f"max-concurrency = {max_concurrency}",
+            f"kv-dtype = {kv_dtype}",
+            f"vision = {'true' if vision_enabled else 'false'}",
             "spec = dflash2",
             "draft-tokens = 6",
             "draft-min-p = 0.6",
@@ -492,15 +640,16 @@ def render_config(spec: dict, out_dir: Path, env=None):
         ]
         write_secret_file(out_dir / "ninfer-a100.ini", "\n".join(lines))
     elif engine == "llama.cpp":
+        ea = _validate_llama_engine_args(spec.get("engine_args"))
         llama_cfg = {
             "model_path": model_path,
             "model_id": model_id,
             "host": "127.0.0.1",
-            "port": 18080,
+            "port": engine_port,
             "api_key": api_token,
-            "ctx_size": min(max_context, 65536),
+            "ctx_size": ea["ctx_size"] if "ctx_size" in ea else min(max_context, 65536),
             "ngl": 999,
-            "parallel": 4,
+            "parallel": ea.get("parallel", 4),
         }
         write_secret_file(out_dir / "llama-server.json", json.dumps(llama_cfg, ensure_ascii=False, indent=2))
     else:

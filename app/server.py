@@ -1292,6 +1292,8 @@ def build_gateway_routes():
                 "model_name": mname or mid,
                 "modality": s_mod,
                 "engine": str(s.get("engine") or ""),
+                "max_context": int(s.get("max_context") or 0),
+                "aliases": [str(a).strip() for a in (s.get("aliases") or []) if str(a).strip()],
                 "host": "127.0.0.1",
                 "internal_port": int(s.get("internal_port") or (18100 + sid)),
                 "state": st_val,
@@ -1324,6 +1326,8 @@ def build_gateway_routes():
                     "model_name": mname or mid,
                     "modality": s_mod,
                     "engine": str(s.get("engine") or ""),
+                    "max_context": int(s.get("max_context") or 0),
+                    "aliases": [str(a).strip() for a in (s.get("aliases") or []) if str(a).strip()],
                     "host": "127.0.0.1",
                     "internal_port": port,
                     "state": str(s.get("state") or "stopped"),
@@ -1350,6 +1354,8 @@ def build_gateway_routes():
                     "model_name": mname or mid,
                     "modality": str(mod.get("modality") or "").strip().lower() or model_catalog.classify_filename_modality(mname or mid),
                     "engine": str(mod.get("engine") or ""),
+                    "max_context": int(mod.get("max_context") or 0),
+                    "aliases": [str(a).strip() for a in (mod.get("aliases") or []) if str(a).strip()],
                     "host": "127.0.0.1",
                     "internal_port": int(m.get("internalPort") or (18100 + idx)),
                     "state": "planned",
@@ -8036,14 +8042,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, X-Session-Id, X-Claude-Session-Id")
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
             self.end_headers()
             return
 
         # 入口层强制校验推理 API_TOKEN：
-        # 1) 已配置 API_TOKEN（含 ninfer.env / api.env / local-api.token）则强制 Bearer 校验；
+        # 1) 已配置 API_TOKEN（含 ninfer.env / api.env / local-api.token）则强制 Bearer 或 x-api-key 校验；
         # 2) 公网已启用控制台口令（CONSOLE_AUTH_TOKEN 非空）但尚未配任何 API_TOKEN 时，Fail-Closed 拒绝匿名裸奔访问。
         api_token = _resolve_gateway_api_token()
         if not api_token and CONSOLE_AUTH_TOKEN:
@@ -8060,9 +8066,12 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
         if api_token:
             auth = str(self.headers.get("Authorization") or "").strip()
-            if not auth.lower().startswith("bearer ") or not hmac.compare_digest(auth[7:].strip(), api_token):
+            bearer_ok = auth.lower().startswith("bearer ") and hmac.compare_digest(auth[7:].strip(), api_token)
+            x_api_key = str(self.headers.get("x-api-key") or "").strip()
+            x_key_ok = bool(x_api_key) and hmac.compare_digest(x_api_key, api_token)
+            if not (bearer_ok or x_key_ok):
                 self.send_json(
-                    {"error": {"message": "缺少或无效的 API Token（Authorization: Bearer ...）", "type": "authentication_error"}},
+                    {"error": {"message": "缺少或无效的 API Token（Authorization: Bearer ... 或 x-api-key）", "type": "authentication_error"}},
                     status=401,
                     close_conn=True,
                 )
@@ -8088,31 +8097,42 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             if method == "POST":
                 te = (self.headers.get("Transfer-Encoding") or "").lower()
                 if "chunked" in te:
-                    self.send_json({"error": {"message": "暂不支持 chunked 编码请求体", "type": "invalid_request_error"}}, status=400, close_conn=True)
-                    return
-                cl_raw = self.headers.get("Content-Length")
-                if cl_raw:
-                    try:
-                        cl = int(cl_raw)
-                    except ValueError:
-                        self.send_json({"error": {"message": "无效的 Content-Length", "type": "invalid_request_error"}}, status=400, close_conn=True)
+                    body, err_msg, err_status = gateway.read_chunked_body(self.rfile, max_body_bytes)
+                    if err_msg:
+                        err_type = "request_timeout" if err_status == 408 else "invalid_request_error"
+                        self.send_json({"error": {"message": err_msg, "type": err_type}}, status=err_status, close_conn=True)
                         return
-                    if cl < 0 or cl > max_body_bytes:
-                        self.send_json(
-                            {"error": {"message": f"请求体超出限制（最大 {max_body_bytes // (1024 * 1024)} MiB）", "type": "invalid_request_error"}},
-                            status=413,
-                            close_conn=True,
-                        )
-                        return
-                    try:
-                        body = self.rfile.read(cl) if cl > 0 else b""
-                    except (socket.timeout, TimeoutError):
-                        self.send_json(
-                            {"error": {"message": "读取推理请求体超时", "type": "request_timeout"}},
-                            status=408,
-                            close_conn=True,
-                        )
-                        return
+                else:
+                    cl_raw = self.headers.get("Content-Length")
+                    if cl_raw:
+                        try:
+                            cl = int(cl_raw)
+                        except ValueError:
+                            self.send_json({"error": {"message": "无效的 Content-Length", "type": "invalid_request_error"}}, status=400, close_conn=True)
+                            return
+                        if cl < 0 or cl > max_body_bytes:
+                            self.send_json(
+                                {"error": {"message": f"请求体超出限制（最大 {max_body_bytes // (1024 * 1024)} MiB）", "type": "invalid_request_error"}},
+                                status=413,
+                                close_conn=True,
+                            )
+                            return
+                        try:
+                            body = self.rfile.read(cl) if cl > 0 else b""
+                        except (socket.timeout, TimeoutError):
+                            self.send_json(
+                                {"error": {"message": "读取推理请求体超时", "type": "request_timeout"}},
+                                status=408,
+                                close_conn=True,
+                            )
+                            return
+                        if cl > 0 and len(body) < cl:
+                            self.send_json(
+                                {"error": {"message": "推理请求体不完整（客户端提前断开连接）", "type": "invalid_request_error"}},
+                                status=400,
+                                close_conn=True,
+                            )
+                            return
 
             local_port = _resolve_local_llm_port()
             fwd_headers = {}
@@ -8547,9 +8567,19 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 drive_files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
                 drive_map = {f["name"]: f for f in drive_files}
                 cfg_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
-                if _uses_multi_account_or_hetero(cfg_machines):
+                # 保留 patch 中原始 machines 的 selectedModel 做严格校验，防止 normalize_config(strict=False) 先静默吞掉非法 engine_args/max_context
+                raw_patch_machines = patch.get("machines") if isinstance(patch.get("machines"), list) else None
+                eval_machines = cfg_machines
+                if raw_patch_machines is not None and len(raw_patch_machines) == len(cfg_machines):
+                    eval_machines = []
+                    for nm_item, raw_item in zip(cfg_machines, raw_patch_machines):
+                        merged_item = dict(nm_item)
+                        if isinstance(raw_item, dict) and not merged_item.get("keepaliveOnly") and "selectedModel" in raw_item:
+                            merged_item["selectedModel"] = raw_item.get("selectedModel")
+                        eval_machines.append(merged_item)
+                if _uses_multi_account_or_hetero(eval_machines):
                     all_ok, m_errs, norm_machines = evaluate_machines_config(
-                        cfg_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
+                        eval_machines, drive_map, strict=True, verify_remote_hf=bool("machines" in patch)
                     )
                     if not all_ok:
                         self.send_json({"ok": False, "msg": "；".join(m_errs)}, status=400)
