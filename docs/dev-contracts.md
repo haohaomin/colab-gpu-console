@@ -21,7 +21,7 @@
 ## 2. 架构与依赖边界契约
 
 ### 2.1 零框架与最小依赖
-- **后端纯标准库**：`app/server.py`、`app/gateway.py`、`app/account_pool.py`、`app/model_catalog.py`、`app/updater.py` 以及 `scripts/ninfer/*.py` 必须仅依赖 Python 3.12 标准库。
+- **纯标准库优先**：`app/gateway.py`、`app/model_catalog.py`、`app/updater.py` 以及除 `colab_api_assign.py` 外的全部 `scripts/ninfer/*.py` 必须 100% 仅使用 Python 3.12 标准库与仓内模块；仅 `app/server.py`、`app/account_pool.py` 与 `scripts/ninfer/colab_api_assign.py` 允许按需导入 `requirements.txt` 批准的 3 包生态（`colab_cli` / `keyring` / `google_auth_oauthlib`），由 `tests/test_dev_contracts.py` AST 守卫强制拦截。
 - **固定 `requirements.txt`**：当前仅包含 `google-colab-cli==0.8.1`、`keyring==25.7.0`、`keyrings.alt==5.0.1`。未经明确确认不得新增第三方包；若确需变更 `requirements.txt`，必须同时评估对 `app/updater.py` 依赖变更拦截逻辑与 Docker 镜像构建的影响。
 - **前端零构建链**：`web/index.html` 是单一原生 HTML/CSS/JS 文件，严禁引入需要 `npm build` / bundler 的框架或外部运行时 CDN 脚本。
 - **宿主机隔离环境兼容**：调用 `colab` CLI 的辅助脚本（如 `colab_api_assign.py`、`account_pool.py`）需兼容 `uv` / `pipx` 等隔离虚拟环境（按 `colab` 首行 shebang 识别对应 Python 解释器），报错时输出清晰单行原因而非截断原始 Traceback。
@@ -204,19 +204,25 @@
 
 ### 9.2 发版同步清单
 发布新版本前必须核对以下位置保持一致：
-1. `app/server.py` 中的 `APP_VERSION`；
+1. `app/server.py` 中的 `APP_VERSION` 与 `web/index.html` 中的 `v<APP_VERSION>` 版本展示（两者均已有自动化单测守卫）；
 2. `CHANGELOG.md` 对应版本条目（含日期、改动分类、破坏性变更与升级说明）；
 3. 若涉及架构、安全边界或新增契约，同步更新 `docs/architecture.md`、`SECURITY.md`、`docs/dev-contracts.md` 与 `AGENTS.md`；
-4. 确认 `.github/workflows/ci.yml` 中所有检查项与 `docker build` 均可通过。
+4. 确认 `bash scripts/check.sh` 与 `.github/workflows/ci.yml`（含 `docker build`）均可通过。
 
 ---
 
 ## 10. 变更验证矩阵
 
-提交前按改动范围执行对应单测，合入前跑全量测试（详见 [`AGENTS.md`](../AGENTS.md) 第 4 节命令）：
+项目提供一键校验脚本 [`scripts/check.sh`](../scripts/check.sh)（与 `.github/workflows/ci.yml` 对齐）：
+- 改码中快速自检（语法 + 机器契约守卫）：`bash scripts/check.sh --fast`
+- 提交前全量校验（语法 + 全量隔离单测）：`bash scripts/check.sh`
+- 单独运行某文件测试：`python3 -B -m unittest tests/<test_file>.py -v`
+
+提交前按改动范围执行对应单测，合入前跑全量校验：
 
 | 测试文件 | 覆盖的核心契约范围 |
 | --- | --- |
+| `tests/test_dev_contracts.py` | 机器契约守卫（AST 标准库导入边界、`requirements.txt` 锁版本、远端零 `rclone`、`COLAB_PRIVATE_DIR`、SHA-256、零外链 CDN、版本号同步、无凭据/路径泄露、契约文档链接与指令预算 + 反例自检） |
 | `tests/test_console_server.py` | 主控台路由、鉴权、`/v1/*` Fail-Closed 反代、脱敏、日志解析、保活续抢、CSS 嵌套 `@media` 守卫 |
 | `tests/test_multi_account.py` | 多账号沙箱隔离、1 账号 1 机拦截、`OCCUPIED` 停抢、账号登出/删除与凭据清理 |
 | `tests/test_hf_modality_catalog.py` | Drive 索引串行防抢写、HF 模态分类、陷阱仓识别、显存匹配与 `deploy-spec` v1/v2 兼容 |

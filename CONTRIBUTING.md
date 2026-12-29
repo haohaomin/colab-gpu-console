@@ -25,18 +25,16 @@ bash scripts/dev-local.sh start
 
 ## 提交前必检清单
 
-1. **全量运行单元测试**：
+1. **一键运行全量提交前校验**（包含 Shell `bash -n`、Python `py_compile`、`web/index.html` 内联 JS 语法、开发契约机器守卫与全量隔离单元测试，与 `.github/workflows/ci.yml` 对齐）：
    ```bash
-   python3 -B -m unittest discover -s tests -v
-   python3 -B -m unittest discover -s scripts/ninfer/tests -v
+   bash scripts/check.sh
    ```
-2. **校验脚本、Python 编译与前端内联 JS 语法**（与 `.github/workflows/ci.yml` 保持一致）：
+   开发过程中也可先跑快速自检或单个测试文件：
    ```bash
-   for f in colab.sh scripts/dev-local.sh scripts/ninfer/*.sh; do bash -n "$f"; done
-   python3 -m py_compile app/*.py scripts/ninfer/*.py tests/*.py scripts/ninfer/tests/*.py
+   bash scripts/check.sh --fast
+   python3 -B -m unittest tests/test_dev_contracts.py -v
    ```
-   修改 `web/index.html` 时请同步运行 [`AGENTS.md`](AGENTS.md) 第 4 节中的 Node 内联 `<script>` 语法检查。
-3. **安全与隐私底线**：
+2. **安全与隐私底线**：
    - 严禁硬编码个人域名、公网 IP、本地绝对路径、邮箱或真实令牌；
    - 新增外部工具下载必须锁定官方版本与 SHA-256 校验；
    - 新增或修改核心行为必须附带隔离单元测试。

@@ -1,0 +1,494 @@
+"""项目开发契约机器守卫（Harness Engineering 自动化防回归）。
+
+将 AGENTS.md 与 docs/dev-contracts.md 中的核心硬红线转化为可执行静态/结构校验，
+失败信息自带具体修复指引与对应契约章节，形成 AI 与人类共享的自动纠偏闭环。
+"""
+
+import ast
+import pathlib
+import re
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# 仅批准的 requirements.txt 顶层包集合（锁定精确版本 ==）
+APPROVED_REQUIREMENTS = frozenset({
+    "google-colab-cli",
+    "keyring",
+    "keyrings.alt",
+})
+
+# 允许由 requirements.txt 及其已知传递依赖按需导入的外部顶层模块
+APPROVED_EXTERNAL_IMPORTS = {
+    "app/server.py": frozenset({"colab_cli", "google_auth_oauthlib", "keyring"}),
+    "app/account_pool.py": frozenset({"colab_cli", "keyring"}),
+    "scripts/ninfer/colab_api_assign.py": frozenset({"colab_cli"}),
+}
+
+# 必须 100% 仅使用 Python 标准库与仓内模块（零第三方导入）的核心文件
+STRICT_STDLIB_ONLY_FILES = (
+    "app/gateway.py",
+    "app/model_catalog.py",
+    "app/updater.py",
+)
+
+# 必须支持通过 COLAB_PRIVATE_DIR 环境变量覆盖私有目录的核心运行时入口
+PRIVATE_DIR_AWARE_FILES = (
+    "app/server.py",
+    "app/account_pool.py",
+    "scripts/dev-local.sh",
+    "scripts/ninfer/daily-window.sh",
+    "scripts/ninfer/deploy-unified.sh",
+    "scripts/ninfer/acquire-gpu.sh",
+    "scripts/ninfer/keepalive.sh",
+    "scripts/ninfer/slot_orchestrator.py",
+    "scripts/ninfer/slot_worker.py",
+    "scripts/ninfer/colab_api_assign.py",
+    "scripts/ninfer/prepare_drive_token.py",
+)
+
+# Colab 容器远端执行脚本（严禁安装或运行 rclone）
+REMOTE_COLAB_SCRIPTS = (
+    "scripts/ninfer/deploy-unified-remote.sh",
+    "scripts/ninfer/restore_cache.py",
+    "scripts/ninfer/supervise.py",
+)
+
+AGENTS_MAX_LINES = 150
+
+_REMOTE_RCLONE_FORBIDDEN_RE = re.compile(
+    r"(?:"
+    r"apt-get\s+[^\n#]*\binstall\b[^\n#]*\brclone\b"
+    r"|downloads\.rclone\.org"
+    r"|rclone\.org/install\.sh"
+    r"|(?:^|[;&|]\s*|&&\s*|\|\|\s*|\bsudo\s+|(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+)(?:/[\w./-]*/)?rclone\s+"
+    r"(?:copy|sync|ls|lsjson|about|mount|config|authorize|move|check)\b"
+    r"|[\[(]\s*['\"](?:/[\w./-]*/)?rclone['\"]\s*,\s*['\"](?:copy|sync|ls|lsjson|about|mount|config|authorize|move|check)['\"]"
+    r")",
+    re.I | re.M,
+)
+
+_SECRET_OR_LOCAL_PATH_PATTERNS = (
+    ("macOS 个人绝对路径", re.compile("/" + r"Users/[A-Za-z0-9._-]+/")),
+    ("GitHub 个人访问令牌", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("疑似真实 OpenAI/API 密钥", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("疑似真实 Hugging Face 令牌", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+)
+
+_EXTERNAL_WEB_ASSET_RE = re.compile(
+    r"""(?:<script\b[^>]*\bsrc\s*=\s*["'](?:https?:)?//"""
+    r"""|<link\b[^>]*\bhref\s*=\s*["'](?:https?:)?//"""
+    r"""|@import\s+(?:url\(\s*)?["'](?:https?:)?//)""",
+    re.I | re.S,
+)
+
+_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
+def _local_module_names():
+    return (
+        {p.stem for p in (ROOT / "app").glob("*.py")}
+        | {p.stem for p in (ROOT / "scripts" / "ninfer").glob("*.py")}
+    )
+
+
+def _strip_fenced_code_blocks(md_text):
+    """移除 Markdown 三反引号代码围栏内容，避免把示例片段误判为真实链接或标题。"""
+    out = []
+    in_fence = False
+    for line in md_text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _gfm_heading_slugs(md_text):
+    """按 GitHub Flavored Markdown 规则提取文档所有标题锚点集合。"""
+    cleaned = _strip_fenced_code_blocks(md_text)
+    slugs = set()
+    counts = {}
+    for line in cleaned.splitlines():
+        m = _MD_HEADING_RE.match(line)
+        if not m:
+            continue
+        raw = m.group(2).strip().lower()
+        # 移除行内反引号与标点（保留中文、字母、数字、空格与连字符）
+        raw = raw.replace("`", "")
+        slug = re.sub(r"[^\w\u4e00-\u9fff -]", "", raw)
+        slug = re.sub(r" ", "-", slug)
+        if slug in counts:
+            counts[slug] += 1
+            slugs.add(f"{slug}-{counts[slug]}")
+        else:
+            counts[slug] = 0
+            slugs.add(slug)
+    return slugs
+
+
+def find_disallowed_imports(source_text, rel_path, local_mods=None):
+    """静态检查 Python 源码中的非标准库导入，返回不允许的顶层模块名列表。"""
+    stdlib = set(sys.stdlib_module_names)
+    mods = _local_module_names() if local_mods is None else set(local_mods)
+    allowed_ext = APPROVED_EXTERNAL_IMPORTS.get(rel_path, frozenset())
+    if rel_path in STRICT_STDLIB_ONLY_FILES:
+        allowed_ext = frozenset()
+
+    tree = ast.parse(source_text, filename=rel_path)
+    disallowed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in stdlib and top not in mods and top not in allowed_ext:
+                    disallowed.add(top)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            top = node.module.split(".")[0]
+            if top not in stdlib and top not in mods and top not in allowed_ext:
+                disallowed.add(top)
+    return sorted(disallowed)
+
+
+def find_remote_rclone_violations(text):
+    """检测远端 Colab 脚本中是否包含安装或运行 rclone 的语句（支持反斜杠续行，忽略纯注释行）。"""
+    # 先合并 Shell 反斜杠续行，避免 apt-get install -y \\\n  rclone 漏报
+    joined_lines = []
+    buf = ""
+    start_line = 1
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not buf:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start_line = lineno
+        if raw.rstrip().endswith("\\"):
+            buf = (buf + " " + raw.rstrip()[:-1].strip()).strip()
+        else:
+            combined = (buf + " " + stripped).strip() if buf else stripped
+            joined_lines.append((start_line, combined))
+            buf = ""
+    if buf:
+        joined_lines.append((start_line, buf))
+
+    violations = []
+    for lineno, stmt in joined_lines:
+        if _REMOTE_RCLONE_FORBIDDEN_RE.search(stmt):
+            violations.append((lineno, stmt))
+    return violations
+
+
+def find_secret_or_local_path_leaks(text):
+    """检测生产代码/脚本/文档中是否残留个人绝对路径或高置信度密钥特征。"""
+    hits = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for label, pattern in _SECRET_OR_LOCAL_PATH_PATTERNS:
+            if pattern.search(line):
+                hits.append((lineno, label))
+    return hits
+
+
+def find_external_web_assets(html_text):
+    """全量检测 HTML/CSS 是否引用了外部 http(s) 或协议相对 // 脚本/样式资源（支持跨行标签）。"""
+    hits = []
+    for m in _EXTERNAL_WEB_ASSET_RE.finditer(html_text):
+        lineno = html_text.count("\n", 0, m.start()) + 1
+        snippet = re.sub(r"\s+", " ", m.group(0)).strip()
+        hits.append((lineno, snippet))
+    return hits
+
+
+def find_broken_doc_links(doc_path, text=None):
+    """检测 Markdown 文件中的相对路径链接与 #锚点是否指向真实文件与有效标题（跳过代码围栏）。"""
+    content = doc_path.read_text(encoding="utf-8") if text is None else text
+    cleaned_doc = _strip_fenced_code_blocks(content)
+    broken = []
+    slug_cache = {}
+    for raw_target in _MD_LINK_RE.findall(cleaned_doc):
+        # 兼容 Markdown 可选链接标题：[text](path "title")
+        target = raw_target.strip().split()[0].strip("<>") if raw_target.strip() else ""
+        if not target or target.startswith(("http://", "https://", "mailto:", "file://")):
+            continue
+        if "#" in target:
+            path_part, anchor_part = target.split("#", 1)
+        else:
+            path_part, anchor_part = target, ""
+
+        resolved = doc_path.resolve() if not path_part else (doc_path.parent / path_part).resolve()
+        if not resolved.exists():
+            broken.append(target)
+            continue
+        if anchor_part and resolved.is_file() and resolved.suffix.lower() == ".md":
+            if resolved not in slug_cache:
+                slug_cache[resolved] = _gfm_heading_slugs(resolved.read_text(encoding="utf-8"))
+            if anchor_part.lower() not in slug_cache[resolved]:
+                broken.append(target)
+    return broken
+
+
+class DevContractsGuardTest(unittest.TestCase):
+    def test_zero_framework_and_stdlib_import_boundary(self):
+        """契约 2.1：app/ 与 scripts/ninfer/ 仅允许标准库、仓内模块与批准列表内依赖。"""
+        local_mods = _local_module_names()
+        offenders = {}
+        for folder in ("app", "scripts/ninfer"):
+            for py_path in sorted((ROOT / folder).glob("*.py")):
+                rel = py_path.relative_to(ROOT).as_posix()
+                bad = find_disallowed_imports(py_path.read_text(encoding="utf-8"), rel, local_mods=local_mods)
+                if bad:
+                    offenders[rel] = bad
+        self.assertEqual(
+            offenders,
+            {},
+            msg=(
+                f"发现未批准的第三方 Python 导入：{offenders}。\n"
+                "修复建议：请改用 Python 标准库（如 urllib.request / http.client / json）；"
+                "如确需新增依赖须先经确认并同步更新 requirements.txt、app/updater.py 与 docs/dev-contracts.md 第 2.1 节。"
+            ),
+        )
+
+    def test_requirements_minimal_and_pinned(self):
+        """契约 2.1：requirements.txt 必须保持最小依赖集且全部使用 == 精确锁定版本。"""
+        lines = [
+            ln.strip()
+            for ln in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        found_pkgs = set()
+        unpinned = []
+        for ln in lines:
+            if "==" not in ln:
+                unpinned.append(ln)
+                continue
+            pkg = ln.split("==", 1)[0].strip().lower()
+            found_pkgs.add(pkg)
+        self.assertEqual(
+            unpinned,
+            [],
+            msg=(
+                f"requirements.txt 存在未用 == 精确锁版本的条目：{unpinned}。\n"
+                "修复建议：所有依赖必须精确锁版本（pkg==x.y.z），详见 docs/dev-contracts.md 第 2.1 节。"
+            ),
+        )
+        self.assertEqual(
+            found_pkgs,
+            APPROVED_REQUIREMENTS,
+            msg=(
+                f"requirements.txt 包集合与契约批准白名单不一致：当前={sorted(found_pkgs)}，"
+                f"白名单={sorted(APPROVED_REQUIREMENTS)}。\n"
+                "修复建议：未经明确批准禁止新增第三方依赖；如已获批准，请同步更新本守卫与 docs/dev-contracts.md 第 2.1 节。"
+            ),
+        )
+
+    def test_no_rclone_install_or_execution_in_remote_colab_scripts(self):
+        """契约 6.1：严禁在 Colab 容器远端脚本中安装或运行 rclone。"""
+        offenders = {}
+        for rel in REMOTE_COLAB_SCRIPTS:
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), f"缺少远端脚本：{rel}")
+            hits = find_remote_rclone_violations(path.read_text(encoding="utf-8"))
+            if hits:
+                offenders[rel] = hits
+        self.assertEqual(
+            offenders,
+            {},
+            msg=(
+                f"远端 Colab 脚本出现禁止的 rclone 安装或运行语句：{offenders}。\n"
+                "修复建议：Colab 容器内必须使用 prepare_drive_token.py + restore_cache.py 原生 Drive API v3，"
+                "详见 docs/dev-contracts.md 第 6.1 节。"
+            ),
+        )
+
+    def test_runtime_entrypoints_respect_colab_private_dir(self):
+        """契约 3.2：核心运行时入口必须读取 COLAB_PRIVATE_DIR，禁止写死 ./private。"""
+        missing = []
+        for rel in PRIVATE_DIR_AWARE_FILES:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            if "COLAB_PRIVATE_DIR" not in text:
+                missing.append(rel)
+        self.assertEqual(
+            missing,
+            [],
+            msg=(
+                f"以下运行时入口未支持 COLAB_PRIVATE_DIR 隔离目录：{missing}。\n"
+                "修复建议：统一优先读取环境变量 COLAB_PRIVATE_DIR，未设置时再回退 <ROOT>/private，"
+                "详见 docs/dev-contracts.md 第 3.2 节。"
+            ),
+        )
+
+    def test_external_binaries_pinned_with_sha256(self):
+        """契约 2.2：Dockerfile 中的 rclone 与远端脚本中的 frpc 必须锁定版本并校验 SHA-256。"""
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertRegex(
+            dockerfile,
+            r"ARG\s+RCLONE_VERSION=\d+\.\d+\.\d+",
+            msg="Dockerfile 缺少精确锁定的 RCLONE_VERSION（见 docs/dev-contracts.md 第 2.2 节）。",
+        )
+        self.assertIn(
+            "sha256sum -c -",
+            dockerfile,
+            msg="Dockerfile 下载 rclone 缺少 sha256sum -c - 完整性校验（见 docs/dev-contracts.md 第 2.2 节）。",
+        )
+
+        remote_sh = (ROOT / "scripts" / "ninfer" / "deploy-unified-remote.sh").read_text(encoding="utf-8")
+        self.assertRegex(
+            remote_sh,
+            r"FRP_VER=\"\$\{FRP_VERSION:-[0-9]+\.[0-9]+\.[0-9]+\}\"",
+            msg="deploy-unified-remote.sh 缺少默认锁定的 FRP_VER 版本号（见 docs/dev-contracts.md 第 2.2 节）。",
+        )
+        self.assertRegex(
+            remote_sh,
+            r"FRP_SHA=\"\$\{FRP_SHA256:-[0-9a-f]{64}\}\"",
+            msg="deploy-unified-remote.sh 缺少默认锁定的 64 位 FRP_SHA256（见 docs/dev-contracts.md 第 2.2 节）。",
+        )
+        self.assertIn(
+            "sha256sum -c -",
+            remote_sh,
+            msg="deploy-unified-remote.sh 安装 frpc 缺少 sha256sum -c - 完整性校验（见 docs/dev-contracts.md 第 2.2 节）。",
+        )
+
+    def test_web_index_has_zero_external_cdn_assets(self):
+        """契约 2.1：web/index.html 必须保持单文件零外部 CDN JS/CSS 依赖。"""
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        hits = find_external_web_assets(html)
+        self.assertEqual(
+            hits,
+            [],
+            msg=(
+                f"web/index.html 检测到外部 http(s) 或 // 脚本/样式引用：{hits}。\n"
+                "修复建议：本项目前端坚持零构建链、零外链单文件原则，请移除外部 CDN 引用，"
+                "详见 docs/dev-contracts.md 第 2.1 节。"
+            ),
+        )
+
+    def test_app_version_matches_latest_changelog_entry(self):
+        """契约 9.2：app/server.py 的 APP_VERSION 必须与 CHANGELOG.md 顶部版本号同步。"""
+        server_py = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
+        m_ver = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', server_py, re.M)
+        self.assertIsNotNone(m_ver, "未在 app/server.py 中找到 APP_VERSION 定义。")
+        app_ver = m_ver.group(1)
+
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        m_cl = re.search(r"^##\s+\[([^\]]+)\]", changelog, re.M)
+        self.assertIsNotNone(m_cl, "未在 CHANGELOG.md 中找到首个 ## [x.y.z] 版本标题。")
+        changelog_ver = m_cl.group(1)
+
+        self.assertEqual(
+            app_ver,
+            changelog_ver,
+            msg=(
+                f"版本号不一致：app/server.py APP_VERSION={app_ver!r}，CHANGELOG.md 顶部={changelog_ver!r}。\n"
+                "修复建议：发版或升版时必须同步修改 app/server.py、web/index.html 与 CHANGELOG.md，详见 docs/dev-contracts.md 第 9.2 节。"
+            ),
+        )
+
+    def test_no_secrets_or_personal_paths_in_production_files(self):
+        """契约 7.2：生产代码、前端、脚本、容器配置与文档严禁硬编码个人绝对路径或真实密钥。"""
+        scan_files = [
+            *(ROOT / "app").glob("*.py"),
+            ROOT / "web" / "index.html",
+            ROOT / "colab.sh",
+            ROOT / "scripts" / "dev-local.sh",
+            ROOT / "scripts" / "check.sh",
+            *(ROOT / "scripts" / "ninfer").glob("*.py"),
+            *(ROOT / "scripts" / "ninfer").glob("*.sh"),
+            ROOT / "Dockerfile",
+            ROOT / "docker-compose.yml",
+            ROOT / "docker-compose.dev.yml",
+            ROOT / ".github" / "workflows" / "ci.yml",
+            ROOT / "AGENTS.md",
+            ROOT / "README.md",
+            ROOT / "CHANGELOG.md",
+            ROOT / "CONTRIBUTING.md",
+            ROOT / "SECURITY.md",
+            *(ROOT / "docs").glob("*.md"),
+        ]
+        offenders = {}
+        for path in scan_files:
+            hits = find_secret_or_local_path_leaks(path.read_text(encoding="utf-8"))
+            if hits:
+                offenders[path.relative_to(ROOT).as_posix()] = hits
+        self.assertEqual(
+            offenders,
+            {},
+            msg=(
+                f"检测到疑似个人绝对路径或真实令牌泄露：{offenders}。\n"
+                "修复建议：立即脱敏并改用相对路径或环境变量占位符，详见 docs/dev-contracts.md 第 7.2 节。"
+            ),
+        )
+
+    def test_contract_docs_links_and_instruction_budget(self):
+        """契约 1：AGENTS.md 保持精简指令预算（<=150 行）且全部契约文档相对链接与锚点有效。"""
+        agents_path = ROOT / "AGENTS.md"
+        agents_lines = agents_path.read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(
+            len(agents_lines),
+            AGENTS_MAX_LINES,
+            msg=(
+                f"AGENTS.md 当前 {len(agents_lines)} 行，超过指令预算上限 {AGENTS_MAX_LINES} 行。\n"
+                "修复建议：将细节规则下沉至 docs/dev-contracts.md，保持根目录 AGENTS.md 为精简速查地图。"
+            ),
+        )
+
+        for rel in ("AGENTS.md", "docs/dev-contracts.md", "CONTRIBUTING.md"):
+            doc = ROOT / rel
+            broken = find_broken_doc_links(doc)
+            self.assertEqual(
+                broken,
+                [],
+                msg=(
+                    f"{rel} 存在失效的相对链接或断锚点：{broken}。\n"
+                    "修复建议：修正链接路径/锚点或移除已删除文件引用。"
+                ),
+            )
+
+
+class ContractGuardSelfTest(unittest.TestCase):
+    """反例自检：验证各项契约守卫在面对真实违规样本时确实能够报错拦截，杜绝空壳守卫。"""
+
+    def test_negative_examples_are_caught_by_guards(self):
+        # 1. 反例：在纯标准库模块里引入 requests / fastapi
+        self.assertEqual(
+            find_disallowed_imports("import json\nimport requests\nfrom fastapi import FastAPI\n", "app/gateway.py"),
+            ["fastapi", "requests"],
+        )
+
+        # 2. 反例：远端脚本中多种安装/运行 rclone 写法（注释与 rm 清理不误报）
+        self.assertEqual(find_remote_rclone_violations("# 严禁安装 rclone\nrm -f /content/.rclone.conf\n"), [])
+        self.assertTrue(find_remote_rclone_violations("apt-get install -y \\\n  rclone\n"))
+        self.assertTrue(find_remote_rclone_violations("RCLONE_CONFIG=/tmp/r.conf rclone copy gdrive:a /tmp/a\n"))
+        self.assertTrue(find_remote_rclone_violations("sudo /usr/bin/rclone sync gdrive:a /tmp/a\n"))
+        self.assertTrue(find_remote_rclone_violations('subprocess.run(["rclone", "copy", "a", "b"])\n'))
+
+        # 3. 反例：跨行外链脚本、协议相对链接与 CSS @import
+        self.assertTrue(find_external_web_assets('<script\n  src="https://cdn.example.com/vue.js"></script>\n'))
+        self.assertTrue(find_external_web_assets('<script src="//cdn.example.com/app.js"></script>\n'))
+        self.assertTrue(find_external_web_assets('<style>@import url("https://fonts.example.com/a.css");</style>\n'))
+
+        # 4. 反例：动态拼装路径与令牌（避免源码自身字面量触发全仓隐私扫描）
+        sample_leak = (
+            "DATA = '" + "/" + "Users/alice/secret'\n"
+            "TOK = '" + "hf_" + "AbCdEfGhIjKlMnOpQrStUvWxYz'\n"
+        )
+        self.assertEqual(len(find_secret_or_local_path_leaks(sample_leak)), 2)
+
+        # 5. 反例：断文件链接、断锚点被拦；代码围栏与可选标题不误报
+        self.assertEqual(
+            find_broken_doc_links(
+                ROOT / "AGENTS.md",
+                text=(
+                    "参见 [不存在](docs/no-such-file.md)\n"
+                    "参见 [断锚点](docs/dev-contracts.md#does-not-exist)\n"
+                    '有效带标题 [ok](docs/dev-contracts.md "开发契约")\n'
+                    "```md\n[围栏示例](not-a-real-file.md)\n```\n"
+                ),
+            ),
+            ["docs/no-such-file.md", "docs/dev-contracts.md#does-not-exist"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
