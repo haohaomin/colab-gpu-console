@@ -968,6 +968,103 @@ class TestSecurityTimeoutAndEdgeBoundaries(unittest.TestCase):
                 srv_mod.CONFIG_FILE = orig_cfg
                 srv_mod.CONSOLE_AUTH_TOKEN = orig_tok
 
+    def test_frontend_sync_adv_context_panel_real_vm_execution(self):
+        """回归防呆：Node vm 真执行 web/index.html 的 syncAdvContextPanel()，覆盖 ninfer / ninfer-all(禁fp8) / llama.cpp。"""
+        import subprocess
+
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        start = html.index("const BUILTIN_DEFAULT_MAX_CONTEXT = {")
+        end = html.index("function applyAdvContextFromControls(", start)
+        snippet = html[start:end]
+
+        node_driver = r"""
+const vm = require("vm");
+const snippet = process.env.SNIPPET;
+
+function makeOption(val, text = "") {
+  return { value: val, textContent: text, hidden: false, disabled: false, dataset: {}, remove() {} };
+}
+function makeSelect(opts) {
+  return {
+    value: "",
+    disabled: false,
+    options: opts,
+    querySelector(sel) {
+      const m = sel.match(/option\[value="([^"]*)"\]/);
+      return m ? this.options.find(o => o.value === m[1]) || null : null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-adv-custom="1"')) return this.options.filter(o => o.dataset.advCustom === "1");
+      return [];
+    },
+    appendChild(o) { this.options.push(o); },
+  };
+}
+const fields = {};
+const box = {
+  hidden: false,
+  open: false,
+  querySelector(sel) {
+    const m = sel.match(/data-adv-field="([^"]+)"/);
+    if (!m) return null;
+    if (!fields[m[1]]) fields[m[1]] = { hidden: false };
+    return fields[m[1]];
+  },
+};
+const els = {
+  advContextBox: box,
+  advMaxContext: makeSelect([makeOption(""), makeOption("262144"), makeOption("524288")]),
+  advMaxConcurrency: makeSelect([makeOption(""), makeOption("8")]),
+  advKvDtype: makeSelect([makeOption(""), makeOption("fp8"), makeOption("bf16"), makeOption("int8")]),
+  advVisionEnabled: { checked: true },
+  advVisionBudget: makeSelect([makeOption(""), makeOption("2GiB")]),
+  advLlamaParallel: makeSelect([makeOption(""), makeOption("4")]),
+  advLlamaCtxSize: makeSelect([makeOption(""), makeOption("32768")]),
+  advCtxSummaryBadge: { textContent: "" },
+  advClientCtxHint: { textContent: "" },
+};
+
+const ctx = {
+  App: { activeMachineIdx: 0, draftMachines: [{ keepaliveOnly: false }], draftModel: null },
+  document: {
+    getElementById: (id) => els[id] || null,
+    createElement: () => makeOption(""),
+  },
+  setTextIfChanged(el, txt) { if (el) el.textContent = txt; },
+};
+vm.createContext(ctx);
+vm.runInContext(snippet, ctx);
+
+// 1) ninfer: 允许 fp8
+ctx.App.draftModel = { id: "qwen4-35b-a3b-allowa4", engine: "ninfer", max_context: 524288, engine_args: { kv_dtype: "fp8" } };
+ctx.syncAdvContextPanel();
+const fp8Opt = els.advKvDtype.querySelector('option[value="fp8"]');
+if (fp8Opt.hidden !== false || fp8Opt.disabled !== false || els.advKvDtype.value !== "fp8") {
+  throw new Error("ninfer should allow fp8: " + JSON.stringify({ fp8Opt, val: els.advKvDtype.value }));
+}
+
+// 2) ninfer-all: 必须禁用并隐藏 fp8，且将历史 fp8 回退为默认 ""
+ctx.App.draftModel = { id: "qwen4-35b-a3b-iq3-xxs-v3", engine: "ninfer-all", max_context: 262144, engine_args: { kv_dtype: "fp8" } };
+ctx.syncAdvContextPanel();
+if (fp8Opt.hidden !== true || fp8Opt.disabled !== true || els.advKvDtype.value !== "") {
+  throw new Error("ninfer-all must disable fp8 and reset value: " + JSON.stringify({ fp8Opt, val: els.advKvDtype.value }));
+}
+
+// 3) llama.cpp: 正常渲染且不抛错
+ctx.App.draftModel = { id: "custom-gguf", engine: "llama.cpp", format: "gguf", max_context: 32768, engine_args: {} };
+ctx.syncAdvContextPanel();
+console.log("VM_ADV_CONTEXT_OK");
+"""
+        res = subprocess.run(
+            ["node", "-e", node_driver],
+            env={**os.environ, "SNIPPET": snippet},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"syncAdvContextPanel VM execution failed:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("VM_ADV_CONTEXT_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

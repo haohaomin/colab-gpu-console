@@ -1,5 +1,14 @@
 # 更新日志（Changelog）
 
+## [6.3.8] - 2026-12-29
+
+### 紧急热修复
+
+- **修复 v6.3.7 前端 `syncAdvContextPanel()` 漏定义 `isNinferAll` 导致页面误报「后端已离线」的问题**：
+  - 补全 `web/index.html` 中 `syncAdvContextPanel()` 的 `isNinferAll` 变量定义与摘要徽章 `fp8 -> bf16` 一致性回退，彻底消除首屏 `ReferenceError`。
+  - 隔离 `syncStatus()` 中后端状态请求与前端局部渲染（`renderGpuStage` / `renderCockpit`）的异常捕获，防止任何局部前端渲染异常被误判为「后端已离线」。
+  - 补充基于 Node `vm` 的 `syncAdvContextPanel()` 真执行防回归单元测试（覆盖 `ninfer` / `ninfer-all` / `llama.cpp`）。
+
 ## [6.3.7] - 2026-12-29
 
 ### 关键缺陷修复与防呆优化

@@ -4935,7 +4935,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.7</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.8</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版">🧪 本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -6534,7 +6534,7 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.3.7</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.3.8</div>
           </div>
           <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
@@ -6699,7 +6699,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.3.7",
+  version: "6.3.8",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -9090,7 +9090,8 @@ function syncAdvContextPanel() {
   box.hidden = false;
   const eng = resolveAdvEngine(m);
   const isNinfer = eng === "ninfer";
-  const isNinferFamily = eng === "ninfer" || eng === "ninfer-all";
+  const isNinferAll = eng === "ninfer-all";
+  const isNinferFamily = isNinfer || isNinferAll;
   const isLlama = eng === "llama.cpp";
   const args = (m.engine_args && typeof m.engine_args === "object") ? m.engine_args : {};
 
@@ -9182,7 +9183,9 @@ function syncAdvContextPanel() {
   const effLabel = formatContextKLabel(backendEffCtx);
   const badgeParts = [effLabel];
   if (isNinferFamily) {
-    const kvLabel = (args.kv_dtype ? String(args.kv_dtype) : (isNinfer ? "fp8" : "bf16")).toUpperCase();
+    const rawKv = args.kv_dtype ? String(args.kv_dtype).toLowerCase() : "";
+    const effKv = (isNinferAll && rawKv === "fp8") ? "bf16" : (rawKv || (isNinfer ? "fp8" : "bf16"));
+    const kvLabel = effKv.toUpperCase();
     badgeParts.push(`${kvLabel} KV`);
     if (!visOn) {
       badgeParts.push("纯文本");
@@ -12366,11 +12369,27 @@ async function syncStatus() {
       App.prevNotify = { init: true, pos: App.pos, acquired: acquiredNow, hasMachine: App.hasMachine, publicOk: pubOk, circuitOpen: cbOpen };
     }
 
-    renderGpuStage();
-    renderCockpit();
-  } catch (_) {
+    try {
+      renderGpuStage();
+    } catch (renderErr) {
+      console.error("[syncStatus] renderGpuStage 渲染异常（后端在线）:", renderErr);
+    }
+    try {
+      renderCockpit();
+    } catch (renderErr) {
+      console.error("[syncStatus] renderCockpit 渲染异常（后端在线）:", renderErr);
+    }
+  } catch (err) {
+    // 仅当 /api/status 请求或状态解析真正失败时才标记后端离线，避免前端局部渲染报错假报离线
+    if (!App.online) {
+      console.error("[syncStatus] 获取后端状态失败:", err);
+    } else {
+      console.error("[syncStatus] 状态同步异常:", err);
+    }
     App.online = false;
-    renderCockpit();
+    try {
+      renderCockpit();
+    } catch (_) {}
   } finally {
     App.syncInFlight = false;
     // 异步非阻塞拉取日志，绝不拖慢 syncStatus 完结与首屏渲染
