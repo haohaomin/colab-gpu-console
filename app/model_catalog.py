@@ -22,7 +22,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -1310,7 +1309,7 @@ def _drive_models_dir(private_dir=None):
 
 
 def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
-    """实际执行 Google Drive 扫描（带健康态 lsjson/about 并发、代际防竞态与磁盘快照降级）。"""
+    """实际执行 Google Drive 扫描（lsjson -> about 严格串行防 rclone.conf 并发覆写、偶发重试与磁盘快照降级）。"""
     drive_dir = _drive_models_dir(private_dir)
     conf_path = Path(private_dir) / "credentials" / "rclone.conf"
     snap_path = _drive_snapshot_file(private_dir)
@@ -1321,12 +1320,6 @@ def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
             if expected_gen is not None and _DRIVE_REFRESH_STATE.get("generation", 0) != expected_gen:
                 return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
             cache_ttl = DRIVE_INDEX_STALE_TTL if (DRIVE_INDEX_CACHE.get("stale") or not DRIVE_INDEX_CACHE.get("available")) else DRIVE_INDEX_TTL
-            was_healthy = bool(
-                DRIVE_INDEX_CACHE.get("checked_monotonic", 0.0) > 0
-                and DRIVE_INDEX_CACHE.get("conf_path") == conf_str
-                and DRIVE_INDEX_CACHE.get("available")
-                and not DRIVE_INDEX_CACHE.get("stale")
-            )
             if (
                 not force
                 and DRIVE_INDEX_CACHE["checked_monotonic"] > 0
@@ -1361,32 +1354,45 @@ def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
             if "[gdrive]" not in conf_text:
                 result["error"] = "rclone.conf 中未配置 [gdrive] 远端"
             else:
-                # 若上次扫描已知健康，并发拉取 lsjson 与 about 缩短 30%~40% 耗时；
-                # 首次或上次失败时先跑 lsjson，避免限流/断网时向 Google 发双倍请求
-                quota_future = None
-                quota_pool = None
+                # 严格串行执行 lsjson -> about，杜绝 OAuth access_token 1 小时刷新时双 rclone 进程并发覆写 rclone.conf 冲突；
+                # 并对非鉴权失效类偶发网络抖动/限流自动重试 1 次（2s 退避），消除假告警
+                _AUTH_FATAL_PATTERNS = (
+                    "invalid_grant",
+                    "token has been expired",
+                    "token expired",
+                    "didn't find section",
+                    "access_denied",
+                    "unauthorized_client",
+                )
                 try:
-                    if was_healthy:
-                        quota_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drive-quota")
-                        quota_future = quota_pool.submit(probe_drive_quota, rclone_bin, conf_path)
-                    proc = subprocess.run(
-                        [
-                            rclone_bin,
-                            "--config", str(conf_path),
-                            "lsjson",
-                            "--no-mimetype",
-                            "--no-modtime",
-                            "--files-only",
-                            f"gdrive:{drive_dir}",
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        text=True,
-                        capture_output=True,
-                        timeout=45,
-                    )
-                    if proc.returncode != 0:
-                        err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
-                        tail = err_lines[-1][:140] if err_lines else f"退出码 {proc.returncode}"
+                    lsjson_cmd = [
+                        rclone_bin,
+                        "--config", str(conf_path),
+                        "lsjson",
+                        "--no-mimetype",
+                        "--no-modtime",
+                        "--files-only",
+                        f"gdrive:{drive_dir}",
+                    ]
+                    proc = None
+                    for attempt in range(2):
+                        proc = subprocess.run(
+                            lsjson_cmd,
+                            stdin=subprocess.DEVNULL,
+                            text=True,
+                            capture_output=True,
+                            timeout=45,
+                        )
+                        if proc.returncode == 0:
+                            break
+                        err_blob = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+                        if attempt == 0 and not any(pat in err_blob for pat in _AUTH_FATAL_PATTERNS):
+                            time.sleep(2.0)
+                            continue
+                        break
+                    if proc is None or proc.returncode != 0:
+                        err_lines = ((proc.stderr or proc.stdout) if proc is not None else "").strip().splitlines()
+                        tail = err_lines[-1][:140] if err_lines else f"退出码 {proc.returncode if proc else -1}"
                         result["error"] = f"rclone 扫描失败：{tail}"
                     else:
                         raw_list = json.loads(proc.stdout or "[]")
@@ -1417,35 +1423,20 @@ def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
                                 "modality_short": f_mod_meta["short"],
                             })
                         files.sort(key=lambda x: (0 if x["kind"] == "weight" else 1, -x["size"], x["name"]))
-                        if quota_future is not None:
-                            try:
-                                quota = quota_future.result(timeout=16)
-                            except Exception:
-                                quota = {"known": False}
-                        else:
-                            quota = probe_drive_quota(rclone_bin, conf_path)
+                        quota = probe_drive_quota(rclone_bin, conf_path)
                         result["available"] = True
                         result["files"] = files
                         result["quota"] = quota
-                        try:
-                            snap_path.parent.mkdir(parents=True, exist_ok=True)
-                            tmp_snap = snap_path.with_suffix(".json.tmp")
-                            tmp_snap.write_text(json.dumps({
-                                "checked_at": checked_at,
-                                "drive_dir": drive_dir,
-                                "files": files,
-                                "quota": quota,
-                            }, ensure_ascii=False), encoding="utf-8")
-                            tmp_snap.replace(snap_path)
-                        except OSError:
-                            pass
+                        result["_fresh_snapshot_payload"] = {
+                            "checked_at": checked_at,
+                            "drive_dir": drive_dir,
+                            "files": files,
+                            "quota": quota,
+                        }
                 except subprocess.TimeoutExpired:
                     result["error"] = f"扫描 gdrive:{drive_dir} 超时（>45s）"
                 except Exception as exc:
                     result["error"] = f"扫描 Drive 异常（{type(exc).__name__}）"
-                finally:
-                    if quota_pool is not None:
-                        quota_pool.shutdown(wait=False)
 
         # 若本次实时扫描因 Google 公共限流偶发失败，但磁盘存在同目录最近成功快照，则优雅复用并显式标记 stale
         if not result["available"]:
@@ -1457,12 +1448,25 @@ def _execute_drive_scan_sync(private_dir, force=False, expected_gen=None):
                 result["quota"] = snap["quota"]
                 result["checked_at"] = f"{snap['checked_at']} (快照)".strip()
 
+        fresh_snap = result.pop("_fresh_snapshot_payload", None)
         with DRIVE_INDEX_LOCK:
             cur_gen = _DRIVE_REFRESH_STATE.get("generation", 0)
             if expected_gen is not None and cur_gen != expected_gen:
                 return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
             if DRIVE_INDEX_CACHE.get("conf_path") and DRIVE_INDEX_CACHE.get("conf_path") != conf_str and expected_gen is not None:
                 return _snapshot_drive_cache(refreshing=_DRIVE_REFRESH_STATE["refreshing"])
+            # 代际校验通过且 rclone.conf 仍在磁盘上时才落盘快照，防止并发 setup_drive_clear 后复活 drive-index-cache.json
+            if fresh_snap is not None and conf_path.is_file():
+                tmp_snap = snap_path.parent / f".{snap_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                try:
+                    snap_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_snap.write_text(json.dumps(fresh_snap, ensure_ascii=False), encoding="utf-8")
+                    tmp_snap.replace(snap_path)
+                except OSError:
+                    try:
+                        tmp_snap.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             DRIVE_INDEX_CACHE.update(result)
             DRIVE_INDEX_CACHE["checked_monotonic"] = time.monotonic()
             DRIVE_INDEX_CACHE["generation"] = cur_gen

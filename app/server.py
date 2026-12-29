@@ -47,7 +47,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.3.1"
+APP_VERSION = "6.3.2"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -812,37 +812,57 @@ def normalize_config(raw):
     }
 
 
+_CONFIG_LOCK = threading.RLock()
+
+
 def load_config():
-    sig = _file_sig(CONFIG_FILE)
-    if sig is None:
-        return _clone_config_dict(DEFAULT_CONFIG)
-    cache_key = (str(CONFIG_FILE), sig)
-    with _FILE_CACHE_LOCK:
-        if _CONFIG_FILE_CACHE["key"] == cache_key and _CONFIG_FILE_CACHE["value"] is not None:
-            return _clone_config_dict(_CONFIG_FILE_CACHE["value"])
-    try:
-        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        normalized = normalize_config(data)
+    with _CONFIG_LOCK:
+        sig = _file_sig(CONFIG_FILE)
+        if sig is None:
+            return _clone_config_dict(DEFAULT_CONFIG)
+        cache_key = (str(CONFIG_FILE), sig)
         with _FILE_CACHE_LOCK:
-            _CONFIG_FILE_CACHE["key"] = cache_key
-            _CONFIG_FILE_CACHE["value"] = normalized
-        return _clone_config_dict(normalized)
-    except Exception:
-        return _clone_config_dict(DEFAULT_CONFIG)
+            if _CONFIG_FILE_CACHE["key"] == cache_key and _CONFIG_FILE_CACHE["value"] is not None:
+                return _clone_config_dict(_CONFIG_FILE_CACHE["value"])
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            normalized = normalize_config(data)
+            with _FILE_CACHE_LOCK:
+                _CONFIG_FILE_CACHE["key"] = cache_key
+                _CONFIG_FILE_CACHE["value"] = normalized
+            return _clone_config_dict(normalized)
+        except Exception:
+            return _clone_config_dict(DEFAULT_CONFIG)
 
 
 def save_config(cfg):
     clean = normalize_config(cfg)
-    PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(CONFIG_FILE, 0o600)
-    except OSError:
-        pass
-    sig = _file_sig(CONFIG_FILE)
-    with _FILE_CACHE_LOCK:
-        _CONFIG_FILE_CACHE["key"] = (str(CONFIG_FILE), sig) if sig is not None else None
-        _CONFIG_FILE_CACHE["value"] = _clone_config_dict(clean) if sig is not None else None
+    payload = json.dumps(clean, ensure_ascii=False, indent=2)
+    with _CONFIG_LOCK:
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_FILE.with_name(f".{CONFIG_FILE.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CONFIG_FILE)
+            os.chmod(CONFIG_FILE, 0o600)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        sig = _file_sig(CONFIG_FILE)
+        with _FILE_CACHE_LOCK:
+            _CONFIG_FILE_CACHE["key"] = (str(CONFIG_FILE), sig) if sig is not None else None
+            _CONFIG_FILE_CACHE["value"] = _clone_config_dict(clean) if sig is not None else None
     return clean
 
 
@@ -1718,7 +1738,7 @@ def stop_independent_slot(slot_id):
                 stop_session_keepalive(sess_name, account_id=slot_aid)
                 stop_local_forward_pid(sess_name, account_id=slot_aid)
                 if force_killed:
-                    stop_single_instance(session_name=sess_name, account_id=slot_aid)
+                    stop_single_instance(session_name=sess_name, account_id=slot_aid, _skip_slot_stop=True)
             # 若已无任何活跃独立槽位且未运行传统多机调度，自动释放统一网关端口，避免切回单机模式 :18080 端口冲突
             if not list_active_slot_workers():
                 legacy_pid, _ = get_running_process()
@@ -1731,7 +1751,7 @@ def stop_independent_slot(slot_id):
             slot_aid, _aid_ok = account_pool.parse_account_id(sdata.get("account_id"))
             if not _aid_ok:
                 slot_aid = account_pool.DEFAULT_ACCOUNT_ID
-            res = stop_single_instance(session_name=sess_name, account_id=slot_aid)
+            res = stop_single_instance(session_name=sess_name, account_id=slot_aid, _skip_slot_stop=True)
             if isinstance(sdata, dict) and st_path.is_file():
                 sdata["state"] = "stopped"
                 sdata["session"] = ""
@@ -1761,6 +1781,7 @@ def pause_independent_slot(slot_id, paused=True):
 
 
 def stop_all_independent_slots():
+    _disarm_all_keepalive_auto_reapply()
     stopped_ids = []
     for sid in range(1, MAX_MACHINES + 1):
         if get_slot_worker_pid(sid):
@@ -3140,15 +3161,20 @@ def get_colab_usage(force=False):
 
 _EXTRA_ACCOUNT_PROBE_LOCK = threading.Lock()
 _EXTRA_ACCOUNT_PROBE_CACHE = {}  # account_id -> {"usage": ..., "cloud": ..., "ts": float}
+_EXTRA_ACCOUNT_PROBE_EPOCH = {}  # account_id -> int (单调递增，防退登后在途探针回灌旧余额)
 _EXTRA_ACCOUNT_PROBE_TTL = 20.0
 
 
 def _invalidate_account_probe_cache(account_id=None):
     with _EXTRA_ACCOUNT_PROBE_LOCK:
         if account_id is None:
+            for k in list(_EXTRA_ACCOUNT_PROBE_EPOCH.keys()) + list(_EXTRA_ACCOUNT_PROBE_CACHE.keys()):
+                _EXTRA_ACCOUNT_PROBE_EPOCH[k] = _EXTRA_ACCOUNT_PROBE_EPOCH.get(k, 0) + 1
             _EXTRA_ACCOUNT_PROBE_CACHE.clear()
         else:
-            _EXTRA_ACCOUNT_PROBE_CACHE.pop(str(account_id).strip().lower(), None)
+            key = str(account_id).strip().lower()
+            _EXTRA_ACCOUNT_PROBE_EPOCH[key] = _EXTRA_ACCOUNT_PROBE_EPOCH.get(key, 0) + 1
+            _EXTRA_ACCOUNT_PROBE_CACHE.pop(key, None)
 
 
 def _probe_extra_account_cli(account_id):
@@ -3215,15 +3241,18 @@ def _copy_extra_snapshot(cached):
 
 
 def _run_extra_account_probe_and_store(aid, ev=None):
+    with _EXTRA_ACCOUNT_PROBE_LOCK:
+        start_epoch = _EXTRA_ACCOUNT_PROBE_EPOCH.get(aid, 0)
     try:
         usage_res, cloud_res = _probe_extra_account_cli(aid)
-        if account_pool.get_account(PRIVATE_DIR, aid) is not None:
+        if account_pool.get_account(PRIVATE_DIR, aid) is not None and account_pool.has_account_token(PRIVATE_DIR, aid):
             with _EXTRA_ACCOUNT_PROBE_LOCK:
-                _EXTRA_ACCOUNT_PROBE_CACHE[aid] = {
-                    "usage": dict(usage_res),
-                    "cloud": {**cloud_res, "items": [dict(x) for x in cloud_res.get("items") or []]},
-                    "ts": time.monotonic(),
-                }
+                if _EXTRA_ACCOUNT_PROBE_EPOCH.get(aid, 0) == start_epoch:
+                    _EXTRA_ACCOUNT_PROBE_CACHE[aid] = {
+                        "usage": dict(usage_res),
+                        "cloud": {**cloud_res, "items": [dict(x) for x in cloud_res.get("items") or []]},
+                        "ts": time.monotonic(),
+                    }
         return usage_res, cloud_res
     finally:
         with _EXTRA_ACCOUNT_PROBE_LOCK:
@@ -3342,14 +3371,31 @@ def get_accounts_overview(cfg=None, force=False, default_usage=None, default_clo
                 c = {"known": True, "items": [], "error": ""}
         authorized = bool(u.get("known") or (c.get("known") and tok_ok) or tok_ok)
         occ, occ_reason, occ_info = _check_account_cloud_occupied(aid, usage_snap=u, cloud_snap=c)
+        email_val = (acct.get("email") or "").strip()
+        has_proj_cache = account_pool.has_account_project_cache(PRIVATE_DIR, aid)
+        has_rate_cache = account_pool.has_account_rate_cache(PRIVATE_DIR, aid)
+        local_state_items = []
+        if tok_ok:
+            local_state_items.append("keyring OAuth 令牌")
+        if email_val:
+            local_state_items.append("账号邮箱记录")
+        if has_proj_cache:
+            local_state_items.append("colab-api-project.txt")
+        if has_rate_cache:
+            local_state_items.append("API 退避冷却状态")
+        has_any_local = bool(local_state_items or authorized)
         overview.append({
             "id": aid,
             "label": acct["label"],
-            "email": acct.get("email") or "",
+            "email": email_val,
             "is_default": bool(acct.get("is_default")),
             "cli_installed": cli_installed,
             "token_present": tok_ok,
             "authorized": authorized,
+            "has_project_cache": has_proj_cache,
+            "has_rate_cache": has_rate_cache,
+            "has_any_local_state": has_any_local,
+            "local_state_items": local_state_items,
             "known": bool(u.get("known")),
             "balance": u.get("balance"),
             "rate": u.get("rate"),
@@ -3364,24 +3410,32 @@ def get_accounts_overview(cfg=None, force=False, default_usage=None, default_clo
     return overview
 
 
-def delete_colab_account_safe(account_id):
-    """安全删除非默认 Colab 账号：持 SLOT_OP_LOCK 防 TOCTOU 竞态，清理遗留配置引用与探针缓存。"""
+def delete_colab_account_safe(account_id, abort_if_bound=False):
+    """安全删除非默认 Colab 账号：持 SLOT_OP_LOCK + _CONFIG_LOCK 防 TOCTOU 竞态，清理遗留配置引用与探针缓存。"""
     aid, ok_id = account_pool.parse_account_id(account_id, default="")
     if not ok_id or not aid:
         return {"ok": False, "msg": "非法账号标识"}
     if aid == account_pool.DEFAULT_ACCOUNT_ID:
-        return {"ok": False, "msg": "默认主账号不可删除（可使用「退出登录」清除授权）"}
+        return {"ok": False, "msg": "默认主账号不可删除（可使用「清除登录态」清除授权）"}
     with SLOT_OP_LOCK:
-        for sid in list_active_slot_workers().keys():
-            if _get_running_slot_account_id(sid) == aid:
-                return {"ok": False, "msg": f"该账号正被运行中的机器 #{sid} 使用，请先停止该机器再删除账号"}
-        ok, msg = account_pool.delete_account(PRIVATE_DIR, aid)
-        if ok:
-            _invalidate_account_probe_cache(aid)
-            try:
-                cur_cfg = load_config()
-                cur_ms = cur_cfg.get("machines") if isinstance(cur_cfg.get("machines"), list) else []
-                if cur_ms and any(isinstance(m, dict) and str(m.get("accountId") or "").strip().lower() == aid for m in cur_ms):
+        blockers = _get_account_running_blockers(aid)
+        if blockers["stopping"]:
+            return {"ok": False, "code": "system_stopping", "msg": "控制台正在执行全局停止释放流程，请等待停止完成后再删除账号"}
+        if blockers["reasons"]:
+            return {"ok": False, "code": "account_running", "msg": f"该账号正被运行中的{'、'.join(blockers['reasons'])}使用，请先停止后再删除账号"}
+        with _CONFIG_LOCK:
+            cur_cfg = load_config()
+            cur_ms = cur_cfg.get("machines") if isinstance(cur_cfg.get("machines"), list) else []
+            is_bound = any(isinstance(m, dict) and str(m.get("accountId") or "").strip().lower() == aid for m in cur_ms)
+            if abort_if_bound and is_bound:
+                return {"ok": False, "code": "account_bound", "msg": f"账号 {aid} 已绑定到机器槽位，跳过移除"}
+            ok, msg = account_pool.delete_account(PRIVATE_DIR, aid)
+            if ok:
+                _disarm_account_keepalive_auto_reapply(aid)
+                _cancel_colab_oauth_flows_for_account(aid)
+                _invalidate_account_probe_cache(aid)
+                account_pool.clear_account_local_caches(PRIVATE_DIR, aid, clear_project_cache=True)
+                if is_bound:
                     kept_ms = [m for m in cur_ms if not (isinstance(m, dict) and str(m.get("accountId") or "").strip().lower() == aid)]
                     if not kept_ms:
                         first_m = dict(cur_ms[0])
@@ -3389,14 +3443,13 @@ def delete_colab_account_safe(account_id):
                         first_m["slot_id"] = 1
                         kept_ms = [first_m]
                     else:
-                        for i_m, m_obj in enumerate(kept_ms, start=1):
-                            m_obj["slot_id"] = i_m
+                        if not list_active_slot_workers():
+                            for i_m, m_obj in enumerate(kept_ms, start=1):
+                                m_obj["slot_id"] = i_m
                     cur_cfg["machines"] = kept_ms
                     cur_cfg["targetMachines"] = len(kept_ms)
                     save_config(cur_cfg)
-            except Exception:
-                pass
-            _append_window_log(msg)
+                _append_window_log(msg)
     return {"ok": ok, "msg": msg, "accounts": get_accounts_overview(load_config())}
 
 
@@ -4638,6 +4691,7 @@ def start_window_with_config(cfg):
             time.sleep(0.3)
         if PAUSE_FILE.exists():
             PAUSE_FILE.unlink(missing_ok=True)
+        _disarm_all_keepalive_auto_reapply()
         if resident_pid:
             _clear_cu_guard_alert()
             desc_end = (
@@ -5108,6 +5162,7 @@ def _execute_cu_guard_stop(cfg, kind, reason, cur_bal, consumed_cu):
 
         if PAUSE_FILE.exists():
             PAUSE_FILE.unlink(missing_ok=True)
+        _disarm_all_keepalive_auto_reapply()
 
     _clear_cu_guard_baseline()
     payload = {
@@ -5196,6 +5251,7 @@ def _auto_start_daemon():
                 else:
                     disabled_cfg_sig = None
             maybe_enforce_cu_guard()
+            maybe_reapply_gone_keepalive()
             now_mono = time.monotonic()
             if now_mono - last_rotate_mono >= 600.0:
                 last_rotate_mono = now_mono
@@ -5228,6 +5284,208 @@ def _infer_gpu_slug_from_item(item):
     return "g4"
 
 
+_KEEPALIVE_REAPPLY_LOCK = threading.Lock()
+
+
+def _keepalive_meta_path(sess_name, account_id="default"):
+    ka_key = account_pool.account_scoped_key(account_id, sess_name)
+    return PRIVATE_DIR / f"keepalive-{ka_key}.meta.json"
+
+
+def _arm_keepalive_auto_reapply(sess_name, account_id="default"):
+    """记录独立保活实例的自动续抢布防状态（仅在 24h 强退/被平台回收退出时触发，人工停止会撤防）。"""
+    try:
+        meta_path = _keepalive_meta_path(sess_name, account_id=account_id)
+        payload = {
+            "session": str(sess_name),
+            "account_id": str(account_id or account_pool.DEFAULT_ACCOUNT_ID),
+            "armed": True,
+            "armed_at": time.time(),
+            "retries": 0,
+        }
+        _write_private_file_0600(meta_path, json.dumps(payload, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _disarm_keepalive_auto_reapply(sess_name, account_id="default"):
+    try:
+        _keepalive_meta_path(sess_name, account_id=account_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _disarm_account_keepalive_auto_reapply(account_id="default"):
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return
+    try:
+        for p in PRIVATE_DIR.glob("keepalive-*.meta.json"):
+            matched = False
+            try:
+                meta = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    m_aid, m_ok = account_pool.parse_account_id(meta.get("account_id"))
+                    matched = m_ok and m_aid == aid
+            except (OSError, json.JSONDecodeError):
+                name = p.name
+                matched = ("--" not in name) if aid == account_pool.DEFAULT_ACCOUNT_ID else name.startswith(f"keepalive-{aid}--")
+            if matched:
+                p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _disarm_all_keepalive_auto_reapply():
+    try:
+        for p in PRIVATE_DIR.glob("keepalive-*.meta.json"):
+            p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _resolve_reapply_slot_for_account(cfg, aid):
+    """查找指定账号应接棒续抢的目标机器槽位（优先已绑定槽位；default 兼容单机槽位 #1）。"""
+    machines = cfg.get("machines") if isinstance(cfg.get("machines"), list) else []
+    for idx, m in enumerate(machines, start=1):
+        if not isinstance(m, dict):
+            continue
+        m_aid = account_pool.normalize_account_id(m.get("accountId"))
+        if m_aid == aid:
+            return clamp_int(m.get("slot_id", idx), 1, MAX_MACHINES, idx)
+    if aid == account_pool.DEFAULT_ACCOUNT_ID:
+        return 1
+    return 0
+
+
+def maybe_reapply_gone_keepalive():
+    """后台守护巡检：若「独立保活」托管的机器因 24h 上限或平台回收掉线（GONE）且 reapply=true，自动按配置接棒续抢。"""
+    if not _KEEPALIVE_REAPPLY_LOCK.acquire(blocking=False):
+        return {"status": "busy"}
+    try:
+        if is_stopping() or _is_explicit_stop_active():
+            return {"status": "stopping"}
+        try:
+            meta_files = sorted(PRIVATE_DIR.glob("keepalive-*.meta.json"))
+        except OSError:
+            return {"status": "idle"}
+        if not meta_files:
+            return {"status": "idle"}
+
+        cfg = load_config()
+        if not cfg.get("reapply", True):
+            return {"status": "reapply_disabled"}
+
+        triggered = []
+        for meta_path in meta_files:
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta_path.unlink(missing_ok=True)
+                continue
+            if not isinstance(meta, dict) or not meta.get("armed"):
+                meta_path.unlink(missing_ok=True)
+                continue
+
+            sess = str(meta.get("session") or "").strip()
+            aid, ok_id = account_pool.parse_account_id(meta.get("account_id"))
+            if not sess or not SESSION_NAME_RE.match(sess) or not ok_id:
+                meta_path.unlink(missing_ok=True)
+                continue
+
+            # 保活进程仍在运行，说明实例尚未退场
+            if is_keepalive_running(sess, account_id=aid):
+                continue
+
+            # 仅在对应状态文件明确写出 GONE 且晚于本次布防时刻时才触发续抢（避免旧残留状态误判）
+            ka_key = account_pool.account_scoped_key(aid, sess)
+            st_path = PRIVATE_DIR / f"keepalive-{ka_key}.status"
+            if not st_path.is_file():
+                continue
+            try:
+                st_mtime = st_path.stat().st_mtime
+                st_line = st_path.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            armed_at = float(meta.get("armed_at") or 0.0)
+            if not st_line.startswith("GONE") or (armed_at > 0 and st_mtime < armed_at - 2.0):
+                continue
+
+            # 若该账号已有运行中槽位或传统调度接管，说明无需再触发，直接撤防
+            if _running_slots_for_account(aid):
+                meta_path.unlink(missing_ok=True)
+                continue
+            if aid == account_pool.DEFAULT_ACCOUNT_ID:
+                leg_pid, _ = get_running_process()
+                ext = get_external_runtime()
+                if leg_pid or (isinstance(ext, dict) and ext.get("available") and ext.get("active")):
+                    meta_path.unlink(missing_ok=True)
+                    continue
+
+            # 检查该账号是否存在可用目标槽位
+            target_sid = _resolve_reapply_slot_for_account(cfg, aid)
+            if target_sid <= 0:
+                meta_path.unlink(missing_ok=True)
+                _append_window_log(f"【自动续抢跳过】独立保活实例「{sess}」（账号：{aid}）已下线，但该账号未绑定任何机器槽位")
+                continue
+
+            # 触发前强制刷新该账号云端会话/用量缓存，避免过时缓存把刚下线的旧实例误判为“云端占用”
+            if aid == account_pool.DEFAULT_ACCOUNT_ID:
+                get_cloud_sessions(force=True)
+                get_colab_usage(force=True)
+            else:
+                _invalidate_account_probe_cache(aid)
+
+            # 跨慢探针 TOCTOU 二次复核：若探针期间用户已人工停机/撤防/删号或重建了新保活，绝不误抢
+            if not meta_path.is_file() or is_stopping() or _is_explicit_stop_active():
+                continue
+            try:
+                cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(cur_meta, dict) or not cur_meta.get("armed") or float(cur_meta.get("armed_at") or 0.0) != armed_at:
+                    continue
+            except (OSError, json.JSONDecodeError):
+                continue
+
+            ok_start, msg_start, code_start = start_independent_slot(target_sid, cfg)
+            if ok_start:
+                meta_path.unlink(missing_ok=True)
+                _append_window_log(
+                    f"【24h 强退/下线自动续抢】检测到独立保活实例「{sess}」（账号：{aid}）已下线，"
+                    f"已按当前配置自动启动机器 #{target_sid} 续抢并部署"
+                )
+                wh = str(cfg.get("webhookUrl") or "").strip()
+                if wh:
+                    send_webhook_async(
+                        wh,
+                        f"已自动续抢：{sess} 下线接棒",
+                        f"独立保活实例「{sess}」到达 24h 上限或被平台回收下线，控制台已按配置自动启动机器 #{target_sid} 重新抢卡。",
+                    )
+                triggered.append({"session": sess, "account_id": aid, "slot_id": target_sid})
+                continue
+
+            retries = int(meta.get("retries") or 0) + 1
+            # 刚满 24h 下线时 Google 后端可能需要 15~60s 完成配额释放；遇 409 允许最多重试 4 次
+            # 写回前复核文件仍存在且未停机，严禁复活已被人工撤防删除的 meta.json
+            if code_start == 409 and retries < 5 and meta_path.is_file() and not is_stopping() and not _is_explicit_stop_active():
+                meta["retries"] = retries
+                try:
+                    _write_private_file_0600(meta_path, json.dumps(meta, ensure_ascii=False))
+                except OSError:
+                    pass
+                _append_window_log(
+                    f"【自动续抢重试 {retries}/4】独立保活实例「{sess}」已下线，暂遇冲突（{msg_start}），15 秒后自动重试"
+                )
+            else:
+                meta_path.unlink(missing_ok=True)
+                if not is_stopping() and not _is_explicit_stop_active():
+                    _append_window_log(
+                        f"【自动续抢中止】独立保活实例「{sess}」（账号：{aid}）已下线，尝试自动启动机器 #{target_sid} 失败：{msg_start}"
+                    )
+        return {"status": "triggered" if triggered else "checked", "triggered": triggered}
+    finally:
+        _KEEPALIVE_REAPPLY_LOCK.release()
+
+
 def start_session_keepalive(sess_name, cfg=None, account_id="default"):
     """为单个已纳管会话独立启动双保险真保活（按账号隔离沙箱，绝不重装或触动机器内现有服务）。"""
     sess = str(sess_name or "").strip()
@@ -5237,6 +5495,8 @@ def start_session_keepalive(sess_name, cfg=None, account_id="default"):
     if not ok_id:
         return False, "无效的账号标识"
     if is_keepalive_running(sess, account_id=aid):
+        if not _keepalive_meta_path(sess, account_id=aid).is_file():
+            _arm_keepalive_auto_reapply(sess, account_id=aid)
         return True, f"会话「{sess}」的防回收保活已在运行中"
     ka_script = ROOT / "scripts" / "ninfer" / "keepalive.sh"
     if not ka_script.is_file():
@@ -5250,6 +5510,15 @@ def start_session_keepalive(sess_name, cfg=None, account_id="default"):
     env["KEEPALIVE_TORCH_INTERVAL"] = str(clamp_int(cfg.get("keepaliveTorchInterval", 300), 60, 1800, 300))
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+    # 清理同名会话残留的历史 GONE 状态文件，防止新保活进程落盘 START 前的极窄窗口误触发续抢
+    ka_key = account_pool.account_scoped_key(aid, sess)
+    old_st_path = PRIVATE_DIR / f"keepalive-{ka_key}.status"
+    if old_st_path.is_file():
+        try:
+            if old_st_path.read_text(encoding="utf-8", errors="ignore").strip().startswith("GONE"):
+                old_st_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         subprocess.Popen(
             ["bash", str(ka_script), sess, str(interval)],
@@ -5262,18 +5531,20 @@ def start_session_keepalive(sess_name, cfg=None, account_id="default"):
         )
     except OSError as exc:
         return False, f"启动独立保活失败：{exc}"
+    _arm_keepalive_auto_reapply(sess, account_id=aid)
     _append_window_log(f"已为已有实例「{sess}」（账号：{aid}）独立开启防回收保活（模式 {env['KEEPALIVE_MODE']}，每 {interval}s，不改动机器现有服务）")
     return True, f"已为「{sess}」开启双保险防回收保活（每 {interval}s 巡检，不动现有服务）"
 
 
 def stop_session_keepalive(sess_name, account_id="default"):
-    """温和停止单个会话的独立保活进程并清理 PID 文件（按账号命名空间隔离）。"""
+    """温和停止单个会话的独立保活进程并清理 PID 文件（按账号命名空间隔离，并同步撤防自动续抢）。"""
     sess = str(sess_name or "").strip()
     if not sess or not SESSION_NAME_RE.match(sess):
         return False
     aid, ok_id = account_pool.parse_account_id(account_id)
     if not ok_id:
         return False
+    _disarm_keepalive_auto_reapply(sess, account_id=aid)
     ka_key = account_pool.account_scoped_key(aid, sess)
     pid_path = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
     stopped = False
@@ -5504,7 +5775,7 @@ def adopt_orphan_session(endpoint, start_deploy=False, start_keepalive=False, ac
     }
 
 
-def stop_single_instance(session_name="", endpoint="", account_id="default"):
+def stop_single_instance(session_name="", endpoint="", account_id="default", _skip_slot_stop=False):
     """精准释放指定账号下的单台云端实例（支持受控会话名或孤儿 Endpoint ID），不影响其他账号与机器。"""
     sess = str(session_name or "").strip()
     ep = str(endpoint or "").strip()
@@ -5525,19 +5796,21 @@ def stop_single_instance(session_name="", endpoint="", account_id="default"):
         return {"ok": False, "msg": "请指定要释放的会话名或 Endpoint ID"}
 
     if sess:
-        # 若有独立槽位正在托管该会话，先停止对应 slot_worker，防止 45s 后被自动重抢
-        for sid in range(1, MAX_MACHINES + 1):
-            st_p = PRIVATE_DIR / f"slot-{sid}.status.json"
-            if not st_p.is_file():
-                continue
-            try:
-                sd = json.loads(st_p.read_text(encoding="utf-8"))
-                sd_aid, _sd_ok = account_pool.parse_account_id(sd.get("account_id"))
-                if isinstance(sd, dict) and str(sd.get("session") or "").strip() == sess and _sd_ok and sd_aid == aid:
-                    if get_slot_worker_pid(sid):
-                        stop_independent_slot(sid)
-            except Exception:
-                pass
+        _disarm_keepalive_auto_reapply(sess, account_id=aid)
+        if not _skip_slot_stop:
+            # 若有独立槽位正在托管该会话，先停止对应 slot_worker，防止 45s 后被自动重抢
+            for sid in range(1, MAX_MACHINES + 1):
+                st_p = PRIVATE_DIR / f"slot-{sid}.status.json"
+                if not st_p.is_file():
+                    continue
+                try:
+                    sd = json.loads(st_p.read_text(encoding="utf-8"))
+                    sd_aid, _sd_ok = account_pool.parse_account_id(sd.get("account_id"))
+                    if isinstance(sd, dict) and str(sd.get("session") or "").strip() == sess and _sd_ok and sd_aid == aid:
+                        if get_slot_worker_pid(sid):
+                            stop_independent_slot(sid)
+                except Exception:
+                    pass
         stop_session_keepalive(sess, account_id=aid)
         stop_local_forward_pid(sess, account_id=aid)
     try:
@@ -6073,6 +6346,30 @@ def get_setup_status(request_host="", request_proto=""):
 
     drive_dir = model_catalog._drive_models_dir(PRIVATE_DIR)
     drive_snap = _get_drive_scan(force=False, nonblocking=True)
+    snap_file_exists = model_catalog._drive_snapshot_file(PRIVATE_DIR).is_file()
+    rclone_file_exists = rclone_path.is_file()
+    cur_cfg_for_drive = load_config()
+    custom_dir_val = model_catalog.sanitize_drive_models_dir(cur_cfg_for_drive.get("driveModelsDir"))
+    custom_dir_set = bool(custom_dir_val and custom_dir_val != "LLM_Models")
+    with _DRIVE_QUICK_AUTH_LOCK:
+        quick_session_active = bool(
+            _DRIVE_QUICK_AUTH_SESSION is not None
+            and _DRIVE_QUICK_AUTH_SESSION.get("status") in ("pending", "exchanging")
+        )
+    with _OAUTH_FLOWS_LOCK:
+        _prune_oauth_flows(_DRIVE_OAUTH_FLOWS)
+        drive_oauth_active = bool(_DRIVE_OAUTH_FLOWS)
+    drive_local_items = []
+    if rclone_file_exists:
+        drive_local_items.append("credentials/rclone.conf")
+    if snap_file_exists:
+        drive_local_items.append("drive-index-cache.json")
+    if custom_dir_set:
+        drive_local_items.append(f"自定义目录: {custom_dir_val}")
+    if quick_session_active or drive_oauth_active:
+        drive_local_items.append("进行中的 Drive 授权流")
+    drive_has_any_local = bool(rclone_configured or drive_local_items)
+
     kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
     hf_tok = _resolve_hf_token()
     ep = resolve_endpoint_info(request_host=request_host, request_proto=request_proto)
@@ -6086,11 +6383,17 @@ def get_setup_status(request_host="", request_proto=""):
             "rate": usage_snap.get("rate"),
             "error": usage_snap.get("error") or cloud_snap.get("error") or "",
         },
-        "accounts": get_accounts_overview(load_config(), force=False, default_usage=usage_snap, default_cloud=cloud_snap),
+        "accounts": get_accounts_overview(cur_cfg_for_drive, force=False, default_usage=usage_snap, default_cloud=cloud_snap),
         "max_accounts": account_pool.MAX_ACCOUNTS,
         "drive": {
             "rclone_installed": bool(shutil.which("rclone")),
             "configured": rclone_configured,
+            "rclone_file_exists": rclone_file_exists,
+            "snapshot_present": snap_file_exists,
+            "custom_dir_set": custom_dir_set,
+            "quick_session_active": quick_session_active or drive_oauth_active,
+            "has_any_local_state": drive_has_any_local,
+            "local_state_items": drive_local_items,
             "has_custom_client": has_custom_drive_client,
             "drive_dir": drive_dir,
             "available": bool(drive_snap.get("available")),
@@ -6223,23 +6526,30 @@ def setup_colab_finish(flow_id, raw_code):
         flow.oauth2session.scope = token.get("scope")
         creds = flow.credentials
         detected_email = account_pool.extract_email_from_credentials(creds)
-        if aid == account_pool.DEFAULT_ACCOUNT_ID:
-            with _COLAB_CLI_LOCK:
-                cli_auth._save_token_to_keyring(creds.to_json())
-                cli_state._client = None
-        else:
-            account_pool.save_account_oauth_token(PRIVATE_DIR, aid, creds.to_json())
+        # 写盘前持 SLOT_OP_LOCK 二次复核 flow 未被并发清除且目标账号未被删除（杜绝 TOCTOU 凭据复活与重建孤儿沙箱）
+        with SLOT_OP_LOCK:
+            with _OAUTH_FLOWS_LOCK:
+                if fid not in _COLAB_OAUTH_FLOWS:
+                    return {"ok": False, "msg": "该 Colab 授权会话已被清除或取消，请重新生成链接后再绑定"}
+            if account_pool.get_account(PRIVATE_DIR, aid) is None:
+                with _OAUTH_FLOWS_LOCK:
+                    _COLAB_OAUTH_FLOWS.pop(fid, None)
+                return {"ok": False, "msg": f"目标账号「{aid}」已被删除，已中止写入凭据"}
+            if aid == account_pool.DEFAULT_ACCOUNT_ID:
+                with _COLAB_CLI_LOCK:
+                    cli_auth._save_token_to_keyring(creds.to_json())
+                    cli_state._client = None
+            else:
+                account_pool.save_account_oauth_token(PRIVATE_DIR, aid, creds.to_json())
+            with _OAUTH_FLOWS_LOCK:
+                _COLAB_OAUTH_FLOWS.pop(fid, None)
+            if detected_email:
+                account_pool.update_account(PRIVATE_DIR, aid, email=detected_email)
     except Exception as exc:
         with _OAUTH_FLOWS_LOCK:
             if fid in _COLAB_OAUTH_FLOWS:
                 _COLAB_OAUTH_FLOWS[fid]["in_flight"] = False
         return {"ok": False, "msg": f"授权码换取凭据失败（请检查授权码是否完整或已过期）：{redact_secrets(str(exc)[:180])}"}
-
-    with _OAUTH_FLOWS_LOCK:
-        _COLAB_OAUTH_FLOWS.pop(fid, None)
-
-    if detected_email:
-        account_pool.update_account(PRIVATE_DIR, aid, email=detected_email)
 
     if aid == account_pool.DEFAULT_ACCOUNT_ID:
         _reset_colab_caches()
@@ -6267,52 +6577,344 @@ def setup_colab_finish(flow_id, raw_code):
     }
 
 
-def setup_colab_logout(account_id="default"):
-    """退出并清除指定 Colab 账号的本地 OAuth 凭据（绝不影响其他账号）。"""
-    aid, ok_id = account_pool.parse_account_id(account_id)
-    if not ok_id:
-        return {"ok": False, "msg": "无效的账号标识"}
-    acct = account_pool.get_account(PRIVATE_DIR, aid)
-    if not acct:
-        return {"ok": False, "msg": f"未找到账号：{aid}"}
-    cleared = False
+def _parse_bool_param(data, key, default):
+    """严格解析请求体布尔参数：缺省或 null 返回 default；仅接受 bool / 0|1 / 合法布尔字符串，拒绝类型混淆。"""
+    if not isinstance(data, dict) or key not in data or data[key] is None:
+        return bool(default), True
+    val = data[key]
+    if isinstance(val, bool):
+        return val, True
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val), True
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True, True
+        if low in ("false", "0", "no", "off"):
+            return False, True
+    return bool(default), False
+
+
+def _parse_optional_account_id(data):
+    """严格解析可选 account_id：缺省/null/空串兼容回退 default；非字符串（如 0/false/[]）直接拒绝。"""
+    if not isinstance(data, dict) or "account_id" not in data or data["account_id"] is None:
+        return account_pool.DEFAULT_ACCOUNT_ID, True
+    raw = data["account_id"]
+    if not isinstance(raw, str):
+        return "", False
+    if raw.strip() == "":
+        return account_pool.DEFAULT_ACCOUNT_ID, True
+    return account_pool.parse_account_id(raw)
+
+
+def _running_slots_for_account(aid):
+    """返回当前正使用指定 Colab 账号的运行中独立槽位编号列表。"""
+    sids = []
+    for sid in sorted(list_active_slot_workers().keys()):
+        if _get_running_slot_account_id(sid) == aid:
+            sids.append(sid)
+    return sids
+
+
+def _active_keepalive_sessions_for_account(aid):
+    """扫描 PRIVATE_DIR/keepalive-*.pid，返回归属指定账号且进程仍存活的独立保活会话名列表。"""
+    active = []
+    try:
+        candidates = list(PRIVATE_DIR.glob("keepalive-*.pid"))
+    except OSError:
+        return active
+    prefix_extra = f"keepalive-{aid}--"
+    for p in candidates:
+        name = p.name
+        if aid == account_pool.DEFAULT_ACCOUNT_ID:
+            if "--" in name:
+                continue
+            sess_label = name[len("keepalive-"):-len(".pid")]
+        else:
+            if not name.startswith(prefix_extra):
+                continue
+            sess_label = name[len(prefix_extra):-len(".pid")]
+        try:
+            pid = int(p.read_text(encoding="utf-8", errors="ignore").strip())
+            if _is_pid_alive(pid):
+                active.append(sess_label or name)
+        except (OSError, ValueError):
+            continue
+    return active
+
+
+def _get_account_running_blockers(aid):
+    """统一检测指定 Colab 账号的活跃运行占用（含独立槽位、传统调度、宿主机窗口、全局停机与独立保活进程）。"""
+    stopping = bool(is_stopping())
+    running_sids = _running_slots_for_account(aid)
+    reasons = [f"机器 #{s}" for s in running_sids]
     if aid == account_pool.DEFAULT_ACCOUNT_ID:
         try:
-            import keyring as _kr
-            from colab_cli import auth as cli_auth
-            from colab_cli.common import state as cli_state
+            legacy_pid, _ = get_running_process()
+            if legacy_pid:
+                reasons.append("调度窗口")
+        except Exception:
+            pass
+        try:
+            ext = get_external_runtime()
+            if isinstance(ext, dict) and ext.get("available") and ext.get("active"):
+                reasons.append("宿主机调度窗口")
+        except Exception:
+            pass
+    ka_sessions = _active_keepalive_sessions_for_account(aid)
+    if ka_sessions:
+        reasons.append(f"独立保活({', '.join(ka_sessions[:2])})")
+    return {
+        "stopping": stopping,
+        "running_slot_ids": running_sids,
+        "reasons": reasons,
+    }
 
+
+def _cancel_colab_oauth_flows_for_account(aid):
+    """取消目标账号全部进行中的 OAuth 授权会话，返回取消数量。"""
+    removed = 0
+    with _OAUTH_FLOWS_LOCK:
+        stale_keys = [k for k, v in _COLAB_OAUTH_FLOWS.items() if (v or {}).get("account_id") == aid]
+        for k in stale_keys:
+            _COLAB_OAUTH_FLOWS.pop(k, None)
+            removed += 1
+    return removed
+
+
+def setup_colab_logout(account_id="default", clear_project_cache=True, force=False):
+    """清除指定 Colab 账号的本地登录态与缓存（全运行态防护 + 锁内复核 + 异常透出，绝不影响其他账号）。"""
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return {"ok": False, "status": 400, "msg": "无效的账号标识"}
+
+    with SLOT_OP_LOCK:
+        acct = account_pool.get_account(PRIVATE_DIR, aid)
+        if not acct:
+            return {"ok": False, "status": 400, "msg": f"未找到账号：{aid}"}
+
+        blockers = _get_account_running_blockers(aid)
+        if blockers["stopping"]:
+            return {
+                "ok": False,
+                "status": 409,
+                "code": "system_stopping",
+                "account_id": aid,
+                "msg": "控制台正在执行全局停止并释放云端 GPU，为防云端实例失联扣费，停止完成前禁止清除任何账号凭据",
+            }
+        if blockers["reasons"] and not force:
+            reasons_txt = "、".join(blockers["reasons"])
+            return {
+                "ok": False,
+                "status": 409,
+                "code": "account_running",
+                "account_id": aid,
+                "running_slot_ids": blockers["running_slot_ids"],
+                "msg": f"账号「{acct['label']}」正被运行中的 {reasons_txt} 使用，请先停止后再清除或勾选强制清除本地凭据",
+            }
+
+        cleared = False
+        cleared_items = []
+        errors = []
+        _disarm_account_keepalive_auto_reapply(aid)
+        canceled_flows = _cancel_colab_oauth_flows_for_account(aid)
+        if canceled_flows:
+            cleared_items.append("进行中的 OAuth 授权流")
+
+        if aid == account_pool.DEFAULT_ACCOUNT_ID:
             with _COLAB_CLI_LOCK:
-                svc = getattr(cli_auth, "KEYRING_SERVICE_NAME", "google-colab-cli")
-                usr = getattr(cli_auth, "KEYRING_USERNAME", "oauth_token")
+                svc, usr = "google-colab-cli", "oauth_token"
+                legacy_path = os.path.expanduser("~/.config/colab-cli/token.json")
                 try:
-                    _kr.delete_password(svc, usr)
-                    cleared = True
-                except Exception:
+                    from colab_cli import auth as cli_auth
+                    from colab_cli.common import state as cli_state
+                    svc = getattr(cli_auth, "KEYRING_SERVICE_NAME", svc)
+                    usr = getattr(cli_auth, "KEYRING_USERNAME", usr)
+                    legacy_path = getattr(cli_auth, "LEGACY_TOKEN_PATH", "") or legacy_path
+                    cli_state._client = None
+                except ImportError:
                     pass
-                legacy_path = getattr(cli_auth, "LEGACY_TOKEN_PATH", "")
+                except Exception as exc:
+                    errors.append(f"重置 colab_cli 状态失败：{type(exc).__name__}")
+
+                kr_backend_err = ""
+                try:
+                    import keyring as _kr
+                    from keyring.errors import PasswordDeleteError
+                    try:
+                        _kr.delete_password(svc, usr)
+                        cleared = True
+                        cleared_items.append("keyring OAuth 令牌")
+                    except PasswordDeleteError:
+                        pass
+                    except Exception as exc:
+                        kr_backend_err = f"清除系统 keyring 失败：{type(exc).__name__}"
+                except ImportError:
+                    pass
+
+                plain_cleared = False
+                for kr_plain in account_pool._default_plaintext_keyring_paths():
+                    if kr_plain.is_file():
+                        stripped, strip_err = account_pool._strip_plaintext_keyring_token(kr_plain)
+                        if stripped:
+                            cleared = True
+                            plain_cleared = True
+                            if "keyring OAuth 令牌" not in cleared_items:
+                                cleared_items.append("keyring OAuth 令牌")
+                        elif strip_err:
+                            errors.append(strip_err)
+
+                if kr_backend_err and not (plain_cleared and not account_pool.has_account_token(PRIVATE_DIR, aid)):
+                    errors.append(kr_backend_err)
+
                 if legacy_path and os.path.exists(legacy_path):
                     try:
                         os.unlink(legacy_path)
                         cleared = True
-                    except OSError:
+                        if "keyring OAuth 令牌" not in cleared_items:
+                            cleared_items.append("token.json 令牌")
+                    except FileNotFoundError:
                         pass
-                cli_state._client = None
-        except Exception:
-            pass
-        _reset_colab_caches()
-    else:
-        cleared = account_pool.clear_account_oauth_token(PRIVATE_DIR, aid)
-        _invalidate_account_probe_cache(aid)
-    account_pool.update_account(PRIVATE_DIR, aid, email="")
-    _append_window_log(f"已通过网页配置中心清除 Colab 账号「{acct['label']}」授权")
+                    except OSError as exc:
+                        errors.append(f"删除 token.json 失败：{exc.strerror or type(exc).__name__}")
+            _reset_colab_caches()
+            if account_pool.has_account_token(PRIVATE_DIR, aid):
+                errors.append("默认主账号本地凭据仍残留，未能彻底清除")
+        else:
+            tok_cleared, tok_err = account_pool.clear_account_oauth_token_detailed(PRIVATE_DIR, aid)
+            if tok_cleared:
+                cleared = True
+                cleared_items.append("keyring OAuth 令牌")
+            if tok_err:
+                errors.append(tok_err)
+            _invalidate_account_probe_cache(aid)
+
+        cache_cleared, cache_errs = account_pool.clear_account_local_caches(
+            PRIVATE_DIR, aid, clear_project_cache=bool(clear_project_cache)
+        )
+        cleared_items.extend(cache_cleared)
+        errors.extend(cache_errs)
+
+        had_email = bool((acct.get("email") or "").strip())
+        ok_u, msg_u, _ = account_pool.update_account(PRIVATE_DIR, aid, email="")
+        if ok_u:
+            if had_email:
+                cleared_items.append("账号邮箱记录")
+        else:
+            errors.append(msg_u or "清空账号邮箱记录失败")
+
+    if errors:
+        err_desc = "；".join(errors)
+        _append_window_log(f"清除 Colab 账号「{acct['label']}」本地登录态失败：{err_desc}")
+        return {
+            "ok": False,
+            "status": 500,
+            "account_id": aid,
+            "cleared": bool(cleared or cleared_items),
+            "cleared_items": cleared_items,
+            "errors": errors,
+            "msg": f"清除账号「{acct['label']}」部分或全部失败：{err_desc}",
+            "accounts": get_accounts_overview(load_config()),
+        }
+
+    items_desc = f"（已清除：{'、'.join(cleared_items)}）" if cleared_items else ""
+    _append_window_log(f"已通过网页配置中心清除 Colab 账号「{acct['label']}」本地登录态{items_desc}")
     return {
         "ok": True,
         "account_id": aid,
-        "cleared": cleared,
-        "msg": f"已退出账号「{acct['label']}」登录并清除本地凭据",
+        "cleared": bool(cleared or cleared_items),
+        "cleared_items": cleared_items,
+        "msg": f"已清除账号「{acct['label']}」本地登录态与缓存{items_desc}",
         "accounts": get_accounts_overview(load_config()),
     }
+
+
+def setup_colab_logout_all(skip_running=True, clear_project_cache=True, remove_empty_extra=False):
+    """批量清除多账号池内所有 Colab 账号的本地登录态，默认自动保护正在运行机器的账号，不吞失败。"""
+    if is_stopping():
+        return {
+            "ok": False,
+            "status": 409,
+            "code": "system_stopping",
+            "msg": "控制台正在执行全局停止释放流程，请等待停止完成后再清空账号登录态",
+            "accounts": get_accounts_overview(load_config()),
+        }
+    accounts = account_pool.list_accounts(PRIVATE_DIR)
+    cleared_accounts = []
+    skipped_running = []
+    failed_accounts = []
+    removed_accounts = []
+    remove_failed_accounts = []
+
+    for acct in accounts:
+        aid = acct["id"]
+        res = setup_colab_logout(
+            account_id=aid,
+            clear_project_cache=bool(clear_project_cache),
+            force=not bool(skip_running),
+        )
+        if res.get("ok"):
+            cleared_accounts.append({"id": aid, "label": acct["label"], "cleared_items": res.get("cleared_items") or []})
+        elif res.get("code") == "account_running":
+            skipped_running.append({
+                "id": aid,
+                "label": acct["label"],
+                "running_slot_ids": res.get("running_slot_ids") or [],
+            })
+        elif res.get("code") == "system_stopping":
+            return {
+                "ok": False,
+                "status": 409,
+                "code": "system_stopping",
+                "cleared_accounts": cleared_accounts,
+                "skipped_running_accounts": skipped_running,
+                "failed_accounts": failed_accounts,
+                "removed_accounts": removed_accounts,
+                "remove_failed_accounts": remove_failed_accounts,
+                "msg": res.get("msg") or "控制台正在执行全局停止释放流程，已中止批量清除",
+                "accounts": get_accounts_overview(load_config()),
+            }
+        else:
+            failed_accounts.append({"id": aid, "label": acct["label"], "msg": res.get("msg") or "清除失败"})
+
+    if remove_empty_extra:
+        blocked_ids = {s["id"] for s in skipped_running} | {f["id"] for f in failed_accounts}
+        for acct in accounts:
+            aid = acct["id"]
+            if aid == account_pool.DEFAULT_ACCOUNT_ID or aid in blocked_ids:
+                continue
+            del_res = delete_colab_account_safe(aid, abort_if_bound=True)
+            if del_res.get("ok"):
+                removed_accounts.append({"id": aid, "label": acct["label"]})
+            elif del_res.get("code") not in ("account_bound", "account_running"):
+                remove_failed_accounts.append({"id": aid, "label": acct["label"], "msg": del_res.get("msg") or "删除失败"})
+
+    parts = [f"已清除 {len(cleared_accounts)} 个账号本地登录态"]
+    if skipped_running:
+        skip_names = "、".join(s["label"] for s in skipped_running)
+        parts.append(f"已自动跳过运行中账号：{skip_names}")
+    if removed_accounts:
+        parts.append(f"已移除 {len(removed_accounts)} 个空闲子账号槽位")
+    if failed_accounts:
+        parts.append(f"{len(failed_accounts)} 个账号清除失败")
+    if remove_failed_accounts:
+        parts.append(f"{len(remove_failed_accounts)} 个子槽位移除失败")
+    msg = "；".join(parts)
+    has_failure = bool(failed_accounts or remove_failed_accounts)
+    _append_window_log(f"批量清理 Colab 账号池：{msg}")
+    res_obj = {
+        "ok": not has_failure,
+        "cleared_accounts": cleared_accounts,
+        "skipped_running_accounts": skipped_running,
+        "failed_accounts": failed_accounts,
+        "removed_accounts": removed_accounts,
+        "remove_failed_accounts": remove_failed_accounts,
+        "msg": msg,
+        "accounts": get_accounts_overview(load_config()),
+    }
+    if has_failure:
+        res_obj["status"] = 500
+    return res_obj
 
 
 _RCLONE_SAFE_DRIVE_KEYS = ("scope", "client_id", "client_secret", "team_drive", "root_folder_id")
@@ -6383,9 +6985,10 @@ def _persist_drive_dir_in_config(drive_dir_raw):
     clean_dir = model_catalog.sanitize_drive_models_dir(drive_dir_raw)
     if str(drive_dir_raw).strip() and not clean_dir:
         raise ValueError("云盘目录名无效（仅支持单层目录名，禁止包含 / \\ .. 或换行）")
-    cfg = load_config()
-    cfg["driveModelsDir"] = clean_dir
-    save_config(cfg)
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        cfg["driveModelsDir"] = clean_dir
+        save_config(cfg)
     return clean_dir or model_catalog._drive_models_dir(PRIVATE_DIR)
 
 
@@ -6612,17 +7215,18 @@ def setup_drive_oauth_exchange(state_id, raw_code):
         client_id=entry["client_id"],
         client_secret=entry["client_secret"],
     )
-    _cancel_active_drive_quick_session()
     with _DRIVE_CRED_WRITE_LOCK:
+        with _OAUTH_FLOWS_LOCK:
+            if sid not in _DRIVE_OAUTH_FLOWS:
+                return {"ok": False, "msg": "Drive 授权会话已被清除或取消，请重新发起授权"}
+            _DRIVE_OAUTH_FLOWS[sid]["done"] = True
+            _DRIVE_OAUTH_FLOWS.pop(sid, None)
+        _cancel_active_drive_quick_session()
         _write_private_file_0600(PRIVATE_DIR / "credentials" / "rclone.conf", conf_text)
         try:
             model_catalog._drive_snapshot_file(PRIVATE_DIR).unlink(missing_ok=True)
         except OSError:
             pass
-    with _OAUTH_FLOWS_LOCK:
-        if sid in _DRIVE_OAUTH_FLOWS:
-            _DRIVE_OAUTH_FLOWS[sid]["done"] = True
-            _DRIVE_OAUTH_FLOWS.pop(sid, None)
 
     _reset_drive_cache_state()
     scan = model_catalog.scan_drive_files(PRIVATE_DIR, force=True)
@@ -7056,20 +7660,108 @@ def setup_drive_quick_finish(session_id, raw_input):
         }
 
 
-def setup_drive_clear():
-    """解绑 Google Drive：移除本地 rclone.conf 与磁盘快照，恢复干净未连接态（与后台写盘互斥）。"""
+def setup_drive_clear(disable_auto_cache=True, reset_drive_dir=False):
+    """清除 Google Drive 授权与本地缓存：全互斥防竞态、异常显式透出、落盘成功后再记计数。"""
+    cleared_items = []
+    errors = []
+    disabled_auto_cache_count = 0
+    reset_dir_done = False
+
     with _DRIVE_CRED_WRITE_LOCK:
-        _cancel_active_drive_quick_session()
+        # 删文件前先递增缓存代际，封堵在途后台扫描线程写回旧 drive-index-cache.json 的极窄窗口
+        _reset_drive_cache_state()
+        if _cancel_active_drive_quick_session():
+            cleared_items.append("进行中的 Drive 一键授权流")
+        with _OAUTH_FLOWS_LOCK:
+            if _DRIVE_OAUTH_FLOWS:
+                _DRIVE_OAUTH_FLOWS.clear()
+                cleared_items.append("进行中的 Drive OAuth 授权流")
         conf_path = PRIVATE_DIR / "credentials" / "rclone.conf"
         snap_path = model_catalog._drive_snapshot_file(PRIVATE_DIR)
-        for p in (conf_path, snap_path):
+        if conf_path.is_file():
             try:
-                p.unlink(missing_ok=True)
-            except OSError:
+                conf_path.unlink()
+                cleared_items.append("credentials/rclone.conf")
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                errors.append(f"删除 rclone.conf 失败：{exc.strerror or type(exc).__name__}")
+        if snap_path.is_file():
+            try:
+                snap_path.unlink()
+                cleared_items.append("drive-index-cache.json")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                errors.append(f"删除 drive-index-cache.json 失败：{exc.strerror or type(exc).__name__}")
+
+        if disable_auto_cache or reset_drive_dir:
+            with _CONFIG_LOCK:
+                try:
+                    cur_cfg = load_config()
+                    changed = False
+                    pending_disabled = 0
+                    pending_reset_old_dir = ""
+                    if disable_auto_cache:
+                        if cur_cfg.get("autoCacheDrive"):
+                            cur_cfg["autoCacheDrive"] = False
+                            pending_disabled += 1
+                            changed = True
+                        machines = cur_cfg.get("machines")
+                        if isinstance(machines, list):
+                            for m in machines:
+                                if isinstance(m, dict) and m.get("autoCacheDrive"):
+                                    m["autoCacheDrive"] = False
+                                    pending_disabled += 1
+                                    changed = True
+                    if reset_drive_dir:
+                        old_dir = model_catalog.sanitize_drive_models_dir(cur_cfg.get("driveModelsDir"))
+                        if old_dir and old_dir != "LLM_Models":
+                            cur_cfg.pop("driveModelsDir", None)
+                            pending_reset_old_dir = old_dir
+                            changed = True
+                        elif "driveModelsDir" in cur_cfg:
+                            cur_cfg.pop("driveModelsDir", None)
+                            changed = True
+                    if changed:
+                        save_config(cur_cfg)
+                    disabled_auto_cache_count = pending_disabled
+                    if pending_reset_old_dir:
+                        reset_dir_done = True
+                        cleared_items.append(f"自定义目录({pending_reset_old_dir}→LLM_Models)")
+                except Exception as exc:
+                    errors.append(f"更新配置失败：{type(exc).__name__}")
+
     _reset_drive_cache_state()
-    _append_window_log("已通过网页配置中心解绑 Google Drive 云盘配置")
-    return {"ok": True, "msg": "已解绑 Google Drive 云盘配置并清空本地缓存"}
+    if errors:
+        err_desc = "；".join(errors)
+        _append_window_log(f"清除 Google Drive 状态失败：{err_desc}")
+        return {
+            "ok": False,
+            "status": 500,
+            "cleared_items": cleared_items,
+            "errors": errors,
+            "disabled_auto_cache_count": disabled_auto_cache_count,
+            "reset_drive_dir": reset_dir_done,
+            "config": load_config(),
+            "msg": f"清除 Google Drive 状态部分或全部失败：{err_desc}",
+        }
+
+    parts = ["已清除 Google Drive 授权与本地缓存"]
+    if disabled_auto_cache_count:
+        parts.append("并已同步关闭自动回传云盘开关")
+    if reset_dir_done:
+        parts.append("目录名已恢复为 LLM_Models")
+    msg = "，".join(parts)
+    _append_window_log(f"已通过网页配置中心清除 Google Drive 状态：{msg}")
+    return {
+        "ok": True,
+        "cleared_items": cleared_items,
+        "disabled_auto_cache_count": disabled_auto_cache_count,
+        "reset_drive_dir": reset_dir_done,
+        "config": load_config(),
+        "msg": msg,
+    }
 
 
 def setup_vps_save(data, request_host="", request_proto=""):
@@ -7878,7 +8570,11 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if url.path == "/api/setup/colab/start":
-            res = setup_colab_start(account_id=data.get("account_id") or "default")
+            aid_val, ok_aid = _parse_optional_account_id(data)
+            if not ok_aid:
+                self.send_json({"ok": False, "msg": "无效的账号标识（account_id 必须为合法字符串）"}, status=400)
+                return
+            res = setup_colab_start(account_id=aid_val)
             self.send_json(res, status=200 if res.get("ok") else 400)
             return
 
@@ -7888,8 +8584,38 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if url.path == "/api/setup/colab/logout":
-            res = setup_colab_logout(account_id=data.get("account_id") or "default")
-            self.send_json(res)
+            aid_val, ok_aid = _parse_optional_account_id(data)
+            if not ok_aid:
+                self.send_json({"ok": False, "msg": "无效的账号标识（account_id 必须为合法字符串）"}, status=400)
+                return
+            clear_proj, ok_b1 = _parse_bool_param(data, "clear_project_cache", True)
+            force_flag, ok_b2 = _parse_bool_param(data, "force", False)
+            if not (ok_b1 and ok_b2):
+                self.send_json({"ok": False, "msg": "参数类型错误：clear_project_cache 与 force 必须为布尔值"}, status=400)
+                return
+            res = setup_colab_logout(
+                account_id=aid_val,
+                clear_project_cache=clear_proj,
+                force=force_flag,
+            )
+            status_code = int(res.pop("status", 0) or (200 if res.get("ok") else 400))
+            self.send_json(res, status=status_code)
+            return
+
+        if url.path == "/api/setup/colab/logout-all":
+            skip_run, ok_b1 = _parse_bool_param(data, "skip_running", True)
+            clear_proj, ok_b2 = _parse_bool_param(data, "clear_project_cache", True)
+            remove_extra, ok_b3 = _parse_bool_param(data, "remove_empty_extra", False)
+            if not (ok_b1 and ok_b2 and ok_b3):
+                self.send_json({"ok": False, "msg": "参数类型错误：布尔参数不合法"}, status=400)
+                return
+            res = setup_colab_logout_all(
+                skip_running=skip_run,
+                clear_project_cache=clear_proj,
+                remove_empty_extra=remove_extra,
+            )
+            status_code = int(res.pop("status", 0) or (200 if res.get("ok") else 400))
+            self.send_json(res, status=status_code)
             return
 
         if url.path == "/api/accounts/add":
@@ -7948,8 +8674,17 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if url.path == "/api/setup/drive/clear":
-            res = setup_drive_clear()
-            self.send_json(res)
+            disable_ac, ok_b1 = _parse_bool_param(data, "disable_auto_cache", True)
+            reset_dir, ok_b2 = _parse_bool_param(data, "reset_drive_dir", False)
+            if not (ok_b1 and ok_b2):
+                self.send_json({"ok": False, "msg": "参数类型错误：disable_auto_cache 与 reset_drive_dir 必须为布尔值"}, status=400)
+                return
+            res = setup_drive_clear(
+                disable_auto_cache=disable_ac,
+                reset_drive_dir=reset_dir,
+            )
+            status_code = int(res.pop("status", 0) or (200 if res.get("ok") else 500))
+            self.send_json(res, status=status_code)
             return
 
         if url.path == "/api/setup/vps/save":
@@ -8333,6 +9068,8 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         "msg": "停止和释放流程正在执行，无需重复点击",
                     })
                     return
+                # 无论当前是独立保活、独立槽位还是传统调度，人工点击全局停止必须立即撤防所有独立保活自动续抢
+                _disarm_all_keepalive_auto_reapply()
                 session_info = get_cloud_sessions(force=pid is None)
                 status_line = read_status_line()
                 has_machine = session_info["known"] and bool(session_info["items"])

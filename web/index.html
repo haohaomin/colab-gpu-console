@@ -1810,7 +1810,7 @@ body.log-expanded .terminal-body {
   .wizard-step-num { width: 20px; height: 20px; font-size: 11px; }
   .wizard-step-label { font-size: 11.5px; }
   .wizard-step-sub { display: none; }
-  .wizard-intro-grid, .drive-method-grid, .wizard-summary-grid { grid-template-columns: 1fr; }
+  .wizard-intro-grid, .drive-method-grid, .wizard-summary-grid { grid-template-columns: minmax(0, 1fr); }
 }
 .gpu-tile.awaiting { opacity: 0.78; border-style: dashed; }
 
@@ -2363,10 +2363,12 @@ body.island-mounted .toast { bottom: 76px; }
 }
 .cluster-slots-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 8px;
 }
 .cluster-slot-card {
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--border);
   border-left: 3.5px solid var(--muted);
   border-radius: 10px;
@@ -2396,48 +2398,13 @@ body.island-mounted .toast { bottom: 76px; }
   color: var(--muted);
   line-height: 1.4;
 }
-.target-count-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  margin-bottom: 10px;
-  font-size: 12px;
-}
-.target-count-seg {
-  display: inline-flex;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 2px;
-  gap: 2px;
-}
-.target-count-btn {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  padding: 3px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.target-count-btn.active {
-  background: var(--accent);
-  color: #fff;
-}
 
 /* 响应式断点（宽屏 / 中屏 / 窄屏均零横向溢出） */
 @media (max-width: 1020px) {
   .env-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 960px) {
-  .workbench-grid { grid-template-columns: 1fr; }
+  .workbench-grid { grid-template-columns: minmax(0, 1fr); }
   body.log-expanded #stepGpuPanel .gpu-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hero-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rail-step { border-bottom: 1px solid var(--border); }
@@ -2448,8 +2415,8 @@ body.island-mounted .toast { bottom: 76px; }
   main.container { padding: 12px 12px 24px; }
   header.topbar { padding: 10px 12px; }
   .env-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .gpu-grid, .facts-grid, .time-row { grid-template-columns: 1fr; }
-  body.log-expanded #stepGpuPanel .gpu-grid { grid-template-columns: 1fr; }
+  .gpu-grid, .facts-grid, .time-row { grid-template-columns: minmax(0, 1fr); }
+  body.log-expanded #stepGpuPanel .gpu-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 520px) {
   .orb-backdrop { bottom: 10px; padding: 0 8px; }
@@ -2651,10 +2618,14 @@ main.container > .fleet-card { order: 1; scroll-margin-top: 420px; }
 }
 .fleet-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 .fleet-slot-card {
+  min-width: 0;
+  max-width: 100%;
   border: 1.5px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
@@ -2699,6 +2670,8 @@ main.container > .fleet-card { order: 1; scroll-margin-top: 420px; }
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 .fleet-slot-title {
   font-size: 13px;
@@ -2707,11 +2680,14 @@ main.container > .fleet-card { order: 1; scroll-margin-top: 420px; }
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .fleet-slot-model {
   font-size: 12.5px;
   font-weight: 650;
   color: var(--fg);
+  min-width: 0;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2725,6 +2701,7 @@ main.container > .fleet-card { order: 1; scroll-margin-top: 420px; }
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .fleet-slot-foot {
   display: flex;
@@ -2735,6 +2712,25 @@ main.container > .fleet-card { order: 1; scroll-margin-top: 420px; }
   border-top: 1px dashed var(--border);
   font-size: 11.5px;
   color: var(--muted);
+  min-width: 0;
+  max-width: 100%;
+}
+.fleet-slot-foot > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fleet-add-tile {
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+.fleet-add-tile .sub {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .fleet-ka-toggle {
   display: inline-flex;
@@ -2852,6 +2848,7 @@ main.container > .log-card { order: 4; scroll-margin-top: 76px; }
   top: calc(100% + 6px);
   right: 0;
   min-width: 228px;
+  max-width: calc(100vw - 20px);
   padding: 8px;
   border-radius: var(--radius-md);
   background: var(--surface);
@@ -3140,27 +3137,62 @@ body.config-drawer-open {
 }
 
 /* ===== 手机端全面适配（<= 768px，重点打磨 375px / 390px，彻底消除嵌套 @media 兼容性问题） ===== */
+.acct-pool-head-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 7px;
+}
+.acct-pool-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 .acct-pool-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 10px;
+  padding: 9px 10px;
   border: 1px solid var(--border);
+  border-left: 3.5px solid var(--border-strong);
   border-radius: 10px;
   background: var(--surface-subtle);
 }
+.acct-pool-row.is-ok { border-left-color: var(--ok); }
+.acct-pool-row.is-err { border-left-color: var(--danger); }
+.acct-pool-row.is-idle { border-left-color: var(--dim); }
 .acct-pool-row.is-selected {
   border-color: var(--accent);
+  border-left-color: var(--accent);
   background: var(--accent-bg);
 }
 .acct-pool-info {
   display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.acct-pool-info-top {
+  display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  min-width: 0;
+}
+.acct-pool-local-meta {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
 }
 .acct-pool-actions {
   display: flex;
@@ -3169,16 +3201,210 @@ body.config-drawer-open {
   flex-wrap: wrap;
 }
 .acct-pool-actions .btn {
-  min-height: 24px;
-  padding: 2px 8px;
+  min-height: 26px;
+  padding: 2px 9px;
 }
 .acct-logout-btn {
+  background: var(--danger-bg);
   color: var(--danger-text);
   border-color: var(--danger-border);
 }
+.acct-logout-btn:hover:not(:disabled) {
+  background: var(--danger);
+  color: #fff;
+}
+[data-theme="dark"] .acct-logout-btn:hover:not(:disabled) {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #fff;
+}
+.drive-state-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--surface-subtle);
+}
+.drive-state-card.is-ok {
+  border-color: var(--ok-border);
+  border-left-color: var(--ok);
+  background: var(--ok-bg);
+}
+.drive-state-card.is-err {
+  border-color: var(--danger-border);
+  border-left-color: var(--danger);
+  background: var(--danger-bg);
+}
+.drive-state-card.is-warn {
+  border-color: var(--warn-border);
+  border-left-color: var(--warn);
+  background: var(--warn-bg);
+}
+.drive-state-card .acct-logout-btn {
+  background: var(--surface);
+}
+.drive-state-main {
+  min-width: 0;
+  flex: 1 1 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.drive-state-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.drive-state-title {
+  font-size: 13px;
+  font-weight: 750;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.drive-state-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.drive-state-tags {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.drive-state-tags .pill,
+.cred-impact-tags .pill {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.drive-state-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+#stopConfirmModal .modal-dialog {
+  max-width: 460px;
+}
+#settingsModal .modal-dialog {
+  max-width: 680px;
+}
+#setupModal .modal-dialog {
+  max-width: 720px;
+}
+#updateModal .modal-dialog {
+  max-width: 580px;
+}
+#credClearConfirmModal {
+  z-index: 92;
+}
+#credClearConfirmModal .modal-dialog {
+  max-width: 520px;
+}
+.setup-step-box,
+.setup-step-title,
+.setup-step-desc,
+.wizard-summary-item,
+.wizard-summary-v,
+.wizard-check-body,
+.setup-callback-row,
+.modal-body .result-box,
+.modal-body .tab-pane,
+.inst-title-row,
+.inst-meta {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+#credClearConfirmModal #btnCredClearExecute {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+  font-weight: 600;
+}
+#credClearConfirmModal #btnCredClearExecute:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+#credClearConfirmModal #btnCredClearExecute:disabled {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+  opacity: 0.55;
+}
+#credClearTitle,
+#credClearSub {
+  overflow-wrap: anywhere;
+}
+.cred-clear-head-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cred-clear-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.cred-impact-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cred-impact-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cred-opt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.cred-opt-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.cred-opt-row input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
 .setup-grid-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -3283,7 +3509,7 @@ body.config-drawer-open {
     display: none !important;
   }
   .hero-rail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .hero-rail .rail-step {
     border-right: none;
@@ -3380,8 +3606,14 @@ body.config-drawer-open {
 
   /* 多机任务编排：去重头部添加按钮，优化操作区与选中框 */
   .fleet-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 10px;
+  }
+  .fleet-card,
+  .instances-card,
+  .log-card {
+    min-width: 0;
+    max-width: 100%;
   }
   .fleet-head-actions {
     width: 100%;
@@ -3655,31 +3887,8 @@ body.config-drawer-open {
     gap: 6px;
     line-height: 1.4;
   }
-  .config-drawer-body .target-count-bar {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-    padding: 8px 9px;
-    margin-bottom: 6px;
-  }
-  .config-drawer-body .target-count-bar > div:first-child {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11.5px;
-  }
-  .config-drawer-body .target-count-seg {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    width: 100%;
-  }
-  .config-drawer-body .target-count-btn {
-    padding: 5px 4px;
-    text-align: center;
-  }
   .config-drawer-body .gpu-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
   .config-drawer-foot {
@@ -3697,7 +3906,7 @@ body.config-drawer-open {
   .config-drawer-actions {
     width: 100%;
     display: grid;
-    grid-template-columns: 1fr 1.45fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
     gap: 8px;
   }
   .config-drawer-actions .btn {
@@ -3712,7 +3921,14 @@ body.config-drawer-open {
     padding: 0;
     align-items: flex-end;
   }
-  .modal-dialog, .modal-dialog.wide {
+  .modal-backdrop .modal-dialog,
+  .modal-dialog,
+  .modal-dialog.wide,
+  #stopConfirmModal .modal-dialog,
+  #settingsModal .modal-dialog,
+  #setupModal .modal-dialog,
+  #updateModal .modal-dialog,
+  #credClearConfirmModal .modal-dialog {
     max-width: 100%;
     width: 100%;
     max-height: 90dvh;
@@ -3721,6 +3937,25 @@ body.config-drawer-open {
     border-right: none;
     border-bottom: none;
     padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  #setupVpsModeSeg {
+    width: 100%;
+    align-self: stretch !important;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #setupVpsModeSeg .seg-btn {
+    white-space: normal;
+    text-align: center;
+    justify-content: center;
+    line-height: 1.3;
+    padding: 6px 6px;
+    font-size: 11.5px;
+  }
+  .setup-step-box .form-control,
+  .field-row .form-control {
+    min-width: 0;
+    max-width: 100%;
   }
   .modal-header {
     padding: 12px 14px;
@@ -3750,6 +3985,17 @@ body.config-drawer-open {
     font-size: 11.5px;
     line-height: 1.4;
   }
+  .acct-pool-head-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .acct-pool-head-actions .btn {
+    width: 100%;
+    min-height: 34px;
+    font-size: 12px;
+  }
   .acct-pool-row {
     flex-direction: column;
     align-items: stretch;
@@ -3758,7 +4004,7 @@ body.config-drawer-open {
   }
   .acct-pool-info {
     width: 100%;
-    justify-content: space-between;
+    flex: 0 0 auto;
   }
   .acct-pool-actions {
     width: 100%;
@@ -3767,9 +4013,34 @@ body.config-drawer-open {
   }
   .acct-pool-actions .btn {
     flex: 1 1 auto;
-    min-height: 32px;
+    min-height: 34px;
     font-size: 12px;
     padding: 3px 8px;
+  }
+  .drive-state-card {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px 11px;
+    gap: 8px;
+  }
+  .drive-state-main {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+  .drive-state-actions {
+    width: 100%;
+  }
+  .drive-state-actions .btn {
+    flex: 1;
+    min-height: 34px;
+  }
+  #credClearConfirmModal .modal-footer {
+    display: flex;
+    gap: 8px;
+  }
+  #credClearConfirmModal .modal-footer .btn {
+    flex: 1;
+    min-height: 40px;
   }
   .setup-bound-card {
     padding: 9px 11px;
@@ -3794,7 +4065,7 @@ body.config-drawer-open {
     min-height: 32px;
   }
   .setup-grid-2 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .wizard-footer {
     gap: 6px;
@@ -4109,7 +4380,7 @@ body.config-drawer-open {
   background: var(--surface-subtle);
 }
 @media (max-width: 540px) {
-  .update-meta-grid { grid-template-columns: 1fr; }
+  .update-meta-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ===== 悬浮灵动岛自由拖动 + 自动展开倒计时 ===== */
@@ -4185,9 +4456,6 @@ body.config-drawer-open {
 .island-reset-pos:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
 
 /* ===== 设置弹窗功能分区优化 + CU 算力止损保护 ===== */
-#settingsModal .modal-dialog {
-  max-width: 680px;
-}
 #settingsModal .modal-tabs {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -4441,7 +4709,7 @@ body.config-drawer-open {
   }
   .settings-live-k { font-size: 10.5px; }
   .settings-live-v { font-size: 12.5px; }
-  .cu-inputs-grid, .stop-mode-cards, .settings-grid-2, .settings-grid-3 { grid-template-columns: 1fr; }
+  .cu-inputs-grid, .stop-mode-cards, .settings-grid-2, .settings-grid-3 { grid-template-columns: minmax(0, 1fr); }
   #settingsModal .modal-footer {
     display: flex;
     gap: 8px;
@@ -4468,7 +4736,7 @@ body.config-drawer-open {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.3.2</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版">🧪 本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -4951,19 +5219,6 @@ body.config-drawer-open {
         <div class="reuse-hint-bar" id="existingGpuReuseNote" style="display:none;"></div>
 
         <div class="panel-body">
-          <div class="target-count-bar" id="targetCountBar">
-            <div>
-              <strong style="color:var(--fg);">目标同时运行台数</strong>
-              <span id="targetMachinesHint" style="color:var(--muted); margin-left:6px;">单机模式 · 标准计费</span>
-            </div>
-            <div class="target-count-seg" id="targetMachinesSeg" role="group" aria-label="目标同时运行台数">
-              <button type="button" class="target-count-btn active" data-target-n="1">1 台</button>
-              <button type="button" class="target-count-btn" data-target-n="2">2 台</button>
-              <button type="button" class="target-count-btn" data-target-n="3">3 台</button>
-              <button type="button" class="target-count-btn" data-target-n="4">4 台</button>
-              <button type="button" class="target-count-btn" data-target-n="5">5 台</button>
-            </div>
-          </div>
           <div class="gpu-grid" id="gpuGrid"></div>
         </div>
 
@@ -5221,7 +5476,7 @@ body.config-drawer-open {
             </label>
             <div class="form-group" id="groupAutoStartTime" style="display:none;">
               <label class="form-label">每日自动开抢时刻（24 小时制）</label>
-              <div class="time-row" style="grid-template-columns: 1fr 1fr;">
+              <div class="time-row" style="grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);">
                 <select class="form-select" id="cfgAutoStartHour"></select>
                 <select class="form-select" id="cfgAutoStartMinute"></select>
               </div>
@@ -5490,7 +5745,7 @@ body.config-drawer-open {
 
   <!-- 弹窗 6：停止确认 -->
   <div class="modal-backdrop" id="stopConfirmModal" role="dialog" aria-modal="true" aria-labelledby="stopConfirmTitle">
-    <div class="modal-dialog" style="max-width:460px;">
+    <div class="modal-dialog">
       <div class="modal-header">
         <div class="modal-title" id="stopConfirmTitle" style="color:var(--danger-text);">确认停止调度并释放显卡？</div>
       </div>
@@ -5614,7 +5869,7 @@ body.config-drawer-open {
 
   <!-- 一站式向导配置中心（3 步引导：1. Colab 账号 → 2. Google Drive 云盘保姆级接入 → 3. 访问入口确认） -->
   <div class="modal-backdrop" id="setupModal" role="dialog" aria-modal="true" aria-labelledby="setupModalTitle">
-    <div class="modal-dialog wide" style="max-width:720px;">
+    <div class="modal-dialog wide">
       <div class="modal-header">
         <div>
           <div class="modal-title" id="setupModalTitle">初始化配置向导</div>
@@ -5653,12 +5908,15 @@ body.config-drawer-open {
         <!-- 向导第 1 步: Colab OAuth 网页直连（多账号池 · 硬限制 1 账号 1 机器，最多 5 个） -->
         <div class="tab-pane active" id="setupPaneColab">
           <div class="setup-step-box" id="setupColabAccountsSection" style="margin-bottom:10px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-              <div>
+            <div class="acct-pool-head-bar">
+              <div style="min-width:0;flex:1 1 240px;">
                 <div class="setup-step-title" style="margin:0;">Colab 账号池（1 账号 1 台机器 · 最多 5 个账号）</div>
-                <div class="setup-step-desc" style="margin:2px 0 0;">Google 个人版单号并发通常为 1 台；想同时开多台机器，在这里新增并登录多个 Google 账号，所有账号的 GPU 仍统一汇聚到同一个 /v1 网关入口。</div>
+                <div class="setup-step-desc" style="margin:2px 0 0;">每张账号卡片均支持一键彻底清除本地登录态与缓存（绝不销毁云端机器）；想同时开多台机器可新增多个 Google 账号。</div>
               </div>
-              <button type="button" class="btn btn-primary btn-sm" id="btnSetupAddAccount">＋ 新增 Colab 账号</button>
+              <div class="acct-pool-head-actions">
+                <button type="button" class="btn btn-sm acct-logout-btn" id="btnSetupClearAllColab" disabled title="批量清除全部空闲 Colab 账号的本地登录态与项目缓存">清空全部登录态</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSetupAddAccount">＋ 新增 Colab 账号</button>
+              </div>
             </div>
             <div id="setupColabAccountsList" style="display:flex;flex-direction:column;gap:6px;"></div>
           </div>
@@ -5668,10 +5926,10 @@ body.config-drawer-open {
               <div class="setup-bound-title" id="setupColabBoundTitle">✓ 第 1 步已完成：主账号已绑定</div>
               <span class="pill ok mono" id="setupColabBoundBalance">- CU</span>
             </div>
-            <div class="setup-bound-meta" id="setupColabBoundMeta">授权有效，点右下角「下一步」继续配置 Google Drive 或直接完成；如需换号或加号点上方按钮。</div>
+            <div class="setup-bound-meta" id="setupColabBoundMeta">授权有效，点右下角「下一步」继续配置 Google Drive 或直接完成；如需换号或清除登录态，直接操作上方账号池卡片。</div>
             <div class="setup-bound-actions">
               <button type="button" class="btn btn-sm" id="btnSetupColabToggleRebind">重新授权 / 换号</button>
-              <button type="button" class="btn btn-danger btn-sm" id="btnSetupColabLogout">退出登录</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btnSetupColabLogout" style="display:none;">清除登录态</button>
             </div>
           </div>
 
@@ -5706,14 +5964,30 @@ body.config-drawer-open {
 
         <!-- 向导第 2 步: Google Drive 保姆级接入引导 -->
         <div class="tab-pane" id="setupPaneDrive">
-          <div class="setup-bound-card" id="setupDriveBoundCard">
+          <!-- 常驻 Google Drive 状态与清除条（无论已连通/过期/仅残留缓存/未配置均统一展示） -->
+          <div class="drive-state-card" id="setupDriveStateCard">
+            <div class="drive-state-main">
+              <div class="drive-state-head">
+                <span class="drive-state-title" id="setupDriveStateTitle">正在读取 Google Drive 状态…</span>
+                <span class="pill mono" id="setupDriveStateBadge">检测中</span>
+              </div>
+              <div class="drive-state-desc" id="setupDriveStateDesc">检查本地凭据 rclone.conf、索引快照与自定义目录状态…</div>
+              <div class="drive-state-tags" id="setupDriveStateTags"></div>
+            </div>
+            <div class="drive-state-actions">
+              <button type="button" class="btn btn-sm" id="btnSetupDriveToggleRebind" style="display:none;">更换配置 / 换号</button>
+              <button type="button" class="btn btn-sm acct-logout-btn" id="btnSetupDriveClearTop" disabled>清除 Drive 状态</button>
+            </div>
+          </div>
+
+          <!-- 兼容保留元素（由上方常驻状态卡统一承接，避免重复按钮） -->
+          <div class="setup-bound-card" id="setupDriveBoundCard" style="display:none !important;" aria-hidden="true">
             <div class="setup-bound-head">
-              <div class="setup-bound-title" id="setupDriveBoundTitle">✓ 第 2 步已完成：Google Drive 云盘已连通</div>
+              <div class="setup-bound-title" id="setupDriveBoundTitle">✓ 第 2 步已完成</div>
               <span class="pill ok mono" id="setupDriveBoundQuota">已连通</span>
             </div>
-            <div class="setup-bound-meta" id="setupDriveBoundMeta">目录 gdrive:LLM_Models 已就绪，可秒启私有模型权重；直接点右下角「下一步」即可。</div>
+            <div class="setup-bound-meta" id="setupDriveBoundMeta"></div>
             <div class="setup-bound-actions">
-              <button type="button" class="btn btn-sm" id="btnSetupDriveToggleRebind">更换配置 / 换号</button>
               <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClearBound">解绑云盘</button>
             </div>
           </div>
@@ -5730,7 +6004,7 @@ body.config-drawer-open {
             </div>
           </div>
 
-          <div class="result-box" id="setupDriveStatusBox">正在读取 Google Drive 配置状态…</div>
+          <div class="result-box" id="setupDriveStatusBox" style="display:none;">正在读取 Google Drive 配置状态…</div>
 
           <div class="field-row" style="align-items:center;">
             <label style="font-size:12.5px; font-weight:600; color:var(--fg);">云盘存放模型的文件夹名（Google Drive 根目录）</label>
@@ -5750,7 +6024,7 @@ body.config-drawer-open {
               <div class="setup-step-desc">与第 1 步登录 Colab 一样简单：由控制台内置引擎直接发起官方授权，点击按钮打开链接并同意即可。</div>
               <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                 <button type="button" class="btn btn-primary" id="btnSetupDriveQuickStart">生成 Google Drive 授权链接</button>
-                <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClear" style="display:none;">解绑并清空云盘配置</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnSetupDriveClear" style="display:none;">清除损坏凭据</button>
               </div>
               <div class="setup-url-box" id="setupDriveQuickUrlBox">
                 <a id="setupDriveQuickAuthLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text); font-weight:700; text-decoration:underline; word-break:break-all; flex:1;">打开 Google Drive 授权页 →</a>
@@ -5968,7 +6242,7 @@ body.config-drawer-open {
 
   <!-- 在线版本检测与远程热更新弹窗 -->
   <div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
-    <div class="modal-dialog" style="max-width:580px;">
+    <div class="modal-dialog">
       <div class="modal-header">
         <div style="min-width:0;">
           <div class="modal-title" id="updateModalTitle">版本检查与在线远程更新</div>
@@ -5980,7 +6254,7 @@ body.config-drawer-open {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.3.1</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.3.2</div>
           </div>
           <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
@@ -6028,6 +6302,35 @@ body.config-drawer-open {
           <button type="button" class="btn btn-sm btn-ghost" data-close-modal="updateModal">关闭</button>
           <button type="button" class="btn btn-sm btn-ok" id="btnApplyUpdateNow" disabled>立即在线更新</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 凭据与状态清除统一结构化确认弹窗（替代原生 confirm，支持运行中槽位防护与清理范围可视化） -->
+  <div class="modal-backdrop" id="credClearConfirmModal" role="dialog" aria-modal="true" aria-labelledby="credClearTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div class="cred-clear-head-wrap">
+          <span class="cred-clear-icon" aria-hidden="true">🧹</span>
+          <div style="min-width:0;">
+            <div class="modal-title" id="credClearTitle">确认清除本地凭据与状态？</div>
+            <div style="font-size:11.5px; color:var(--muted); margin-top:2px;" id="credClearSub">仅删除本机/容器内凭据，绝不触动云端资源</div>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="credClearConfirmModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="note-box err" id="credClearWarnBox" style="display:none;"></div>
+        <div class="cred-impact-box">
+          <div style="font-size:12px; font-weight:700; color:var(--fg);">本次将清除以下本地状态：</div>
+          <div class="cred-impact-tags" id="credClearItemsList"></div>
+        </div>
+        <div class="note-box ok" id="credClearSafeNote">✓ 安全保障：仅清理本机/容器内的凭据与缓存文件，绝不会销毁云端正在运行的 Colab 显卡或删除您 Google Drive 里的任何文件。</div>
+        <div class="cred-opt-list" id="credClearOptionsBox"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="credClearConfirmModal">取消</button>
+        <button type="button" class="btn btn-danger" id="btnCredClearExecute">确认清除</button>
       </div>
     </div>
   </div>
@@ -6116,7 +6419,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.3.1",
+  version: "6.3.2",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -7512,7 +7815,10 @@ async function apiRequest(path, options = {}) {
   const resp = await apiFetchRaw(path, { ...options, headers });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.msg || `请求失败（HTTP ${resp.status}）`);
+    const err = new Error(data.msg || `请求失败（HTTP ${resp.status}）`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -9153,15 +9459,15 @@ function renderMachineFleet() {
       return `<option value="${escapeHtml(a.id)}" ${a.id === curAcctId ? "selected" : ""} ${takenBy ? "disabled" : ""}>${escapeHtml(a.label)}${escapeHtml(mailStr)}${escapeHtml(cuStr)}${escapeHtml(occTag)}${escapeHtml(takenStr)}</option>`;
     }).join("");
     const cloudOccHintHtml = acctCloudOccupied
-      ? `<div style="margin:2px 0 6px;padding:5px 8px;border-radius:8px;background:var(--warn-bg,rgba(245,158,11,.12));color:var(--warn,#d97706);font-size:11.5px;line-height:1.45;">⚠ 账号「${escapeHtml(curAcct.label)}」云端已有运行中机器（${escapeHtml(acctCloudReason)}），受 1 账号 1 机限制不可再新开；请先接管/释放该实例或切换其他账号。</div>`
+      ? `<div style="margin:2px 0 6px;padding:5px 8px;border-radius:8px;background:var(--warn-bg,rgba(245,158,11,.12));color:var(--warn,#d97706);font-size:11.5px;line-height:1.45;overflow-wrap:anywhere;word-break:break-word;">⚠ 账号「${escapeHtml(curAcct.label)}」云端已有运行中机器（${escapeHtml(acctCloudReason)}），受 1 账号 1 机限制不可再新开；请先接管/释放该实例或切换其他账号。</div>`
       : "";
     const acctBarHtml = `
-      <div style="display:flex;align-items:center;gap:6px;margin:4px 0 6px;flex-wrap:wrap;" data-fleet-acct-wrap="${idx}">
-        <span style="font-size:11px;color:var(--dim);white-space:nowrap;">账号</span>
-        <select class="form-control" data-fleet-acct="${idx}" ${active ? "disabled" : ""} style="flex:1;min-width:130px;height:26px;padding:2px 8px;font-size:11.5px;">
+      <div style="display:flex;align-items:center;gap:6px;margin:4px 0 6px;flex-wrap:wrap;min-width:0;max-width:100%;" data-fleet-acct-wrap="${idx}">
+        <span style="font-size:11px;color:var(--dim);white-space:nowrap;flex-shrink:0;">账号</span>
+        <select class="form-control" data-fleet-acct="${idx}" ${active ? "disabled" : ""} style="flex:1 1 0;width:0;min-width:0;max-width:100%;height:28px;padding:2px 8px;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;">
           ${acctOptionsHtml}
         </select>
-        ${acctExists && !curAcct.authorized ? `<button type="button" class="btn btn-xs btn-warn" data-fleet-auth-acct="${escapeHtml(curAcctId)}" style="min-height:24px;padding:2px 7px;font-size:11px;">去授权</button>` : ""}
+        ${acctExists && !curAcct.authorized ? `<button type="button" class="btn btn-xs btn-warn" data-fleet-auth-acct="${escapeHtml(curAcctId)}" style="min-height:24px;padding:2px 7px;font-size:11px;flex-shrink:0;">去授权</button>` : ""}
       </div>${cloudOccHintHtml}`;
 
     return `
@@ -9612,18 +9918,6 @@ function renderCockpit() {
     b.style.display = "none";
     b.disabled = App.busyButtons.has(b.id);
   });
-
-  // 同步目标台数分段按钮与预估提示
-  const targetN = App.draftTargetMachines || Number(App.policy.targetMachines || 1);
-  document.querySelectorAll("#targetMachinesSeg .target-count-btn").forEach(btn => {
-    btn.classList.toggle("active", Number(btn.dataset.targetN) === targetN);
-  });
-  const tmHint = document.getElementById("targetMachinesHint");
-  if (tmHint) {
-    tmHint.textContent = targetN === 1
-      ? "单机模式 · 标准计费"
-      : `并发 ${targetN} 台 · FRP 自动负载均衡（满载约 ${(targetN * 11.9).toFixed(1)} CU/时）`;
-  }
 
   const extActive = Boolean(App.external?.available && App.external?.active);
 
@@ -11677,8 +11971,10 @@ function openModal(id) {
   document.getElementById(id)?.classList.add("open");
 }
 function closeModal(id) {
+  if (id === "credClearConfirmModal" && App.credClearInFlight) return;
   document.getElementById(id)?.classList.remove("open");
   if (id === "stopConfirmModal") App.pendingStopTarget = null;
+  if (id === "credClearConfirmModal") App.pendingCredClear = null;
   if (id === "remoteLogModal") App.remoteSession = "";
   if (id === "setupModal") stopDriveQuickPoll();
   if ((id === "setupModal" || id === "selftestModal") && !document.querySelector(".modal-backdrop.open")) {
@@ -11888,39 +12184,60 @@ function renderSetupAccountsList() {
   }
   if (addBtn) {
     addBtn.disabled = accounts.length >= maxA;
-    addBtn.textContent = accounts.length >= maxA ? `已达上限 (${maxA}/${maxA})` : `＋ 新增 Colab 账号 (${accounts.length}/${maxA})`;
+    addBtn.textContent = accounts.length >= maxA ? `已达上限 (${maxA}/${maxA})` : `＋ 新增账号 (${accounts.length}/${maxA})`;
+  }
+  const clearAllBtn = document.getElementById("btnSetupClearAllColab");
+  if (clearAllBtn) {
+    const anyLocal = accounts.some(a => Boolean(a.has_any_local_state || a.authorized || a.token_present));
+    clearAllBtn.disabled = !anyLocal;
+    clearAllBtn.title = anyLocal
+      ? "批量清除全部空闲 Colab 账号的本地登录态与项目缓存"
+      : "当前所有账号均无本地登录态或缓存残留";
   }
   if (!listEl) return;
   listEl.innerHTML = accounts.map(a => {
     const isSel = a.id === App.setup.colabAccountId;
+    const hasLocal = Boolean(a.has_any_local_state || a.authorized || a.token_present);
+    const hasErr = Boolean(hasLocal && !a.known && a.error);
+    const rowTone = a.known && a.balance != null ? "is-ok" : (hasErr ? "is-err" : (hasLocal ? "is-ok" : "is-idle"));
     const stPill = a.known && a.balance != null
       ? `<span class="pill ok mono">${escapeHtml(formatRoundedCu(a.balance))} CU</span>`
-      : (a.authorized
-        ? `<span class="pill ok">已授权</span>`
-        : `<span class="pill warn">未登录</span>`);
-    const boundTxt = Array.isArray(a.bound_slot_ids) && a.bound_slot_ids.length
-      ? `<span class="pill accent">机器 #${a.bound_slot_ids.join("/#")}</span>`
-      : "";
-    const mailTxt = a.email ? `<span class="mono" style="font-size:11.5px;color:var(--dim);">${escapeHtml(a.email)}</span>` : "";
+      : (hasErr
+        ? `<span class="pill danger" title="${escapeHtml(a.error)}">⚠ 凭据异常</span>`
+        : (a.authorized || a.token_present
+          ? `<span class="pill ok">已授权</span>`
+          : (hasLocal ? `<span class="pill warn">仅残留缓存</span>` : `<span class="pill">未登录 · 已清空</span>`)));
+    const runIds = Array.isArray(a.running_slot_ids) ? a.running_slot_ids : [];
+    const runTag = runIds.length
+      ? `<span class="pill warn">运行中 · 机器 #${escapeHtml(runIds.join("/#"))}</span>`
+      : (Array.isArray(a.bound_slot_ids) && a.bound_slot_ids.length
+        ? `<span class="pill accent">绑定机器 #${escapeHtml(a.bound_slot_ids.join("/#"))}</span>`
+        : "");
+    const defaultTag = a.is_default ? `<span class="pill">默认</span>` : "";
+    const mailTxt = a.email ? `<span class="mono">${escapeHtml(a.email)}</span>` : `<span>${hasLocal ? "未记录邮箱" : "无本地凭据"}</span>`;
+    const localItems = Array.isArray(a.local_state_items) ? a.local_state_items : [];
+    const localTxt = localItems.length ? `<span>· 本地项: ${escapeHtml(localItems.join(" / "))}</span>` : "";
     const delBtn = !a.is_default
-      ? `<button type="button" class="btn btn-danger btn-sm" data-acct-del="${escapeHtml(a.id)}">删除</button>`
+      ? `<button type="button" class="btn btn-sm" data-acct-del="${escapeHtml(a.id)}">删除槽位</button>`
       : "";
     return `
-      <div class="acct-pool-row${isSel ? " is-selected" : ""}">
+      <div class="acct-pool-row ${rowTone}${isSel ? " is-selected" : ""}">
         <div class="acct-pool-info">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
+          <div class="acct-pool-info-top">
             <strong style="font-size:12.5px;">${escapeHtml(a.label)}</strong>
-            ${mailTxt}
-          </div>
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            ${defaultTag}
             ${stPill}
-            ${boundTxt}
+            ${runTag}
+          </div>
+          <div class="acct-pool-local-meta">
+            ${mailTxt}
+            ${localTxt}
           </div>
         </div>
         <div class="acct-pool-actions">
-          <button type="button" class="btn btn-sm ${a.authorized ? "" : "btn-primary"}" data-acct-bind="${escapeHtml(a.id)}">${a.authorized ? "重登/换号" : "授权登录"}</button>
+          <button type="button" class="btn btn-sm ${hasLocal ? "" : "btn-primary"}" data-acct-bind="${escapeHtml(a.id)}">${hasLocal ? "重登/换号" : "授权登录"}</button>
           <button type="button" class="btn btn-sm" data-acct-rename="${escapeHtml(a.id)}">改备注</button>
-          ${a.authorized ? `<button type="button" class="btn btn-sm acct-logout-btn" data-acct-logout="${escapeHtml(a.id)}">退出</button>` : ""}
+          <button type="button" class="btn btn-sm acct-logout-btn" data-acct-logout="${escapeHtml(a.id)}" ${hasLocal ? "" : "disabled"} title="${hasLocal ? "清除该账号本地登录态、邮箱与项目缓存" : "该账号暂无本地凭据"}">清除登录态</button>
           ${delBtn}
         </div>
       </div>`;
@@ -11958,54 +12275,454 @@ function renderSetupAccountsList() {
     };
   });
   listEl.querySelectorAll("[data-acct-logout]").forEach(btn => {
-    btn.onclick = async () => {
+    btn.onclick = () => {
       const aid = btn.dataset.acctLogout || "default";
-      btn.disabled = true;
-      try {
-        const res = await apiRequest("/api/setup/colab/logout", {
-          method: "POST",
-          body: JSON.stringify({ account_id: aid }),
-        });
-        if (Array.isArray(res.accounts)) App.accounts = res.accounts;
-        setSetupResultBox("setupColabResultBox", "", escapeHtml(res.msg || "已退出登录"));
-        showToast(res.msg || "已退出登录");
-        await Promise.all([loadSetupStatus(), syncStatus()]);
-      } catch (err) {
-        setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
-      } finally { btn.disabled = false; }
+      openCredClearModal("colab-one", aid);
     };
   });
   listEl.querySelectorAll("[data-acct-del]").forEach(btn => {
-    btn.onclick = async () => {
+    btn.onclick = () => {
       const aid = btn.dataset.acctDel || "";
-      if (!aid || !window.confirm("确认删除该 Colab 账号并清除其隔离凭据目录？")) return;
-      btn.disabled = true;
-      try {
-        const res = await apiRequest("/api/accounts/delete", {
-          method: "POST",
-          body: JSON.stringify({ account_id: aid }),
-        });
-        if (Array.isArray(res.accounts)) App.accounts = res.accounts;
-        if (App.setup.colabAccountId === aid) App.setup.colabAccountId = "default";
-        // 同步清理前端草稿中指向已删账号的悬空槽位引用，防止下拉框误显主账号却提交已删 ID
-        if (Array.isArray(App.draftMachines) && App.draftMachines.some(m => String(m.accountId || "").trim().toLowerCase() === aid)) {
-          const kept = App.draftMachines.filter(m => String(m.accountId || "").trim().toLowerCase() !== aid);
-          if (kept.length) {
-            App.draftMachines = kept.map((m, i) => ({ ...m, slot_id: i + 1 }));
-          } else {
-            App.draftMachines = [{ ...App.draftMachines[0], slot_id: 1, accountId: "default" }];
-          }
-          if (App.activeMachineIdx >= App.draftMachines.length) App.activeMachineIdx = 0;
-          App.draftDirty = true;
-        }
-        showToast(res.msg || "已删除账号");
-        await Promise.all([loadSetupStatus(), syncStatus()]);
-        renderMachineFleet();
-      } catch (err) {
-        setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
-      } finally { btn.disabled = false; }
+      if (aid) openCredClearModal("colab-del", aid);
     };
   });
+}
+
+function renderDriveStateCard(d) {
+  const card = document.getElementById("setupDriveStateCard");
+  const titleEl = document.getElementById("setupDriveStateTitle");
+  const badgeEl = document.getElementById("setupDriveStateBadge");
+  const descEl = document.getElementById("setupDriveStateDesc");
+  const tagsEl = document.getElementById("setupDriveStateTags");
+  const clearBtn = document.getElementById("btnSetupDriveClearTop");
+  const rebindBtn = document.getElementById("btnSetupDriveToggleRebind");
+  if (!card) return;
+  const info = d || {};
+  const driveBound = Boolean(info.available && !info.stale);
+  const configured = Boolean(info.configured);
+  const hasAny = Boolean(info.has_any_local_state || configured || driveBound);
+  const localItems = Array.isArray(info.local_state_items) ? [...info.local_state_items] : [];
+  const anyAutoCacheOn = Boolean(
+    App.policy?.autoCacheDrive
+    || (Array.isArray(App.policy?.machines) && App.policy.machines.some(m => m && m.autoCacheDrive))
+  );
+  if (anyAutoCacheOn && (configured || driveBound)) {
+    localItems.push("自动回传: 开");
+  }
+  const driveDir = info.drive_dir || "LLM_Models";
+
+  card.classList.remove("is-ok", "is-err", "is-warn");
+  if (driveBound) {
+    card.classList.add("is-ok");
+    if (titleEl) titleEl.textContent = "Google Drive 云盘已连通";
+    if (badgeEl) {
+      badgeEl.className = "pill ok mono";
+      badgeEl.textContent = info.quota?.known ? `✓ 剩余 ${info.quota.free_text || ""}` : "✓ 实时已连通";
+    }
+    if (descEl) {
+      descEl.innerHTML = `当前模型目录 <code>gdrive:${escapeHtml(driveDir)}</code>${info.has_custom_client ? " · 已用自建 OAuth Client" : ""}；改下方目录名后点「应用目录」即可生效，无需重填凭据。`;
+    }
+    if (clearBtn) { clearBtn.disabled = false; clearBtn.textContent = "清除 Drive 状态"; }
+  } else if (configured) {
+    card.classList.add("is-err");
+    if (titleEl) titleEl.textContent = "已存 rclone.conf 但实时连接失败";
+    if (badgeEl) { badgeEl.className = "pill danger"; badgeEl.textContent = "⚠ 凭据异常/过期"; }
+    if (descEl) {
+      descEl.textContent = info.error ? `失败原因：${info.error}。可一键清除损坏凭据与旧缓存后重新授权。` : "凭据可能已过期，可一键清除损坏凭据后重新授权。";
+    }
+    if (clearBtn) { clearBtn.disabled = false; clearBtn.textContent = "清除损坏凭据"; }
+  } else if (hasAny) {
+    card.classList.add("is-warn");
+    if (titleEl) titleEl.textContent = "未连接 Drive，但存在本地残留状态";
+    if (badgeEl) { badgeEl.className = "pill warn"; badgeEl.textContent = "● 仅残留本地缓存"; }
+    if (descEl) {
+      descEl.textContent = "检测到本地残留的索引快照、自定义目录或进行中的授权会话，可一键彻底重置为干净免云盘态。";
+    }
+    if (clearBtn) { clearBtn.disabled = false; clearBtn.textContent = "重置残留状态"; }
+  } else {
+    if (titleEl) titleEl.textContent = "Google Drive 未配置（无本地凭据残留）";
+    if (badgeEl) { badgeEl.className = "pill"; badgeEl.textContent = "干净免云盘态"; }
+    if (descEl) {
+      descEl.textContent = "所有 Hugging Face 公开模型均可直接运行；如需秒启私有模型或自动回传，再按下方授权。";
+    }
+    if (clearBtn) { clearBtn.disabled = true; clearBtn.textContent = "已清空"; }
+  }
+  if (rebindBtn) {
+    rebindBtn.style.display = driveBound ? "inline-flex" : "none";
+    rebindBtn.textContent = App.setup.driveRebindOpen ? "收起配置表单" : "更换配置 / 换号";
+  }
+  if (tagsEl) {
+    tagsEl.innerHTML = localItems.length
+      ? localItems.map(it => `<span class="pill mono">${escapeHtml(it)}</span>`).join("")
+      : `<span class="pill">零本地凭据残留</span>`;
+  }
+}
+
+App.pendingCredClear = null;
+App.credClearInFlight = false;
+App.credClearSeq = 0;
+
+function _recomputeCredClearBtnState() {
+  const execBtn = document.getElementById("btnCredClearExecute");
+  const pending = App.pendingCredClear;
+  if (!execBtn || !pending) return;
+  if (App.credClearInFlight) {
+    execBtn.disabled = true;
+    return;
+  }
+  if (pending.kind === "colab-del") {
+    const a = getAccountById(pending.targetId);
+    execBtn.disabled = Boolean(Array.isArray(a.running_slot_ids) && a.running_slot_ids.length);
+    return;
+  }
+  const forceBox = document.getElementById("credOptForceRunning");
+  execBtn.disabled = Boolean(forceBox && !forceBox.checked);
+}
+
+function _cleanupDraftMachinesForRemovedAccounts(removedIds) {
+  const idSet = new Set((removedIds || []).map(x => String(x || "").trim().toLowerCase()).filter(Boolean));
+  if (!idSet.size) return;
+  const curTarget = String(App.setup.colabAccountId || "default").trim().toLowerCase();
+  if (idSet.has(curTarget)) {
+    App.setup.colabAccountId = "default";
+    App.setup.colabFlowId = "";
+    document.getElementById("setupColabUrlBox")?.classList.remove("show");
+    const codeInp = document.getElementById("setupColabCodeInput");
+    if (codeInp) codeInp.value = "";
+  }
+  if (!Array.isArray(App.draftMachines) || !App.draftMachines.length) return;
+  const hit = App.draftMachines.some(m => idSet.has(String(m?.accountId || "").trim().toLowerCase()));
+  if (!hit) return;
+  if (typeof syncCurrentDraftToActiveMachine === "function") {
+    syncCurrentDraftToActiveMachine();
+  }
+  const wasDirty = Boolean(App.draftDirty);
+  const kept = App.draftMachines.filter(m => !idSet.has(String(m?.accountId || "").trim().toLowerCase()));
+  const hasAnyLiveActive = Boolean(
+    Array.isArray(App.cluster?.slots) && App.cluster.slots.some(s => isLiveSlotActive(s))
+  );
+  if (kept.length) {
+    App.draftMachines = hasAnyLiveActive
+      ? kept.map(m => ({ ...m }))
+      : kept.map((m, i) => ({ ...m, slot_id: i + 1 }));
+  } else {
+    App.draftMachines = [{ ...App.draftMachines[0], slot_id: 1, accountId: "default" }];
+  }
+  App.draftTargetMachines = App.draftMachines.length;
+  const nextIdx = Math.min(Math.max(0, App.activeMachineIdx), App.draftMachines.length - 1);
+  App.activeMachineIdx = -1;
+  switchActiveMachine(nextIdx);
+  App.draftDirty = wasDirty;
+}
+
+function openCredClearModal(kind, targetId = "default", extraOpts = {}) {
+  if (App.credClearInFlight) return;
+  App.credClearSeq += 1;
+  App.pendingCredClear = { kind, targetId };
+  const titleEl = document.getElementById("credClearTitle");
+  const subEl = document.getElementById("credClearSub");
+  const warnEl = document.getElementById("credClearWarnBox");
+  const itemsEl = document.getElementById("credClearItemsList");
+  const optsEl = document.getElementById("credClearOptionsBox");
+  const execBtn = document.getElementById("btnCredClearExecute");
+
+  let title = "确认清除本地凭据？";
+  let sub = "";
+  let warn = "";
+  let items = [];
+  let opts = [];
+  let btnLabel = "确认清除";
+
+  if (kind === "colab-one") {
+    const a = getAccountById(targetId);
+    const runIds = Array.isArray(a.running_slot_ids) ? a.running_slot_ids : [];
+    const needForce = runIds.length > 0 || Boolean(extraOpts?.forceRequired);
+    title = `清除账号「${a.label}」的 Colab 登录状态？`;
+    sub = a.email ? `目标账号：${a.email}（${a.id}）` : `目标账号：${a.id}`;
+    items = (Array.isArray(a.local_state_items) && a.local_state_items.length)
+      ? [...a.local_state_items]
+      : ["keyring OAuth 令牌", "账号邮箱记录"];
+    if (!items.includes("colab-api-project.txt")) items.push("GCP 项目缓存/退避冷却");
+    if (needForce) {
+      warn = extraOpts?.reasonText
+        ? `⚠ ${extraOpts.reasonText}`
+        : `⚠ 账号「${a.label}」正被运行中的机器 #${runIds.join("、#")} 使用！直接清除凭据会导致正在进行的保活或部署报 401，建议先停机，或勾选下方强制清除。`;
+    }
+    const forceLabel = runIds.length
+      ? `我已知晓风险，仍强制清除运行中账号（机器 #${runIds.join("、#")}）的本地凭据`
+      : "我已知晓风险，仍强制清除当前占用中的本地凭据";
+    opts = [
+      { id: "credOptProjectCache", checked: true, text: "同步清除 GCP 项目缓存与 API 退避冷却记录（彻底换号推荐）" },
+      ...(needForce ? [{ id: "credOptForceRunning", checked: false, text: forceLabel }] : []),
+    ];
+    btnLabel = "确认清除登录态";
+  } else if (kind === "colab-all") {
+    const accounts = getAccountsPool();
+    const withState = accounts.filter(a => Boolean(a.has_any_local_state || a.authorized || a.token_present));
+    const runningAccts = accounts.filter(a => Array.isArray(a.running_slot_ids) && a.running_slot_ids.length);
+    title = "清空全部 Colab 账号的本地登录状态？";
+    sub = `当前共 ${withState.length} 个账号存在本地凭据或缓存残留`;
+    items = ["全部账号 keyring OAuth 令牌", "全部账号邮箱记录", "全部 GCP 项目缓存", "进行中的 OAuth 授权流"];
+    if (runningAccts.length) {
+      const desc = runningAccts.map(a => `${a.label}(机器 #${a.running_slot_ids.join("/#")})`).join("、");
+      warn = `⚠ 检测到运行中账号：${desc}。默认开启安全模式，将自动跳过运行中账号，仅清除其余空闲账号。`;
+    }
+    opts = [
+      { id: "credOptSkipRunning", checked: true, text: "安全模式：自动跳过正在运行机器的账号（推荐）" },
+      { id: "credOptProjectCache", checked: true, text: "同步清除全部账号的 GCP 项目缓存与冷却记录" },
+      { id: "credOptRemoveExtra", checked: false, text: "同时移除已清空且未绑定机器槽位的非默认子账号" },
+    ];
+    btnLabel = "确认批量清空";
+  } else if (kind === "colab-del") {
+    const a = getAccountById(targetId);
+    const runIds = Array.isArray(a.running_slot_ids) ? a.running_slot_ids : [];
+    title = `删除子账号槽位「${a.label}」并销毁隔离目录？`;
+    sub = `将永久删除 private/accounts/${a.id}/ 下全部凭据、SSH 密钥对与缓存`;
+    items = [`隔离目录 accounts/${a.id}/`, "OAuth 令牌", "独立 SSH 密钥对", "清理草稿槽位引用"];
+    if (runIds.length) {
+      warn = `⚠ 该账号正被运行中的机器 #${runIds.join("、#")} 使用，必须先停止该机器后才允许删除账号槽位。`;
+    }
+    opts = [];
+    btnLabel = "确认删除槽位";
+  } else if (kind === "drive") {
+    const d = App.setup.lastStatus?.drive || {};
+    title = "清除 Google Drive 云盘授权与本地缓存？";
+    sub = "清除后控制台立即回到干净的「免云盘」模式，仍可正常使用全部 Hugging Face 公开模型";
+    items = (Array.isArray(d.local_state_items) && d.local_state_items.length)
+      ? [...d.local_state_items, "表单内残留的 Client Secret"]
+      : ["credentials/rclone.conf", "drive-index-cache.json", "进行中的 Drive 授权流", "表单内残留的 Client Secret"];
+    opts = [
+      { id: "credOptDisableAutoCache", checked: true, text: "联动关闭全部机器的「首次下载后自动回传云盘」开关（防止开抢时因无云盘报错）" },
+      { id: "credOptResetDriveDir", checked: Boolean(d.custom_dir_set), text: "同时将自定义云盘目录名重置回默认 LLM_Models" },
+    ];
+    btnLabel = "确认清除 Drive 状态";
+  }
+
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = sub;
+  if (warnEl) {
+    warnEl.style.display = warn ? "block" : "none";
+    warnEl.textContent = warn;
+  }
+  if (itemsEl) {
+    itemsEl.innerHTML = items.map(it => `<span class="pill danger mono">${escapeHtml(it)}</span>`).join("");
+  }
+  if (optsEl) {
+    optsEl.innerHTML = opts.map(o => `
+      <label class="cred-opt-row">
+        <input type="checkbox" id="${escapeHtml(o.id)}" ${o.checked ? "checked" : ""}>
+        <span>${escapeHtml(o.text)}</span>
+      </label>`).join("");
+  }
+  if (execBtn) {
+    execBtn.textContent = btnLabel;
+    const forceBox = document.getElementById("credOptForceRunning");
+    if (forceBox) {
+      forceBox.onchange = () => _recomputeCredClearBtnState();
+    }
+    _recomputeCredClearBtnState();
+  }
+  openModal("credClearConfirmModal");
+}
+
+async function executeCredClearAction() {
+  const pending = App.pendingCredClear;
+  if (!pending || App.credClearInFlight) return;
+  const seq = App.credClearSeq;
+  const execBtn = document.getElementById("btnCredClearExecute");
+  const modalEl = document.getElementById("credClearConfirmModal");
+  const setModalInputsDisabled = flag => {
+    modalEl?.querySelectorAll("input[type='checkbox']").forEach(cb => { cb.disabled = flag; });
+  };
+  App.credClearInFlight = true;
+  if (execBtn) execBtn.disabled = true;
+  setModalInputsDisabled(true);
+  let postRefreshFn = null;
+  try {
+    if (pending.kind === "colab-one") {
+      const aid = pending.targetId || "default";
+      const clearProj = Boolean(document.getElementById("credOptProjectCache")?.checked ?? true);
+      const force = Boolean(document.getElementById("credOptForceRunning")?.checked ?? false);
+      const res = await apiRequest("/api/setup/colab/logout", {
+        method: "POST",
+        body: JSON.stringify({ account_id: aid, clear_project_cache: clearProj, force }),
+      });
+      if (aid === (App.setup.colabAccountId || "default")) {
+        App.setup.colabRebindOpen = false;
+        App.setup.colabFlowId = "";
+        document.getElementById("setupColabUrlBox")?.classList.remove("show");
+        const codeInp = document.getElementById("setupColabCodeInput");
+        if (codeInp) codeInp.value = "";
+      }
+      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+      App.credClearInFlight = false;
+      closeModal("credClearConfirmModal");
+      setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "已清除登录态")}`);
+      showToast(res.msg || "已清除 Colab 登录态");
+      postRefreshFn = async () => {
+        await Promise.all([loadSetupStatus(), syncStatus()]);
+        renderMachineFleet();
+      };
+    } else if (pending.kind === "colab-all") {
+      const skipRunning = Boolean(document.getElementById("credOptSkipRunning")?.checked ?? true);
+      const clearProj = Boolean(document.getElementById("credOptProjectCache")?.checked ?? true);
+      const removeExtra = Boolean(document.getElementById("credOptRemoveExtra")?.checked ?? false);
+      const res = await apiRequest("/api/setup/colab/logout-all", {
+        method: "POST",
+        body: JSON.stringify({
+          skip_running: skipRunning,
+          clear_project_cache: clearProj,
+          remove_empty_extra: removeExtra,
+        }),
+      });
+      const clearedIds = (res.cleared_accounts || []).map(x => x.id);
+      const removedIds = (res.removed_accounts || []).map(x => x.id);
+      const curTarget = App.setup.colabAccountId || "default";
+      if (clearedIds.includes(curTarget) || removedIds.includes(curTarget)) {
+        App.setup.colabRebindOpen = false;
+        App.setup.colabFlowId = "";
+        document.getElementById("setupColabUrlBox")?.classList.remove("show");
+        const codeInp = document.getElementById("setupColabCodeInput");
+        if (codeInp) codeInp.value = "";
+      }
+      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+      if (removedIds.length) {
+        _cleanupDraftMachinesForRemovedAccounts(removedIds);
+      }
+      if (!App.accounts.some(a => a.id === App.setup.colabAccountId)) App.setup.colabAccountId = "default";
+      App.credClearInFlight = false;
+      closeModal("credClearConfirmModal");
+      const didAny = clearedIds.length > 0 || removedIds.length > 0;
+      setSetupResultBox(
+        "setupColabResultBox",
+        didAny ? "ok" : "",
+        didAny ? `✓ ${escapeHtml(res.msg || "已清空账号登录态")}` : escapeHtml(res.msg || "未清除任何账号（均在运行中）")
+      );
+      showToast(res.msg || "已完成批量检查");
+      postRefreshFn = async () => {
+        await Promise.all([loadSetupStatus(), syncStatus()]);
+        renderMachineFleet();
+      };
+    } else if (pending.kind === "colab-del") {
+      const aid = pending.targetId || "";
+      const res = await apiRequest("/api/accounts/delete", {
+        method: "POST",
+        body: JSON.stringify({ account_id: aid }),
+      });
+      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
+      _cleanupDraftMachinesForRemovedAccounts([aid]);
+      App.credClearInFlight = false;
+      closeModal("credClearConfirmModal");
+      setSetupResultBox("setupColabResultBox", "ok", `✓ ${escapeHtml(res.msg || "已删除账号")}`);
+      showToast(res.msg || "已删除账号");
+      postRefreshFn = async () => {
+        await Promise.all([loadSetupStatus(), syncStatus()]);
+        renderMachineFleet();
+      };
+    } else if (pending.kind === "drive") {
+      const disableAutoCache = Boolean(document.getElementById("credOptDisableAutoCache")?.checked ?? true);
+      const resetDriveDir = Boolean(document.getElementById("credOptResetDriveDir")?.checked ?? false);
+      const res = await apiRequest("/api/setup/drive/clear", {
+        method: "POST",
+        body: JSON.stringify({ disable_auto_cache: disableAutoCache, reset_drive_dir: resetDriveDir }),
+      });
+      stopDriveQuickPoll();
+      App.setup.driveQuickSessionId = "";
+      App.setup.driveOauthState = "";
+      document.getElementById("setupDriveQuickUrlBox")?.classList.remove("show");
+      document.getElementById("setupDriveUrlBox")?.classList.remove("show");
+      ["setupDriveRawInput", "setupDriveClientId", "setupDriveClientSecret", "setupDriveCodeInput", "setupDriveQuickCodeInput"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+      });
+      const nextDir = resetDriveDir ? "LLM_Models" : (res.config?.driveModelsDir || App.driveData?.drive_dir || "LLM_Models");
+      if (resetDriveDir) {
+        const dirInp = document.getElementById("setupDriveDirInput");
+        if (dirInp) dirInp.value = "LLM_Models";
+      }
+      if (res.config && typeof res.config === "object") {
+        App.policy = { ...App.policy, ...res.config };
+      }
+      if (disableAutoCache) {
+        App.policy.autoCacheDrive = false;
+        App.draftAutoCache = false;
+        if (Array.isArray(App.draftMachines)) {
+          App.draftMachines.forEach(m => { if (m && typeof m === "object") m.autoCacheDrive = false; });
+        }
+      }
+      App.driveConfigured = false;
+      App.driveQuota = null;
+      App.driveCache = null;
+      App.hfFilesByRepo = {};
+      App.driveData = {
+        available: false,
+        stale: false,
+        error: "",
+        drive_dir: nextDir,
+        files: [],
+        runtimes: [],
+        models: [],
+      };
+      if (typeof renderDriveModels === "function") renderDriveModels();
+      if (typeof renderHfRepos === "function") renderHfRepos();
+      if (typeof renderGpuStage === "function") renderGpuStage();
+      if (typeof renderCockpit === "function") renderCockpit();
+      resetDriveQuickUi();
+      App.setup.driveRebindOpen = false;
+      App.credClearInFlight = false;
+      closeModal("credClearConfirmModal");
+      setSetupResultBox("setupDriveResultBox", "ok", `✓ ${escapeHtml(res.msg || "已清除 Google Drive 状态")}`);
+      // 配置向导内已有绿色结果反馈条，仅在主弹窗未打开时再弹右下角 Toast 避免遮挡底部操作栏
+      if (!document.getElementById("setupModal")?.classList.contains("open")) {
+        showToast(res.msg || "已清除 Google Drive 状态");
+      }
+      postRefreshFn = async () => {
+        App.catalogInFlight = false;
+        await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
+        renderMachineFleet();
+      };
+    }
+  } catch (err) {
+    App.credClearInFlight = false;
+    setModalInputsDisabled(false);
+    // 若遇 409 运行中账号竞态（含非槽位占用如传统调度/宿主机窗口/独立保活），强制补渲染 #credOptForceRunning
+    if (pending.kind === "colab-one" && err?.status === 409 && err?.data?.code === "account_running") {
+      const aid = pending.targetId || "default";
+      const runIds = Array.isArray(err.data.running_slot_ids) ? err.data.running_slot_ids : [];
+      const acctObj = App.accounts?.find(a => a.id === aid);
+      if (acctObj) acctObj.running_slot_ids = runIds;
+      openCredClearModal("colab-one", aid, { forceRequired: true, reasonText: err.message });
+      showToast(err.message);
+      return;
+    }
+    // 若后端部分清理后返回 500，仍同步已返回的账号列表与删除槽位并后台刷新最新状态，避免 UI 停留在过时快照
+    if (Array.isArray(err?.data?.accounts)) {
+      App.accounts = err.data.accounts;
+    }
+    const partialRemoved = (err?.data?.removed_accounts || []).map(x => x?.id).filter(Boolean);
+    if (partialRemoved.length) {
+      _cleanupDraftMachinesForRemovedAccounts(partialRemoved);
+    }
+    if (err?.status !== 409) {
+      loadSetupStatus().catch(() => {});
+      if (typeof renderMachineFleet === "function") renderMachineFleet();
+    }
+    const warnEl = document.getElementById("credClearWarnBox");
+    if (warnEl) {
+      warnEl.style.display = "block";
+      warnEl.textContent = `✗ 操作失败：${err.message}`;
+    }
+    showToast(`操作失败：${err.message}`);
+  } finally {
+    App.credClearInFlight = false;
+    setModalInputsDisabled(false);
+    if (seq === App.credClearSeq && modalEl?.classList.contains("open")) {
+      _recomputeCredClearBtnState();
+    }
+  }
+  if (postRefreshFn) {
+    postRefreshFn().catch(() => {});
+  }
 }
 
 function updateSetupFormVisibility() {
@@ -12028,24 +12745,20 @@ function updateSetupFormVisibility() {
 
   const d = data?.drive || {};
   const driveBound = Boolean(d.available && !d.stale);
-  const driveCard = document.getElementById("setupDriveBoundCard");
+  renderDriveStateCard(d);
   const driveDecision = document.getElementById("setupDriveDecisionCards");
   const driveStatus = document.getElementById("setupDriveStatusBox");
   const driveForm = document.getElementById("setupDriveConfigForm");
-  const btnDriveRebind = document.getElementById("btnSetupDriveToggleRebind");
   const btnApplyDir = document.getElementById("btnSetupDriveApplyDir");
-  if (driveCard) driveCard.classList.toggle("show", driveBound);
   if (driveDecision) driveDecision.style.display = !driveBound ? "grid" : "none";
-  if (driveStatus) driveStatus.style.display = driveBound ? "none" : "block";
+  if (driveStatus) driveStatus.style.display = "none";
   if (driveForm) driveForm.style.display = (!driveBound || App.setup.driveRebindOpen) ? "flex" : "none";
-  if (btnDriveRebind) btnDriveRebind.textContent = App.setup.driveRebindOpen ? "收起配置表单" : "更换配置 / 换号";
   if (btnApplyDir) btnApplyDir.style.display = driveBound ? "inline-flex" : "none";
   updateWizardNavUi();
 }
 
 async function loadSetupStatus() {
   const colabBox = document.getElementById("setupColabStatusBox");
-  const driveBox = document.getElementById("setupDriveStatusBox");
   const vpsBox = document.getElementById("setupVpsStatusBox");
   const cbPreview = document.getElementById("setupDriveCallbackPreview");
   if (cbPreview) {
@@ -12059,10 +12772,10 @@ async function loadSetupStatus() {
     }
     if (Number(data.max_accounts) > 0) App.maxAccounts = Number(data.max_accounts);
 
-    // 1. Colab 状态
+    // 1. Colab 状态（清除入口已统一收口在账号池卡片，永久隐藏旧表单重复按钮防错号操作）
     const c = data.colab || {};
     const btnLogoutForm = document.getElementById("btnSetupColabLogoutForm");
-    if (btnLogoutForm) btnLogoutForm.style.display = (c.token_present && !(c.authorized && c.balance != null)) ? "inline-flex" : "none";
+    if (btnLogoutForm) btnLogoutForm.style.display = "none";
     if (c.authorized && c.balance != null) {
       const balEl = document.getElementById("setupColabBoundBalance");
       const metaEl = document.getElementById("setupColabBoundMeta");
@@ -12100,31 +12813,12 @@ async function loadSetupStatus() {
     const dirInp = document.getElementById("setupDriveDirInput");
     if (dirInp && d.drive_dir) dirInp.value = d.drive_dir;
     const btnClear = document.getElementById("btnSetupDriveClear");
-    if (btnClear) btnClear.style.display = (d.configured && !(d.available && !d.stale)) ? "inline-flex" : "none";
+    if (btnClear) btnClear.style.display = "none";
     if (d.available && !d.stale) {
-      const qEl = document.getElementById("setupDriveBoundQuota");
-      const metaEl = document.getElementById("setupDriveBoundMeta");
-      if (qEl) qEl.textContent = d.quota?.known ? `剩余 ${d.quota.free_text || ""}` : "实时已连通";
-      if (metaEl) {
-        metaEl.innerHTML = `当前模型目录：<code>gdrive:${escapeHtml(d.drive_dir || "LLM_Models")}</code>${d.has_custom_client ? " · 已使用自建 OAuth Client" : ""}。修改下方目录名后点「应用目录」即可直接切换，无需重填凭据。`;
-      }
       // 若已实时连通，自动清除先前因竞态或旧操作残留的错误红框
       const resBox = document.getElementById("setupDriveResultBox");
       if (resBox && resBox.classList.contains("err")) {
         setSetupResultBox("setupDriveResultBox", "", "");
-      }
-    }
-    if (driveBox) {
-      const qFree = d.quota?.known ? ` · 剩余 ${escapeHtml(d.quota.free_text || "")}` : "";
-      if (d.available && !d.stale) {
-        driveBox.className = "result-box ok";
-        driveBox.innerHTML = `<strong>✓ Google Drive 已连接</strong>（目录 <code>gdrive:${escapeHtml(d.drive_dir || "LLM_Models")}</code>${qFree}${d.has_custom_client ? " · 已用自建 OAuth Client" : ""}）`;
-      } else if (d.configured) {
-        driveBox.className = "result-box err";
-        driveBox.innerHTML = `<strong>已保存 rclone.conf 但实时连接失败</strong>：${escapeHtml(d.error || "凭据可能过期，请重新粘贴或重新授权")}`;
-      } else {
-        driveBox.className = "result-box";
-        driveBox.innerHTML = `<strong>尚未配置 Google Drive</strong>：云盘属于可选项；绑定后可秒启私有模型，不绑定也可直接搜索 Hugging Face 公开模型。`;
       }
     }
     updateSetupFormVisibility();
@@ -12287,9 +12981,11 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("btnTopMore")?.setAttribute("aria-expanded", "false");
       return;
     }
-    const openModals = document.querySelectorAll(".modal-backdrop.open");
+    const openModals = [...document.querySelectorAll(".modal-backdrop.open")];
     if (openModals.length) {
-      openModals.forEach(m => closeModal(m.id));
+      openModals.sort((a, b) => (Number(getComputedStyle(a).zIndex) || 0) - (Number(getComputedStyle(b).zIndex) || 0));
+      const topModal = openModals[openModals.length - 1];
+      closeModal(topModal.id);
     } else if (App.configDrawerOpen) {
       closeConfigDrawer();
     } else if (App.orbOpen) {
@@ -12744,26 +13440,16 @@ document.addEventListener("DOMContentLoaded", () => {
       setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
     } finally { btn.disabled = false; }
   };
-  const doColabLogout = async ev => {
-    const btn = ev.currentTarget; btn.disabled = true;
+  const doColabLogout = () => {
     const aid = App.setup.colabAccountId || "default";
-    try {
-      const res = await apiRequest("/api/setup/colab/logout", {
-        method: "POST",
-        body: JSON.stringify({ account_id: aid }),
-      });
-      App.setup.colabRebindOpen = false;
-      if (Array.isArray(res.accounts)) App.accounts = res.accounts;
-      setSetupResultBox("setupColabResultBox", "", escapeHtml(res.msg || "已退出登录"));
-      showToast(res.msg || "已退出 Colab 登录");
-      await Promise.all([loadSetupStatus(), syncStatus()]);
-      renderMachineFleet();
-    } catch (err) {
-      setSetupResultBox("setupColabResultBox", "err", `✗ ${escapeHtml(err.message)}`);
-    } finally { btn.disabled = false; }
+    openCredClearModal("colab-one", aid);
   };
   document.getElementById("btnSetupColabLogout").onclick = doColabLogout;
   document.getElementById("btnSetupColabLogoutForm").onclick = doColabLogout;
+  const clearAllColabBtn = document.getElementById("btnSetupClearAllColab");
+  if (clearAllColabBtn) clearAllColabBtn.onclick = () => openCredClearModal("colab-all");
+  const execCredClearBtn = document.getElementById("btnCredClearExecute");
+  if (execCredClearBtn) execCredClearBtn.onclick = executeCredClearAction;
 
   // Google Drive 一键网页授权（默认推荐 · 托管内置 rclone，零安装免 GCP）
   document.getElementById("btnSetupDriveQuickStart").onclick = async ev => {
@@ -12930,26 +13616,11 @@ document.addEventListener("DOMContentLoaded", () => {
       await Promise.all([loadSetupStatus(), loadCatalog(false)]);
     } finally { btn.disabled = false; }
   };
-  const doDriveClear = async ev => {
-    const btn = ev.currentTarget; btn.disabled = true;
-    try {
-      stopDriveQuickPoll();
-      App.setup.driveQuickSessionId = "";
-      document.getElementById("setupDriveQuickUrlBox")?.classList.remove("show");
-      const res = await apiRequest("/api/setup/drive/clear", { method: "POST", body: JSON.stringify({}) });
-      document.getElementById("setupDriveRawInput").value = "";
-      resetDriveQuickUi();
-      App.setup.driveRebindOpen = false;
-      setSetupResultBox("setupDriveResultBox", "", escapeHtml(res.msg || "已解绑云盘"));
-      showToast("已解绑 Google Drive 云盘");
-      await Promise.all([loadSetupStatus(), loadCatalog(true), syncStatus()]);
-    } catch (err) {
-      setSetupResultBox("setupDriveResultBox", "err", `✗ ${escapeHtml(err.message)}`);
-      await Promise.all([loadSetupStatus(), loadCatalog(false)]);
-    } finally { btn.disabled = false; }
-  };
+  const doDriveClear = () => openCredClearModal("drive");
   document.getElementById("btnSetupDriveClear").onclick = doDriveClear;
   document.getElementById("btnSetupDriveClearBound").onclick = doDriveClear;
+  const driveClearTopBtn = document.getElementById("btnSetupDriveClearTop");
+  if (driveClearTopBtn) driveClearTopBtn.onclick = doDriveClear;
 
   // 访问入口（本机转发 / VPS+FRP）保存
   document.getElementById("btnSetupVpsSave").onclick = async ev => {
@@ -13270,48 +13941,6 @@ document.addEventListener("DOMContentLoaded", () => {
       isOrphan: true,
     });
   };
-  document.querySelectorAll("#targetMachinesSeg .target-count-btn").forEach(btn => {
-    btn.onclick = () => {
-      const maxM = Math.max(1, Number(App.maxMachines || 5));
-      const n = Math.max(1, Math.min(maxM, Number(btn.dataset.targetN || 1)));
-      syncCurrentDraftToActiveMachine();
-      if (n === App.draftMachines.length) return;
-      let blockedByAccounts = false;
-      while (App.draftMachines.length < n && App.draftMachines.length < maxM) {
-        const beforeLen = App.draftMachines.length;
-        addMachineSlot(true);
-        if (App.draftMachines.length === beforeLen) {
-          blockedByAccounts = true;
-          break;
-        }
-      }
-      if (blockedByAccounts) {
-        showToast("空闲 Colab 账号不足（硬限制 1 账号 1 台机器），请先在「账号与云盘」新增并授权更多 Google 账号");
-      }
-      let blockedByRunning = false;
-      while (App.draftMachines.length > n && App.draftMachines.length > 1) {
-        const lastIdx = App.draftMachines.length - 1;
-        const lastSid = getMachineSlotId(App.draftMachines[lastIdx], lastIdx);
-        if (isLiveSlotActive(getLiveSlotForId(lastSid))) {
-          blockedByRunning = true;
-          break;
-        }
-        App.draftMachines.pop();
-      }
-      if (blockedByRunning) {
-        showToast("末尾槽位正在运行中，请先停止该机器后再缩减台数");
-      }
-      App.draftTargetMachines = App.draftMachines.length;
-      if (App.activeMachineIdx >= App.draftMachines.length) {
-        switchActiveMachine(App.draftMachines.length - 1);
-      } else {
-        renderMachineFleet();
-        renderCockpit();
-      }
-      App.draftDirty = true;
-      if (App.policyLoaded) persistDraftConfig(true);
-    };
-  });
   document.getElementById("cfgKeepaliveMode").onchange = toggleStopFields;
   document.getElementById("cfgKeepaliveTorchEnabled").onchange = toggleStopFields;
   document.getElementById("btnPauseMain").onclick = ev => runBusy(ev.currentTarget, async () => {

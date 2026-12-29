@@ -251,6 +251,7 @@ stop_keepalive_procs() {
     rm -f "$pf"
   done
   pkill -f "$ROOT/scripts/ninfer/keepalive.sh" 2>/dev/null || true
+  rm -f "$PRIVATE_DIR"/keepalive-*.meta.json 2>/dev/null || true
 }
 
 stop_children() {

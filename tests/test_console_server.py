@@ -1216,18 +1216,20 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         failed_proc = mock.Mock(returncode=1, stdout="", stderr="403 RATE_LIMIT_EXCEEDED")
         server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] = 0.0
         with mock.patch.object(server.model_catalog.shutil, "which", return_value="/usr/local/bin/rclone"), \
-             mock.patch.object(server.model_catalog.subprocess, "run", return_value=failed_proc) as run_mock:
+             mock.patch.object(server.model_catalog.subprocess, "run", return_value=failed_proc) as run_mock, \
+             mock.patch.object(server.model_catalog.time, "sleep"):
             cat = server.model_catalog.build_drive_models_catalog(self.private_dir, force=True)
             self.assertTrue(cat["available"])
             self.assertTrue(cat["stale"])
             self.assertIn("403", cat["error"])
-            self.assertEqual(run_mock.call_count, 1)
+            # 非鉴权瞬时限流触发 1 次自动短退避重试（1 + 1 = 2 次调用）
+            self.assertEqual(run_mock.call_count, 2)
 
             # 模拟经过 50 秒（> STALE_TTL 45s 但 < 正常 TTL 300s），应触发重新扫描
             server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] -= 50.0
             cat2 = server.model_catalog.build_drive_models_catalog(self.private_dir, force=False)
             self.assertTrue(cat2["stale"])
-            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(run_mock.call_count, 4)
 
             # 真实 HTTP 接缝校验：/api/catalog 与 /api/drive-models 必须完整透出 stale=True 与 error
             st_cat, _, raw_cat = self.request("GET", "/api/catalog?force=0")
@@ -1251,7 +1253,7 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
             calls_before = run_mock.call_count
             server.model_catalog.DRIVE_INDEX_CACHE["checked_monotonic"] -= 50.0
             server.model_catalog.build_drive_models_catalog(self.private_dir, force=False)
-            self.assertEqual(run_mock.call_count, calls_before + 1)
+            self.assertEqual(run_mock.call_count, calls_before + 2)
 
     def test_restore_cache_remote_size_flags_and_probe_error_skips_upload(self):
         """OCR 回归 #6 + v6.1：drive_api_remote_size 携带精简 fields 参数，探测超时/异常(-1)时跳过上传避免重复覆盖。"""
@@ -2158,7 +2160,8 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
             "btnStopOrphanMain",
             "clusterSlotsBar",
             "clusterSlotsGrid",
-            "targetMachinesSeg",
+            "machineFleetGrid",
+            "btnAddMachineSlot",
             "cfgKeepaliveMode",
             "cfgKeepaliveTorchEnabled",
             "cfgKeepaliveTorchInterval",
@@ -2167,7 +2170,10 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
             "adopt_orphan",
             "stop_orphan",
         ):
-            self.assertIn(token, html, f"前端缺少 v6.0 关键钩子：{token}")
+            self.assertIn(token, html, f"前端缺少关键钩子：{token}")
+        # v6.3.2：1 账号 1 机多账号编排架构下，单机抽屉内已移除过时的多台并行台数控件
+        self.assertNotIn("targetCountBar", html)
+        self.assertNotIn("targetMachinesSeg", html)
 
     def test_v61_logs_dynamic_keepalive_no_120_truncation_and_raw_mode(self):
         """v6.1 回归：动态扫描任意会话与宿主机保活日志、解除 120 行硬截断、支持原文模式与无错排时间戳。"""

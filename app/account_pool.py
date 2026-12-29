@@ -329,6 +329,23 @@ def build_account_env(private_dir, account_id, base_env=None):
     return env
 
 
+def _default_plaintext_keyring_paths():
+    """返回 default 主账号可能存在的 PlaintextKeyring 文件路径列表（统一兼容 XDG_DATA_HOME 与 ~/.local/share）。"""
+    candidates = []
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        candidates.append(Path(xdg_data).expanduser() / "python_keyring" / "keyring_pass.cfg")
+    candidates.append(Path(os.path.expanduser("~")) / ".local" / "share" / "python_keyring" / "keyring_pass.cfg")
+    seen = set()
+    uniq = []
+    for p in candidates:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(p)
+    return uniq
+
+
 def has_account_token(private_dir, account_id):
     """快速判断该账号沙箱中是否存在本地 OAuth 凭据（不触发网络请求）。"""
     aid, ok = parse_account_id(account_id)
@@ -336,22 +353,24 @@ def has_account_token(private_dir, account_id):
         return False
     if aid == DEFAULT_ACCOUNT_ID:
         home = Path(os.path.expanduser("~"))
+        kr_candidates = _default_plaintext_keyring_paths()
     else:
         home = get_account_home(private_dir, aid)
         if home is None or not home.is_dir():
             return False
+        kr_candidates = [home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"]
 
-    kr_file = home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
-    if kr_file.is_file():
-        try:
-            cp = configparser.ConfigParser(interpolation=None)
-            cp.read(str(kr_file), encoding="utf-8")
-            if cp.has_section("google-colab-cli"):
-                tok_val = (cp.get("google-colab-cli", "oauth_token", fallback="") or "").strip()
-                if tok_val:
-                    return True
-        except (OSError, configparser.Error):
-            pass
+    for kr_file in kr_candidates:
+        if kr_file.is_file():
+            try:
+                cp = configparser.ConfigParser(interpolation=None)
+                cp.read(str(kr_file), encoding="utf-8")
+                if cp.has_section("google-colab-cli"):
+                    tok_val = (cp.get("google-colab-cli", "oauth_token", fallback="") or "").strip()
+                    if tok_val:
+                        return True
+            except (OSError, configparser.Error):
+                pass
     legacy = home / ".config" / "colab-cli" / "token.json"
     if legacy.is_file() and legacy.stat().st_size > 10:
         return True
@@ -433,29 +452,165 @@ def save_account_oauth_token(private_dir, account_id, token_json):
                 pass
 
 
-def clear_account_oauth_token(private_dir, account_id):
-    """清除指定账号隔离 keyring 与遗留 token.json（绝不影响其他账号）。"""
-    aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
-    env = build_account_env(private_dir, aid)
+def get_account_project_cache_path(private_dir, account_id):
+    """返回指定账号的 GCP 项目缓存文件路径（default 在 private/，子账号在隔离 home 下）。"""
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        raise ValueError(f"非法账号标识：{account_id!r}")
+    if aid == DEFAULT_ACCOUNT_ID:
+        return Path(private_dir) / "colab-api-project.txt"
+    home = get_account_home(private_dir, aid)
+    if home is None:
+        return Path(private_dir) / "colab-api-project.txt"
+    return home / "colab-api-project.txt"
+
+
+def get_account_rate_cache_path(private_dir, account_id):
+    """返回指定账号的 API 退避冷却文件路径（与 acquire-gpu.sh / slot_worker.py 严格一致）。"""
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        raise ValueError(f"非法账号标识：{account_id!r}")
+    if aid == DEFAULT_ACCOUNT_ID:
+        return Path(private_dir) / ".colab-api-rate.json"
+    return Path(private_dir) / f".colab-api-rate-{aid}.json"
+
+
+def has_account_project_cache(private_dir, account_id):
+    """检查指定账号是否存在本地 GCP 项目缓存文件（非法 ID 安全返回 False）。"""
+    try:
+        p = get_account_project_cache_path(private_dir, account_id)
+        return p.is_file() and p.stat().st_size > 0
+    except (OSError, ValueError):
+        return False
+
+
+def has_account_rate_cache(private_dir, account_id):
+    """检查指定账号是否存在本地 API 退避冷却文件（非法 ID 安全返回 False）。"""
+    try:
+        p = get_account_rate_cache_path(private_dir, account_id)
+        return p.is_file() and p.stat().st_size > 0
+    except (OSError, ValueError):
+        return False
+
+
+def clear_account_local_caches(private_dir, account_id, clear_project_cache=True):
+    """清除指定账号的本地项目缓存与退避冷却文件，返回 (cleared_items, errors)（绝不触动 .ssh）。"""
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        return [], [f"非法账号标识：{account_id}"]
+    cleared_items = []
+    errors = []
+    if clear_project_cache:
+        try:
+            proj_path = get_account_project_cache_path(private_dir, aid)
+            if proj_path.is_file():
+                try:
+                    proj_path.unlink()
+                    cleared_items.append("colab-api-project.txt")
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    errors.append(f"删除 {proj_path.name} 失败：{exc.strerror or type(exc).__name__}")
+        except (OSError, ValueError) as exc:
+            errors.append(f"定位项目缓存失败：{type(exc).__name__}")
+    try:
+        rate_path = get_account_rate_cache_path(private_dir, aid)
+        if rate_path.is_file():
+            try:
+                rate_path.unlink()
+                cleared_items.append("API 退避冷却状态")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                errors.append(f"删除 {rate_path.name} 失败：{exc.strerror or type(exc).__name__}")
+    except (OSError, ValueError) as exc:
+        errors.append(f"定位冷却缓存失败：{type(exc).__name__}")
+    return cleared_items, errors
+
+
+def _strip_plaintext_keyring_token(kr_file: Path):
+    """直接清理 PlaintextKeyring 文件中的 google-colab-cli oauth_token（无 colab_cli 依赖兜底）。"""
+    if not kr_file.is_file():
+        return False, ""
+    try:
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(str(kr_file), encoding="utf-8")
+        if not cp.has_section("google-colab-cli") or not cp.has_option("google-colab-cli", "oauth_token"):
+            return False, ""
+        cp.remove_option("google-colab-cli", "oauth_token")
+        if not cp.options("google-colab-cli"):
+            cp.remove_section("google-colab-cli")
+        if not cp.sections():
+            kr_file.unlink(missing_ok=True)
+        else:
+            tmp = kr_file.parent / f".{kr_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    cp.write(fh)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, kr_file)
+                os.chmod(kr_file, 0o600)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        return True, ""
+    except (OSError, configparser.Error) as exc:
+        return False, f"清理 keyring_pass.cfg 失败：{type(exc).__name__}"
+
+
+def clear_account_oauth_token_detailed(private_dir, account_id):
+    """清除指定非默认账号隔离 keyring 与遗留 token.json，返回 (cleared, error_msg)。
+    若隔离 home 不存在则直接返回 (False, '')，绝不重建已删沙箱或触发 .ssh 生成。
+    """
+    aid, ok = parse_account_id(account_id)
+    if not ok:
+        return False, f"非法账号标识：{account_id}"
+    if aid == DEFAULT_ACCOUNT_ID:
+        return False, ""
+    home = get_account_home(private_dir, aid)
+    if home is None or not home.is_dir():
+        return False, ""
+
+    cleared = False
+    errors = []
+    kr_file = home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+    legacy_file = home / ".config" / "colab-cli" / "token.json"
+
+    # 1) 优先用隔离环境内的 keyring 删除（缺包时绝不崩溃，平滑回退直接文件清理）
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+    env["XDG_CACHE_HOME"] = str(home / ".cache")
+    env["PYTHON_KEYRING_BACKEND"] = "keyrings.alt.file.PlaintextKeyring"
     helper = (
-        "import os, keyring\n"
-        "from colab_cli import auth as cli_auth\n"
+        "import os\n"
         "cleared = False\n"
-        "svc = getattr(cli_auth, 'KEYRING_SERVICE_NAME', 'google-colab-cli')\n"
-        "usr = getattr(cli_auth, 'KEYRING_USERNAME', 'oauth_token')\n"
+        "err = ''\n"
+        "svc, usr = 'google-colab-cli', 'oauth_token'\n"
         "try:\n"
-        "    keyring.delete_password(svc, usr)\n"
-        "    cleared = True\n"
+        "    from colab_cli import auth as cli_auth\n"
+        "    svc = getattr(cli_auth, 'KEYRING_SERVICE_NAME', svc)\n"
+        "    usr = getattr(cli_auth, 'KEYRING_USERNAME', usr)\n"
         "except Exception:\n"
         "    pass\n"
-        "lp = os.path.expanduser('~/.config/colab-cli/token.json')\n"
-        "if os.path.exists(lp):\n"
+        "try:\n"
+        "    import keyring\n"
+        "    from keyring.errors import PasswordDeleteError\n"
         "    try:\n"
-        "        os.unlink(lp)\n"
+        "        keyring.delete_password(svc, usr)\n"
         "        cleared = True\n"
-        "    except OSError:\n"
+        "    except PasswordDeleteError:\n"
         "        pass\n"
-        "print('CLEARED' if cleared else 'NONE')\n"
+        "    except Exception as exc:\n"
+        "        err = f'{type(exc).__name__}: {exc}'\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "print('CLEARED' if cleared else ('ERR:' + err if err else 'NONE'))\n"
     )
     try:
         proc = subprocess.run(
@@ -465,9 +620,44 @@ def clear_account_oauth_token(private_dir, account_id):
             text=True,
             timeout=20,
         )
-        return proc.returncode == 0 and "CLEARED" in (proc.stdout or "")
-    except Exception:
-        return False
+        out_line = (proc.stdout or "").strip()
+        if proc.returncode == 0 and out_line == "CLEARED":
+            cleared = True
+        elif out_line.startswith("ERR:"):
+            errors.append(out_line[4:].strip())
+    except Exception as exc:
+        errors.append(f"清理子账号 keyring 异常：{type(exc).__name__}")
+
+    # 2) 兜底直接清理 PlaintextKeyring 文件（兼容缺 colab_cli/keyring 环境）
+    if kr_file.is_file():
+        stripped, strip_err = _strip_plaintext_keyring_token(kr_file)
+        if stripped:
+            cleared = True
+            errors.clear()
+        elif strip_err:
+            errors.append(strip_err)
+
+    # 3) 清理遗留 token.json
+    if legacy_file.is_file():
+        try:
+            legacy_file.unlink()
+            cleared = True
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append(f"删除 token.json 失败：{exc.strerror or type(exc).__name__}")
+
+    if errors:
+        return cleared, "; ".join(errors)
+    if has_account_token(private_dir, aid):
+        return cleared, "子账号本地凭据仍存在，清除未生效"
+    return cleared, ""
+
+
+def clear_account_oauth_token(private_dir, account_id):
+    """清除指定账号隔离 keyring 与遗留 token.json（绝不影响其他账号）。"""
+    cleared, _err = clear_account_oauth_token_detailed(private_dir, account_id)
+    return cleared
 
 
 def run_colab_cli_for_account(private_dir, account_id, args, timeout=20):
