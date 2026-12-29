@@ -6340,7 +6340,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.0</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.1</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -6658,7 +6658,7 @@ main.container {
             <span class="editing-slot-pill" id="modelEditingSlotTag" style="display:none;">正在配置：机器 #1</span>
           </div>
           <div class="segmented" role="tablist" aria-label="模型来源切换">
-            <button type="button" class="seg-btn active" id="tabSrcDrive" data-src="drive" role="tab" aria-selected="true">云盘秒启</button>
+            <button type="button" class="seg-btn active" id="tabSrcDrive" data-src="drive" role="tab" aria-selected="true">云盘缓存</button>
             <button type="button" class="seg-btn" id="tabSrcHf" data-src="hf" role="tab" aria-selected="false">搜 Hugging Face</button>
           </div>
         </div>
@@ -6717,7 +6717,7 @@ main.container {
             <button type="button" class="quick-chip" data-hf-q="LTX-2" data-hf-q-mod="video">🎬 LTX-2</button>
           </div>
 
-          <div class="drive-bar" id="hfStatusBar">自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿秒启。</div>
+          <div class="drive-bar" id="hfStatusBar">自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿优先复用。</div>
           <div class="model-scroll" id="hfRepoList"></div>
         </div>
 
@@ -6806,7 +6806,7 @@ main.container {
           <div class="toggle-row" id="toggleAutoCache" role="switch" aria-checked="true" tabindex="0">
             <div>
               <div class="toggle-title">首次从 Hugging Face 下载后，顺手存一份到我的云盘</div>
-              <div class="toggle-sub">先上线对外服务，后台低优先级原子回传至 <code id="autoCacheDriveDirLabel">gdrive:LLM_Models</code>，下次秒启</div>
+              <div class="toggle-sub">先上线对外服务，后台低优先级原子回传至 <code id="autoCacheDriveDirLabel">gdrive:LLM_Models</code>，下次开机直连恢复</div>
               <div class="quota-fit-hint ok" id="driveQuotaFitHint">正在检测云盘剩余容量…</div>
             </div>
             <div class="switch on" id="autoCacheKnob"></div>
@@ -7524,7 +7524,7 @@ main.container {
           <span class="wizard-step-num" id="wizStepNum2">2</span>
           <span class="wizard-step-info">
             <span class="wizard-step-label">Drive 云盘</span>
-            <span class="wizard-step-sub" id="wizStepSub2">可选 · 模型秒启</span>
+            <span class="wizard-step-sub" id="wizStepSub2">可选 · 缓存复用</span>
           </span>
         </button>
         <button type="button" class="wizard-step-btn modal-tab-btn" data-setup-pane="setupPaneVps" id="wizStepBtn3">
@@ -7633,7 +7633,7 @@ main.container {
             </div>
             <div class="wizard-intro-card is-accent">
               <strong>🔵 配了有什么用？</strong>
-              ① 运行你云盘里的私有大模型；② 30GB+ 公开模型首次下载后顺手存一份到云盘，下次开机 30 秒秒启。
+              ① 运行云盘里的私有大模型，并缓存 ~1GB 预编译环境（约 30~45 秒恢复，免去几十分钟现场编译）；② 公开模型首次从 HF 下载后可顺手存云盘防限流断连，下次开机直连稳定恢复（30GB+ 约 7~10 分钟，中小模型约 1~4 分钟）。
             </div>
           </div>
 
@@ -7887,7 +7887,7 @@ main.container {
         <div class="update-meta-grid">
           <div class="update-meta-card">
             <div class="update-meta-label">当前运行版本</div>
-            <div class="update-meta-val mono" id="updateCurVer">v6.4.0</div>
+            <div class="update-meta-val mono" id="updateCurVer">v6.4.1</div>
           </div>
           <div class="update-meta-card" id="updateLatestCard">
             <div class="update-meta-label">远程最新版本</div>
@@ -8059,7 +8059,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.4.0",
+  version: "6.4.1",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -9501,7 +9501,7 @@ if (darkMql) {
 
 /* ===== 模型与显卡直选工作台渲染 ===== */
 function drivePillHtml(status, label) {
-  if (status === "hit") return `<span class="pill ok">⚡ 云盘已有 · 秒启</span>`;
+  if (status === "hit") return `<span class="pill ok">⚡ 云盘已有 · 优先复用</span>`;
   if (status === "size_mismatch") return `<span class="pill danger">⚠ 云盘文件残损 · 将重下</span>`;
   return `<span class="pill warn">☁️ ${escapeHtml(label || "首次从 HF 下载")}</span>`;
 }
@@ -10073,7 +10073,7 @@ function buildClientSlotChecks(m, idx, acct, ls) {
       if (fit && fit.needed && !fit.sufficient) {
         checks.push({ id: "source", label: "模型来源", state: "fail", detail: fit.reason || "共享云盘剩余空间不足", fix: "drive_space" });
       } else {
-        checks.push({ id: "source", label: "模型来源", state: "ok", detail: mod.drive_status === "hit" ? "云盘已命中 · 秒启" : (pureHf ? "HF 下载 · 上线后自动回传云盘" : "云盘已连接"), fix: "" });
+        checks.push({ id: "source", label: "模型来源", state: "ok", detail: mod.drive_status === "hit" ? "云盘已命中 · 优先复用" : (pureHf ? "HF 下载 · 上线后自动回传云盘" : "云盘已连接"), fix: "" });
       }
     } else if (dd.available && dd.stale) {
       checks.push({ id: "source", label: "模型来源", state: "fail", detail: "云盘实时扫描失败（暂用快照），请刷新云盘", fix: "drive" });
@@ -10481,7 +10481,7 @@ function renderDriveModels() {
           <div class="setup-empty-desc">
             ${dd.refreshing
               ? "扫描完成后会自动刷新本列表，期间你可以先切换「搜 Hugging Face」挑选模型。"
-              : "未在该目录中发现 .gguf 或 .ninfer 权重文件。你可以前往「搜 Hugging Face」挑选公开模型（开启下方自动回传后下次即可云盘秒启），或在配置中心更换云盘目录名。"}
+              : "未在该目录中发现 .gguf 或 .ninfer 权重文件。你可以前往「搜 Hugging Face」挑选公开模型（开启下方自动回传后下次即可从云盘直连复用），或在配置中心更换云盘目录名。"}
           </div>
           <div class="setup-empty-actions">
             <button type="button" class="btn btn-primary btn-sm" id="btnEmptyDirGotoHf">去搜 Hugging Face 模型</button>
@@ -12321,7 +12321,7 @@ function buildMachineCardHtml(r, m, idx, ctx) {
       logLine = ls?.deploy_substage || "正在自动载入模型…";
     } else {
       const railNowTitle = isPausedSlot ? "已暂停" : "排队抢卡";
-      rail = `<div class="rail"><div class="rs now"><b><span class="pill-dot${isPausedSlot ? "" : " is-pulsing"}"></span>${railNowTitle}</b><small class="mono" ${sinceAttr(ls?.acquire_started_at, "已排队 ")}>${escapeHtml(Number(ls?.acquire_started_at) > 0 ? `已排队 ${elapsed(ls.acquire_started_at)}` : "排队中…")}</small></div><div class="rs todo"><b>载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (driveHit ? "云盘命中 · 秒启" : "HF 下载 + 守护")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
+      rail = `<div class="rail"><div class="rs now"><b><span class="pill-dot${isPausedSlot ? "" : " is-pulsing"}"></span>${railNowTitle}</b><small class="mono" ${sinceAttr(ls?.acquire_started_at, "已排队 ")}>${escapeHtml(Number(ls?.acquire_started_at) > 0 ? `已排队 ${elapsed(ls.acquire_started_at)}` : "排队中…")}</small></div><div class="rs todo"><b>载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (driveHit ? "云盘命中 · 优先复用" : "HF 下载 + 守护")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
       const nextAt = Number(ls?.next_retry_at || ls?.retry_at || 0);
       const tryCount = Number(ls?.attempts_round || ls?.round || 0);
       const retryLabel = isPausedSlot ? "已暂停" : (nextAt > 0 ? formatRetryCountdown(nextAt) : "持续抢占中");
@@ -12863,7 +12863,7 @@ function updateEnvironmentStrip() {
       fitHintEl.className = "quota-fit-hint ok";
       fitHintEl.textContent = q.known
         ? `✓ 当前模型云盘已命中无需回传（云盘剩余 ${q.free_text}）`
-        : "✓ 当前模型云盘已命中，直接秒启无需重复存储";
+        : "✓ 当前模型云盘已命中，将优先直连复用无需重复存储";
     } else if (!fit.sufficient) {
       fitHintEl.className = "quota-fit-hint err";
       fitHintEl.textContent = `✗ ${fit.reason}`;
@@ -14417,7 +14417,7 @@ async function syncStatus() {
           kind: "ok",
           key: `acquired:${App.session}:${App.round}:${nowTimeStr}`,
           title: `已抢到显卡：${App.session}（${nowTimeStr}）`,
-          detail: "正在自动载入模型并拉起守护进程（约 1~3 分钟上线），请勿误点停止释放！",
+          detail: "正在自动载入模型并拉起守护进程（按模型体积约需 2~10 分钟上线），请勿误点停止释放！",
           titlePrefix: `【🎉已抢到 ${App.session}】`,
           tone: "acquired",
           showLog: true,
@@ -15067,7 +15067,7 @@ function updateWizardNavUi() {
   if (s2Num) setTextIfChanged(s2Num, driveDone ? "✓" : "2");
   if (s2Sub) {
     const qFree = data?.drive?.quota?.known ? ` · 剩 ${data.drive.quota.free_text}` : "";
-    setTextIfChanged(s2Sub, driveDone ? `已连通${qFree}` : "可选 · 模型秒启");
+    setTextIfChanged(s2Sub, driveDone ? `已连通${qFree}` : "可选 · 缓存复用");
   }
 
   const s3Btn = document.getElementById("wizStepBtn3");
@@ -15410,7 +15410,7 @@ function renderDriveStateCard(d) {
     if (titleEl) titleEl.textContent = "Google Drive 未配置（无本地凭据残留）";
     if (badgeEl) { badgeEl.className = "pill"; badgeEl.textContent = "干净免云盘态"; }
     if (descEl) {
-      descEl.textContent = "所有 Hugging Face 公开模型均可直接运行；如需秒启私有模型或自动回传，再按下方授权。";
+      descEl.textContent = "所有 Hugging Face 公开模型均可直接运行；如需运行私有模型、复用预编译环境或自动回传缓存，再按下方授权。";
     }
     if (clearBtn) { clearBtn.disabled = true; clearBtn.textContent = "已清空"; }
   }
@@ -16931,7 +16931,7 @@ document.addEventListener("DOMContentLoaded", () => {
           b.setAttribute("aria-pressed", String(act));
         });
         const bar = document.getElementById("hfStatusBar");
-        if (bar) bar.textContent = "自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿秒启。";
+        if (bar) bar.textContent = "自动标注文本/视觉/图片/视频模态；支持公开模型与可选 HF_TOKEN 解锁门控仓，云盘命中将标绿优先复用。";
         renderHfRepos();
         return;
       }

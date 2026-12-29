@@ -1416,7 +1416,7 @@ def enrich_model_with_drive(model, drive_files_by_name):
 
     if statuses and all(s == "hit" for s in statuses):
         m["drive_status"] = "hit"
-        m["drive_label"] = "Drive 已缓存 · 秒级复用"
+        m["drive_label"] = "Drive 已缓存 · 优先复用"
     elif any(s == "size_mismatch" for s in statuses):
         m["drive_status"] = "size_mismatch"
         m["drive_label"] = "Drive 同名文件大小不一致 · 将重下修复"
@@ -2124,7 +2124,7 @@ def _build_diffusers_variant_entries(repo, meta, tree, modality, drive_map):
         }
         d_status, d_entry = check_asset_drive_status(asset, drive_map)
         drive_label = {
-            "hit": "Drive 已缓存 · 秒级复用",
+            "hit": "Drive 已缓存 · 优先复用",
             "size_mismatch": "Drive 同名文件大小不一致 · 将重下修复",
             "miss": "Drive 未缓存 · 首次从 HF 下载",
         }[d_status]
@@ -2618,7 +2618,7 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
         }
         d_status, d_entry = check_asset_drive_status(asset, drive_map)
         drive_label = {
-            "hit": "Drive 已缓存 · 秒级复用",
+            "hit": "Drive 已缓存 · 优先复用",
             "size_mismatch": "Drive 同名文件大小不一致 · 将重下修复",
             "miss": "Drive 未缓存 · 首次从 HF 下载",
         }[d_status]

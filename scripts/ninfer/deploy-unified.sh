@@ -340,7 +340,7 @@ ssh_exec bash -lc "
 " >>"$LOG" 2>&1
 REMOTE_DEPLOY_STARTED=1
 
-note "等待部署完成（Drive 缓存命中约 1~3 分钟，首次 HF 下载视模型体积而定）"
+note "等待部署完成（Drive 缓存恢复视体积约 2~10 分钟，30GB+ 模型约 7~10 分钟；首次 HF 下载视网络而定）"
 DEPLOY_POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-30}"
 [[ "$DEPLOY_POLL_INTERVAL" =~ ^[0-9]+$ ]] || DEPLOY_POLL_INTERVAL=30
 DEPLOY_CRASH_STREAK_LIMIT="${DEPLOY_CRASH_STREAK_LIMIT:-6}"
