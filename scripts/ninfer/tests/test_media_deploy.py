@@ -906,6 +906,290 @@ class SuperviseAndDeployScriptTest(unittest.TestCase):
         self.assertFalse(slot_worker.is_quota_cap_error("[colab-api] NO_RUNTIMES (allocating H100, code=8)"))
         self.assertFalse(slot_orchestrator.is_quota_cap_error("[colab-api] RESOURCE_EXHAUSTED"))
 
+    def _prepare_vllm_omni_remote_fixture(self, name):
+        content_root = self.root / f"omni_{name}"
+        hf_dir = self.root / f"omni_hf_{name}"
+        drv_dir = self.root / f"omni_drv_{name}"
+        model_dir = content_root / "models" / "wan2-2-ti2v-5b-diffusers.diffusers"
+        model_dir.mkdir(parents=True)
+        (content_root / "logs").mkdir(parents=True)
+        (model_dir / "model_index.json").write_text("{}", encoding="utf-8")
+        (model_dir / "weights.safetensors").write_bytes(b"okweights")
+        (model_dir / ".complete").write_text("ok\n", encoding="utf-8")
+        (content_root / "restore_cache.py").write_text(
+            (NINFER_DIR / "restore_cache.py").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        marker_out = self.root / f"omni_supervise_{name}.txt"
+        (content_root / "supervise.py").write_text(
+            f"from pathlib import Path\nPath({str(marker_out)!r}).write_text('started', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        spec = {
+            "schema_version": 2,
+            "engine": "vllm-omni",
+            "modality": "video",
+            "model_id": "wan2-2-ti2v-5b-diffusers",
+            "auto_cache_drive": False,
+            "hf_auth_required": False,
+            "assets": [
+                {
+                    "role": "diffusers_repo",
+                    "name": "wan2-2-ti2v-5b-diffusers.diffusers",
+                    "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                    "size": len(b"okweights"),
+                },
+            ],
+        }
+        (content_root / "deploy-spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        env = dict(os.environ)
+        env.update({
+            "COLAB_CONTENT_ROOT": str(content_root),
+            "COLAB_HF_TOKEN_DIR": str(hf_dir),
+            "COLAB_DRIVE_API_DIR": str(drv_dir),
+            "NINFER_DEPLOY_ID": f"deploy-omni-{name}",
+            "DEPLOY_DISK_HEADROOM_BYTES": "0",
+            "DEPLOY_DISK_FREE_BYTES_OVERRIDE": str(10 * 1024**3),
+        })
+        return content_root, marker_out, env
+
+    def test_vllm_omni_uv_venv_and_matching_versions(self):
+        content_root, marker_out, env = self._prepare_vllm_omni_remote_fixture("uv")
+        uv_log = self.root / "uv_calls.log"
+        fake_uv = self.root / "fake_uv"
+        fake_uv.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                set -euo pipefail
+                printf '%s\\n' "$*" >> {str(uv_log)!r}
+                if [ "${{1:-}}" = "pip" ] && [ "${{2:-}}" = "install" ] && [ "${{3:-}}" = "--help" ]; then
+                  echo "Usage: uv pip install --torch-backend <BACKEND>"
+                  exit 0
+                fi
+                if [ "${{1:-}}" = "venv" ]; then
+                  target="${{@: -1}}"
+                  mkdir -p "${{target}}/bin"
+                  cat > "${{target}}/bin/python" <<'EOF'
+                #!/bin/sh
+                if [ -f "$(dirname "$0")/.installed" ]; then
+                  exit 0
+                fi
+                exit 1
+                EOF
+                  chmod +x "${{target}}/bin/python"
+                  exit 0
+                fi
+                if [ "${{1:-}}" = "pip" ] && [ "${{2:-}}" = "install" ]; then
+                  py_path=""
+                  prev=""
+                  for arg in "$@"; do
+                    if [ "$prev" = "--python" ]; then
+                      py_path="$arg"
+                      break
+                    fi
+                    prev="$arg"
+                  done
+                  bin_dir="$(dirname "$py_path")"
+                  touch "${{bin_dir}}/.installed"
+                  printf '#!/bin/sh\\nexit 0\\n' > "${{bin_dir}}/vllm"
+                  chmod +x "${{bin_dir}}/vllm"
+                  exit 0
+                fi
+                exit 1
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_uv.chmod(0o755)
+        env["COLAB_UV_BIN"] = str(fake_uv)
+
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified-remote.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        log_txt = (content_root / "logs" / "deploy-unified.log").read_text(encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, log_txt)
+        self.assertEqual(marker_out.read_text(encoding="utf-8"), "started")
+        calls = uv_log.read_text(encoding="utf-8")
+        self.assertIn("venv --seed", calls)
+        self.assertIn("--torch-backend=auto", calls)
+        self.assertIn("vllm==0.34.0", calls)
+        self.assertIn("vllm-omni==0.34.0", calls)
+        self.assertNotIn("vllm-omni==0.1.0", calls)
+
+    def test_vllm_omni_ensurepip_failure_recovers_via_apt_and_rebuilds_broken_venv(self):
+        content_root, marker_out, env = self._prepare_vllm_omni_remote_fixture("apt_fallback")
+        # 预置半残虚拟环境：有 bin/vllm，但 import vllm, vllm_omni 失败，必须自动清理重建
+        broken_bin = content_root / "vllm-omni-venv" / "bin"
+        broken_bin.mkdir(parents=True)
+        (broken_bin / "vllm").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (broken_bin / "vllm").chmod(0o755)
+        (broken_bin / "python").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (broken_bin / "python").chmod(0o755)
+
+        apt_flag = self.root / "apt_venv_installed.flag"
+        pip_log = self.root / "pip_apt_calls.log"
+        apt_log = self.root / "apt_calls.log"
+
+        fake_apt = self.root / "fake_apt_get"
+        fake_apt.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                printf '%s\\n' "$*" >> {str(apt_log)!r}
+                if [[ "$*" == *"install"* && "$*" == *"-venv"* ]]; then
+                  touch {str(apt_flag)!r}
+                fi
+                exit 0
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_apt.chmod(0o755)
+
+        fake_py = self.root / "fake_python3"
+        fake_py.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                if [ "${{1:-}}" = "-c" ] && [[ "${{2:-}}" == *"version_info.major"* ]]; then
+                  echo "3.12"
+                  exit 0
+                fi
+                if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "venv" ]; then
+                  if [ ! -f {str(apt_flag)!r} ]; then
+                    echo "Error: Command '['${{3}}/bin/python3', '-m', 'ensurepip', '--upgrade', '--default-pip']' returned non-zero exit status 1." >&2
+                    exit 1
+                  fi
+                  target="${{3}}"
+                  mkdir -p "${{target}}/bin"
+                  cat > "${{target}}/bin/python" <<'EOF'
+                #!/bin/sh
+                if [ -f "$(dirname "$0")/.installed" ]; then
+                  exit 0
+                fi
+                exit 1
+                EOF
+                  chmod +x "${{target}}/bin/python"
+                  cat > "${{target}}/bin/pip" <<'EOF'
+                #!/bin/bash
+                printf '%s\\n' "$*" >> {str(pip_log)!r}
+                if [[ "$*" == *"vllm=="* && "$*" == *"vllm-omni=="* ]]; then
+                  touch "$(dirname "$0")/.installed"
+                  printf '#!/bin/sh\\nexit 0\\n' > "$(dirname "$0")/vllm"
+                  chmod +x "$(dirname "$0")/vllm"
+                fi
+                exit 0
+                EOF
+                  chmod +x "${{target}}/bin/pip"
+                  exit 0
+                fi
+                exec /usr/bin/env python3 "$@"
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+
+        env["COLAB_UV_BIN"] = "none"
+        env["COLAB_PYTHON_BIN"] = str(fake_py)
+        env["COLAB_APT_GET_BIN"] = str(fake_apt)
+
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified-remote.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        log_txt = (content_root / "logs" / "deploy-unified.log").read_text(encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, log_txt)
+        self.assertEqual(marker_out.read_text(encoding="utf-8"), "started")
+        self.assertIn("python3.12-venv", apt_log.read_text(encoding="utf-8"))
+        pip_calls = pip_log.read_text(encoding="utf-8")
+        self.assertIn("vllm==0.34.0", pip_calls)
+        self.assertIn("vllm-omni==0.34.0", pip_calls)
+
+    def test_vllm_omni_ensurepip_and_apt_fail_recovers_via_without_pip(self):
+        content_root, marker_out, env = self._prepare_vllm_omni_remote_fixture("without_pip")
+        pip_log = self.root / "pip_without_calls.log"
+        get_pip_file = self.root / "fake_get_pip.py"
+        get_pip_file.write_text("# stub get-pip.py\n", encoding="utf-8")
+
+        fake_apt = self.root / "fake_apt_fail"
+        fake_apt.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_apt.chmod(0o755)
+
+        fake_py = self.root / "fake_py_without_pip"
+        fake_py.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                if [ "${{1:-}}" = "-c" ] && [[ "${{2:-}}" == *"version_info.major"* ]]; then
+                  echo "3.12"
+                  exit 0
+                fi
+                if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "venv" ]; then
+                  if [ "${{3:-}}" = "--without-pip" ]; then
+                    target="${{4}}"
+                    mkdir -p "${{target}}/bin"
+                    cat > "${{target}}/bin/python" <<'EOF'
+                #!/bin/bash
+                if [[ "${{1:-}}" == *get-pip* ]]; then
+                  cat > "$(dirname "$0")/pip" <<'PIP'
+                #!/bin/bash
+                printf '%s\\n' "$*" >> {str(pip_log)!r}
+                if [[ "$*" == *"vllm=="* && "$*" == *"vllm-omni=="* ]]; then
+                  touch "$(dirname "$0")/.installed"
+                  printf '#!/bin/sh\\nexit 0\\n' > "$(dirname "$0")/vllm"
+                  chmod +x "$(dirname "$0")/vllm"
+                fi
+                exit 0
+                PIP
+                  chmod +x "$(dirname "$0")/pip"
+                  exit 0
+                fi
+                if [ -f "$(dirname "$0")/.installed" ]; then
+                  exit 0
+                fi
+                exit 1
+                EOF
+                    chmod +x "${{target}}/bin/python"
+                    exit 0
+                  fi
+                  echo "Error: ensurepip failed" >&2
+                  exit 1
+                fi
+                exec /usr/bin/env python3 "$@"
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+
+        env["COLAB_UV_BIN"] = "none"
+        env["COLAB_PYTHON_BIN"] = str(fake_py)
+        env["COLAB_APT_GET_BIN"] = str(fake_apt)
+        env["COLAB_GET_PIP_URL"] = get_pip_file.as_uri()
+
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified-remote.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        log_txt = (content_root / "logs" / "deploy-unified.log").read_text(encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, log_txt)
+        self.assertEqual(marker_out.read_text(encoding="utf-8"), "started")
+        pip_calls = pip_log.read_text(encoding="utf-8")
+        self.assertIn("vllm==0.34.0", pip_calls)
+        self.assertIn("vllm-omni==0.34.0", pip_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ SD_SERVER_FRESH_INSTALL=0
 VLLM_OMNI_FRESH_INSTALL=0
 ACTIVE_DRV_HDR=""
 ACTIVE_DRV_DEST=""
+ACTIVE_GET_PIP_TMP=""
 mkdir -p "${CONTENT_ROOT}/logs" "${CONTENT_ROOT}/models"
 exec >>"$LOG" 2>&1
 
@@ -36,7 +37,7 @@ on_exit() {
   local rc=$?
   rm -f "${CONTENT_ROOT}/.drive-api.json" "${CONTENT_ROOT}/.hf-token" "${CONTENT_ROOT}/.rclone.conf" \
     "$DRIVE_API_FILE" "$HF_TOKEN_FILE" /root/.config/rclone/rclone.conf \
-    "${ACTIVE_DRV_HDR:-}" "${ACTIVE_DRV_DEST:-}" 2>/dev/null || true
+    "${ACTIVE_DRV_HDR:-}" "${ACTIVE_DRV_DEST:-}" "${ACTIVE_GET_PIP_TMP:-}" 2>/dev/null || true
   if [ "$HANDOFF_SUPERVISE" -eq 0 ] && [ "$FAILED_WRITTEN" -eq 0 ]; then
     write_state "FAILED:${DEPLOY_ID}:unexpected-exit(rc=${rc})"
     log "DEPLOY_FAILED(${DEPLOY_ID}): unexpected-exit(rc=${rc})"
@@ -333,9 +334,14 @@ PY
 
 install_vllm_omni() {
   local venv_dir="${CONTENT_ROOT}/vllm-omni-venv"
-  if [ -x "${venv_dir}/bin/vllm" ]; then
-    log "检测到本地已有 vLLM-Omni 独立虚拟环境"
+  if [ -x "${venv_dir}/bin/vllm" ] && [ -x "${venv_dir}/bin/python" ] && \
+     "${venv_dir}/bin/python" -c "import vllm, vllm_omni" >/dev/null 2>&1; then
+    log "检测到本地已有可用的 vLLM-Omni 独立虚拟环境"
     return 0
+  fi
+  if [ -d "$venv_dir" ]; then
+    log "检测到本地残留的损坏或未完成 vLLM-Omni 虚拟环境，先清理后重建"
+    rm -rf "$venv_dir"
   fi
   log "准备恢复或安装 vLLM-Omni 独立虚拟环境（绝不污染系统 Python）"
   if fetch_drive_named_archive "vllm-omni-runtime-cu12.tar.zst" /tmp/vllm-omni-runtime-cu12.tar.zst; then
@@ -357,16 +363,132 @@ install_vllm_omni() {
     fi
   fi
 
-  local vllm_ver="${VLLM_VERSION:-0.11.0}"
-  local omni_ver="${VLLM_OMNI_VERSION:-0.1.0}"
+  local vllm_ver="${VLLM_VERSION:-0.34.0}"
+  local omni_ver="${VLLM_OMNI_VERSION:-0.34.0}"
+  local torch_backend="${VLLM_TORCH_BACKEND:-auto}"
+  local py_bin="${COLAB_PYTHON_BIN:-python3}"
+  local apt_bin="${COLAB_APT_GET_BIN:-apt-get}"
+  local get_pip_url="${COLAB_GET_PIP_URL:-https://bootstrap.pypa.io/get-pip.py}"
+  local uv_bin=""
+  if [ "${COLAB_UV_BIN:-}" = "none" ]; then
+    uv_bin=""
+  elif [ -n "${COLAB_UV_BIN:-}" ] && [ -x "${COLAB_UV_BIN}" ]; then
+    uv_bin="${COLAB_UV_BIN}"
+  else
+    uv_bin="$(command -v uv 2>/dev/null || true)"
+    if [ -z "$uv_bin" ]; then
+      local cand
+      for cand in /root/.local/bin/uv /root/.cargo/bin/uv /usr/local/bin/uv; do
+        if [ -x "$cand" ]; then
+          uv_bin="$cand"
+          break
+        fi
+      done
+    fi
+  fi
+
   log "未命中 Drive 运行时缓存，创建独立 venv 并安装锁定版本 vllm==${vllm_ver}、vllm-omni==${omni_ver}"
   rm -rf "$venv_dir"
-  python3 -m venv "$venv_dir" || fail "创建 vllm-omni 独立虚拟环境失败"
-  "${venv_dir}/bin/pip" install --no-cache-dir --upgrade pip >/dev/null 2>&1 || true
-  "${venv_dir}/bin/pip" install --no-cache-dir "vllm==${vllm_ver}" "vllm-omni==${omni_ver}" || fail "安装锁定版本 vllm/vllm-omni 失败"
-  [ -x "${venv_dir}/bin/vllm" ] || fail "缺少 ${venv_dir}/bin/vllm 可执行文件"
+
+  local venv_ready=0
+  if [ -n "$uv_bin" ]; then
+    log "优先使用 uv 创建独立虚拟环境（${uv_bin}）"
+    if "$uv_bin" venv --seed "$venv_dir" || "$uv_bin" venv "$venv_dir"; then
+      [ -x "${venv_dir}/bin/python" ] && venv_ready=1
+    else
+      log "uv 创建独立虚拟环境失败，回退至 python3 -m venv"
+      rm -rf "$venv_dir"
+    fi
+  fi
+
+  if [ "$venv_ready" -eq 0 ]; then
+    if "$py_bin" -m venv "$venv_dir" && [ -x "${venv_dir}/bin/python" ] && [ -x "${venv_dir}/bin/pip" ]; then
+      venv_ready=1
+    else
+      log "原生 python3 -m venv 创建失败（常见于容器缺失 python3-venv/ensurepip），尝试自动补装后重试"
+      rm -rf "$venv_dir"
+      local py_mm=""
+      py_mm="$("$py_bin" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+      if command -v "$apt_bin" >/dev/null 2>&1 || [ -x "$apt_bin" ]; then
+        local venv_pkgs=(python3-venv)
+        if [[ "$py_mm" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          venv_pkgs=("python${py_mm}-venv" python3-venv)
+        fi
+        if "$apt_bin" update -qq && DEBIAN_FRONTEND=noninteractive "$apt_bin" install -y -qq "${venv_pkgs[@]}" >/dev/null 2>&1; then
+          rm -rf "$venv_dir"
+          if "$py_bin" -m venv "$venv_dir" && [ -x "${venv_dir}/bin/python" ] && [ -x "${venv_dir}/bin/pip" ]; then
+            venv_ready=1
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$venv_ready" -eq 0 ] && command -v virtualenv >/dev/null 2>&1; then
+    log "回退使用 virtualenv 创建独立虚拟环境"
+    rm -rf "$venv_dir"
+    if virtualenv "$venv_dir" && [ -x "${venv_dir}/bin/python" ] && [ -x "${venv_dir}/bin/pip" ]; then
+      venv_ready=1
+    fi
+  fi
+
+  if [ "$venv_ready" -eq 0 ]; then
+    log "回退使用 python3 -m venv --without-pip + get-pip.py 引导独立虚拟环境"
+    rm -rf "$venv_dir"
+    if "$py_bin" -m venv --without-pip "$venv_dir" && [ -x "${venv_dir}/bin/python" ]; then
+      local get_pip_tmp=""
+      get_pip_tmp="$(mktemp /tmp/get-pip.XXXXXX.py)"
+      ACTIVE_GET_PIP_TMP="$get_pip_tmp"
+      if curl -fsSL --retry 3 --connect-timeout 20 -o "$get_pip_tmp" "$get_pip_url" && \
+         "${venv_dir}/bin/python" "$get_pip_tmp" --no-cache-dir; then
+        rm -f "$get_pip_tmp"
+        ACTIVE_GET_PIP_TMP=""
+        [ -x "${venv_dir}/bin/pip" ] && venv_ready=1
+      else
+        rm -f "$get_pip_tmp"
+        ACTIVE_GET_PIP_TMP=""
+      fi
+    fi
+  fi
+
+  if [ "$venv_ready" -ne 1 ]; then
+    rm -rf "$venv_dir"
+    fail "创建 vllm-omni 独立虚拟环境失败"
+  fi
+
+  if [ -z "$uv_bin" ] && [ -x "${venv_dir}/bin/pip" ]; then
+    "${venv_dir}/bin/pip" install --no-cache-dir --upgrade pip >/dev/null 2>&1 || true
+    if "${venv_dir}/bin/pip" install --no-cache-dir -q uv >/dev/null 2>&1 && [ -x "${venv_dir}/bin/uv" ]; then
+      uv_bin="${venv_dir}/bin/uv"
+    fi
+  fi
+
+  if [ -n "$uv_bin" ]; then
+    local uv_args=(pip install --python "${venv_dir}/bin/python" --no-cache)
+    if [ -n "$torch_backend" ] && "$uv_bin" pip install --help 2>&1 | grep -q -- '--torch-backend'; then
+      uv_args+=("--torch-backend=${torch_backend}")
+    fi
+    if ! "$uv_bin" "${uv_args[@]}" "vllm==${vllm_ver}" "vllm-omni==${omni_ver}"; then
+      rm -rf "$venv_dir"
+      fail "安装锁定版本 vllm/vllm-omni 失败"
+    fi
+  else
+    if ! "${venv_dir}/bin/pip" install --no-cache-dir "vllm==${vllm_ver}" "vllm-omni==${omni_ver}"; then
+      rm -rf "$venv_dir"
+      fail "安装锁定版本 vllm/vllm-omni 失败"
+    fi
+  fi
+
+  if [ ! -x "${venv_dir}/bin/vllm" ]; then
+    rm -rf "$venv_dir"
+    fail "缺少 ${venv_dir}/bin/vllm 可执行文件"
+  fi
+  if ! "${venv_dir}/bin/python" -c "import vllm, vllm_omni" >/dev/null 2>&1; then
+    rm -rf "$venv_dir"
+    fail "vllm/vllm-omni 虚拟环境导入自检失败"
+  fi
   VLLM_OMNI_FRESH_INSTALL=1
-  log "vLLM-Omni 独立虚拟环境安装就绪"
+  log "vLLM-Omni 独立虚拟环境安装就绪（vllm==${vllm_ver}、vllm-omni==${omni_ver}）"
 }
 
 # 2. 按引擎恢复运行时与模型权重
