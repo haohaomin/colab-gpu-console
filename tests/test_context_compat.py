@@ -1065,6 +1065,303 @@ console.log("VM_ADV_CONTEXT_OK");
         self.assertEqual(res.returncode, 0, f"syncAdvContextPanel VM execution failed:\n{res.stderr}\n{res.stdout}")
         self.assertIn("VM_ADV_CONTEXT_OK", res.stdout)
 
+    def test_compat_proxy_deferred_tool_search_and_history_blocks_end_to_end(self):
+        """覆盖 NInfer 延迟工具全链路：defer_loading、服务端 tool_search_tool_*、tool_choice 联动、cache_control 迁移与历史块降级。"""
+        import copy
+
+        def _validate_like_ninfer(payload):
+            tools = payload.get("tools")
+            tool_names = set()
+            if isinstance(tools, list):
+                for item in tools:
+                    if not isinstance(item, dict):
+                        return 400, "tools entries must be objects"
+                    t_type = item.get("type")
+                    if t_type is not None and t_type != "custom":
+                        return 400, f"Anthropic-provided tool type '{t_type}' requires server executor"
+                    if item.get("defer_loading") is True:
+                        return 400, "defer_loading=true requires a deferred tool loader that NInfer does not provide"
+                    if isinstance(item.get("name"), str) and item["name"]:
+                        tool_names.add(item["name"])
+            tc = payload.get("tool_choice")
+            if isinstance(tc, dict):
+                if tc.get("type") == "tool" and tc.get("name") not in tool_names:
+                    return 400, f"tool_choice references unknown tool: {tc.get('name')}"
+                if tc.get("type") == "any" and not tool_names:
+                    return 400, "tool_choice requires tools"
+            for msg in payload.get("messages") or []:
+                if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                    continue
+                for blk in msg["content"]:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if (
+                        btype in ("server_tool_use", "tool_reference")
+                        or (isinstance(btype, str) and btype.endswith("_tool_result") and btype != "tool_result")
+                    ):
+                        return 400, f"server tool block '{btype}' not supported"
+                    if btype == "tool_result" and isinstance(blk.get("content"), list):
+                        for sub in blk["content"]:
+                            if isinstance(sub, dict) and sub.get("type") not in ("text", "image"):
+                                return 400, f"unsupported tool_result content block: {sub.get('type')}"
+            return 200, "ok"
+
+        # 1. 纯函数边界：省略 name 的服务端工具 + 大写变体 + cache_control 迁移 + tool_choice 降级 + 原入参不被修改
+        orig_payload = {
+            "model": "qwen4-35b-a3b-uncensored[1m]",
+            "tools": [
+                {
+                    "name": "ToolSearch",
+                    "description": "Client custom ToolSearch",
+                    "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+                {
+                    "name": "mcp__dbx__query",
+                    "description": "Query DB",
+                    "input_schema": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "defer_loading": True,
+                },
+                {
+                    "type": "TOOL_SEARCH_TOOL_BM25_20251119",
+                    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                },
+            ],
+            "tool_choice": {
+                "type": "tool",
+                "name": " TOOL_SEARCH_TOOL_BM25 ",
+                "disable_parallel_tool_use": True,
+            },
+            "messages": [
+                {"role": "user", "content": "check db"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "server_tool_use",
+                            "id": "srv_1",
+                            "name": "TOOL_SEARCH_TOOL_BM25",
+                            "input": {"query": "dbx"},
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                        {
+                            "type": "tool_search_tool_result",
+                            "tool_use_id": "srv_1",
+                            "content": {
+                                "type": "tool_search_tool_search_result",
+                                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__dbx__query"}],
+                            },
+                        },
+                        {
+                            "type": "tool_search_tool_result",
+                            "tool_use_id": "srv_2",
+                            "content": {"type": "tool_search_tool_result_error", "error_code": "rate_limited"},
+                        },
+                        {"type": "tool_use", "id": "tu_1", "name": "ToolSearch", "input": {"query": "dbx"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": [
+                                {
+                                    "type": "tool_reference",
+                                    "tool_name": "mcp__dbx__query",
+                                    "cache_control": {"type": "ephemeral"},
+                                }
+                            ],
+                        },
+                        {"type": "tool_reference", "tool_name": "mcp__extra"},
+                    ],
+                },
+            ],
+        }
+        snapshot_before = copy.deepcopy(orig_payload)
+        cleaned = cp_mod.sanitize_messages_payload(orig_payload)
+        # 绝不原地修改调用方入参
+        self.assertEqual(orig_payload, snapshot_before)
+        self.assertEqual([t["name"] for t in cleaned["tools"]], ["ToolSearch", "mcp__dbx__query"])
+        self.assertNotIn("defer_loading", cleaned["tools"][1])
+        self.assertEqual(cleaned["tools"][1]["cache_control"], {"type": "ephemeral", "ttl": "5m"})
+        self.assertEqual(cleaned["tool_choice"], {"type": "auto", "disable_parallel_tool_use": True})
+        self.assertEqual(
+            cleaned["messages"][1]["content"][0],
+            {"type": "text", "text": "Tool search query: dbx", "cache_control": {"type": "ephemeral"}},
+        )
+        self.assertEqual(
+            cleaned["messages"][1]["content"][1],
+            {"type": "text", "text": "Tools available: mcp__dbx__query"},
+        )
+        self.assertEqual(
+            cleaned["messages"][1]["content"][2],
+            {"type": "text", "text": "Tool search error: rate_limited"},
+        )
+        self.assertEqual(
+            cleaned["messages"][2]["content"][0]["content"][0],
+            {"type": "text", "text": "Tool available: mcp__dbx__query", "cache_control": {"type": "ephemeral"}},
+        )
+        self.assertEqual(
+            cleaned["messages"][2]["content"][1],
+            {"type": "text", "text": "Tool available: mcp__extra"},
+        )
+        st_valid, msg_valid = _validate_like_ninfer(cleaned)
+        self.assertEqual(st_valid, 200, msg_valid)
+
+        # 2. 移除服务端搜索工具后 tools 为空时，清理 tool/any/auto 并保留 none；含未来子类型变体兜底
+        for tc_obj, expect_removed in (
+            ({"type": "any"}, True),
+            ({"type": "auto"}, True),
+            ({"type": "tool", "name": "tool_search_tool_semantic"}, True),
+            ({"type": "none"}, False),
+        ):
+            only_srv = {
+                "model": "qwen4-35b-a3b-uncensored",
+                "tools": [{"type": "tool_search_tool_semantic_20260101"}],
+                "tool_choice": dict(tc_obj),
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+            c_only = cp_mod.sanitize_messages_payload(only_srv)
+            self.assertEqual(c_only["tools"], [])
+            if expect_removed:
+                self.assertNotIn("tool_choice", c_only)
+            else:
+                self.assertEqual(c_only.get("tool_choice"), {"type": "none"})
+            self.assertIs(c_only["messages"], only_srv["messages"])
+            self.assertEqual(_validate_like_ninfer(c_only)[0], 200)
+
+        # 未来子类型（省略 name）+ 保留工具 -> tool_choice 指向该子类型默认名应安全降级为 auto
+        semantic_req = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "tools": [
+                {"type": "tool_search_tool_semantic_20260101"},
+                {"name": "Bash", "input_schema": {"type": "object"}},
+            ],
+            "tool_choice": {"type": "tool", "name": "tool_search_tool_semantic"},
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        c_sem = cp_mod.sanitize_messages_payload(semantic_req)
+        self.assertEqual(c_sem["tool_choice"], {"type": "auto"})
+        self.assertEqual(_validate_like_ninfer(c_sem)[0], 200)
+
+        # 3. 常规不含延迟工具块的请求（含普通 tool_result[text/image] + defer_loading）：messages 零复制、保持原引用
+        normal_req = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}, "defer_loading": True}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "plain"}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_normal",
+                            "content": [
+                                {"type": "text", "text": "ok"},
+                                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        c_normal = cp_mod.sanitize_messages_payload(normal_req)
+        self.assertIs(c_normal["messages"], normal_req["messages"])
+
+        # 3.5. 延迟工具清洗与降载重试（strip_old_thinking / strip_old_images）联合回归无冲突
+        mixed_retry = copy.deepcopy(cleaned)
+        mixed_retry["messages"].insert(
+            0,
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "old thought"}, {"type": "text", "text": "a"}]},
+        )
+        mixed_retry["messages"].append(
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "new thought"}, {"type": "text", "text": "b"}]},
+        )
+        stripped_th, th_changed = cp_mod.strip_old_thinking_for_fallback(mixed_retry)
+        self.assertTrue(th_changed)
+        self.assertEqual(_validate_like_ninfer(stripped_th)[0], 200)
+
+        # 4. 真实 HTTP 接缝：先直连严格 NInfer Mock 确认 400 反例，再经 CompatProxyServer 返回 200 SSE 与 count_tokens
+        received = []
+
+        class StrictNInferMock(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(cl).decode("utf-8")) if cl else {}
+                received.append((self.path, payload))
+                code, reason = _validate_like_ninfer(payload)
+                if code != 200:
+                    raw = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": reason}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path.startswith("/v1/messages/count_tokens"):
+                    raw = json.dumps({"input_tokens": 321}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'event: message_start\ndata: {"type":"message_start"}\n\n')
+                self.wfile.flush()
+                self.wfile.write(b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+                self.wfile.flush()
+
+        up_srv, up_port = _start_mock_upstream(StrictNInferMock)
+        with tempfile.TemporaryDirectory() as td:
+            spec_p = Path(td) / "deploy-spec.json"
+            spec_p.write_text(
+                json.dumps({"engine": "ninfer-all", "model_id": "qwen4-35b-a3b-uncensored", "max_context": 262144}),
+                encoding="utf-8",
+            )
+            proxy_port = _free_port()
+            proxy_srv = cp_mod.CompatProxyServer(
+                ("127.0.0.1", proxy_port),
+                upstream_host="127.0.0.1",
+                upstream_port=up_port,
+                spec_path=str(spec_p),
+            )
+            proxy_th = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            proxy_th.start()
+            try:
+                # 反例对照：直接发往严格 NInfer 上游必返 400
+                raw_st, _, _ = _http_json(up_port, "POST", "/v1/messages?beta=true", body=orig_payload)
+                self.assertEqual(raw_st, 400)
+                received.clear()
+
+                # 经 compat_proxy 转发 /v1/messages?beta=true -> 200 SSE
+                st_msg, hdrs_msg, body_msg = _http_json(proxy_port, "POST", "/v1/messages?beta=true", body=orig_payload)
+                self.assertEqual(st_msg, 200, body_msg)
+                self.assertIn("text/event-stream", hdrs_msg.get("Content-Type", ""))
+                self.assertIn("message_stop", str(body_msg))
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0][1]["model"], "qwen4-35b-a3b-uncensored")
+
+                # 经 compat_proxy 转发 /v1/messages/count_tokens -> 200
+                st_ct, _, body_ct = _http_json(proxy_port, "POST", "/v1/messages/count_tokens", body=orig_payload)
+                self.assertEqual(st_ct, 200, body_ct)
+                self.assertEqual(body_ct, {"input_tokens": 321})
+            finally:
+                _stop_server(proxy_srv)
+                _stop_server(up_srv)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@
 2. GET /health 实时穿透探测上游 /health，上游不可用时返回 503，绝不假报 200。
 3. GET /v1/models 透传上游并从 deploy-spec.json 注入真实上下文与引擎元数据。
 4. POST /v1/messages* 执行无损协议清洗（剥离 model 尾部 [1m]/[256k]、清理 tools[].defer_loading、
+   移除服务端 tool_search_tool_* 并保护 tool_choice / cache_control、按需降级 tool_reference 及服务端搜索历史块、
    解决 output_config.effort 与 thinking/enable_thinking 冲突），常规请求绝不修改 messages 以保护 prefix_reuse。
 5. 将非标准上下文超限 / 视觉预算超限 400 错误归一化为 Anthropic / OpenAI 标准错误信封；
    对 /v1/messages* 在启用兜底重试时执行最多 1 次安全降载重试（剥离早期图片或早期 thinking）。
@@ -193,10 +194,163 @@ def read_chunked_body(rfile, max_bytes: int = DEFAULT_MAX_BODY_BYTES) -> bytes:
             raise BadRequestBodyError("missing CRLF after chunk payload")
 
 
+def _is_server_tool_search_definition(tool_obj) -> bool:
+    if not isinstance(tool_obj, dict):
+        return False
+    t_type = tool_obj.get("type")
+    if not isinstance(t_type, str):
+        return False
+    return t_type.strip().lower().startswith("tool_search_tool")
+
+
+def _infer_server_tool_search_names(tool_obj) -> set:
+    names = set()
+    t_name = tool_obj.get("name")
+    if isinstance(t_name, str) and t_name.strip():
+        names.add(t_name.strip().lower())
+    t_type = str(tool_obj.get("type") or "").strip().lower()
+    if t_type.startswith("tool_search_tool_regex"):
+        names.add("tool_search_tool_regex")
+    elif t_type.startswith("tool_search_tool_bm25"):
+        names.add("tool_search_tool_bm25")
+    return names
+
+
+def _copy_cache_control(val):
+    return copy.deepcopy(val) if isinstance(val, (dict, list)) else val
+
+
+def _is_server_tool_search_use_block(block) -> bool:
+    if not isinstance(block, dict) or block.get("type") != "server_tool_use":
+        return False
+    name = block.get("name")
+    return isinstance(name, str) and name.strip().lower().startswith("tool_search_tool")
+
+
+def _convert_tool_reference_block(block: dict) -> dict:
+    tool_name = str(block.get("tool_name") or block.get("name") or "").strip()
+    converted = {
+        "type": "text",
+        "text": f"Tool available: {tool_name}" if tool_name else "Tool available",
+    }
+    if block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _convert_server_tool_search_use_block(block: dict) -> dict:
+    inp = block.get("input")
+    query = ""
+    if isinstance(inp, dict) and isinstance(inp.get("query"), str):
+        query = inp["query"].strip()
+    converted = {
+        "type": "text",
+        "text": f"Tool search query: {query}" if query else "Tool search executed",
+    }
+    if block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _convert_tool_search_tool_result_block(block: dict) -> dict:
+    content = block.get("content")
+    text = "Tool search completed"
+    refs = None
+    if isinstance(content, dict):
+        if isinstance(content.get("tool_references"), list):
+            refs = content["tool_references"]
+        elif content.get("type") == "tool_search_tool_result_error":
+            err_code = str(content.get("error_code") or "").strip()
+            text = f"Tool search error: {err_code}" if err_code else "Tool search error"
+    elif isinstance(content, list):
+        refs = content
+    if isinstance(refs, list):
+        names = []
+        for ref in refs:
+            if isinstance(ref, dict):
+                tname = str(ref.get("tool_name") or ref.get("name") or "").strip()
+                if tname:
+                    names.append(tname)
+        if names:
+            text = f"Tools available: {', '.join(names)}"
+    converted = {"type": "text", "text": text}
+    if block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _sanitize_deferred_tool_blocks_in_messages(messages):
+    """仅当 messages 出现延迟工具搜索历史块时按需浅复制降级为 text，常规请求返回原对象零改动。"""
+    if not isinstance(messages, list):
+        return messages, False
+
+    out_messages = None
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            if out_messages is not None:
+                out_messages.append(msg)
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            if out_messages is not None:
+                out_messages.append(msg)
+            continue
+
+        new_content = None
+        for b_idx, block in enumerate(content):
+            if not isinstance(block, dict):
+                if new_content is not None:
+                    new_content.append(block)
+                continue
+            btype = block.get("type")
+            replacement = None
+            if btype == "tool_reference":
+                replacement = _convert_tool_reference_block(block)
+            elif _is_server_tool_search_use_block(block):
+                replacement = _convert_server_tool_search_use_block(block)
+            elif btype == "tool_search_tool_result":
+                replacement = _convert_tool_search_tool_result_block(block)
+            elif btype == "tool_result" and isinstance(block.get("content"), list):
+                sub_list = block["content"]
+                new_sub = None
+                for s_idx, sub in enumerate(sub_list):
+                    if isinstance(sub, dict) and sub.get("type") == "tool_reference":
+                        if new_sub is None:
+                            new_sub = list(sub_list[:s_idx])
+                        new_sub.append(_convert_tool_reference_block(sub))
+                    elif new_sub is not None:
+                        new_sub.append(sub)
+                if new_sub is not None:
+                    replacement = dict(block)
+                    replacement["content"] = new_sub
+
+            if replacement is not None:
+                if new_content is None:
+                    new_content = list(content[:b_idx])
+                new_content.append(replacement)
+            elif new_content is not None:
+                new_content.append(block)
+
+        if new_content is not None:
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            new_msg = dict(msg)
+            new_msg["content"] = new_content
+            out_messages.append(new_msg)
+        elif out_messages is not None:
+            out_messages.append(msg)
+
+    if out_messages is None:
+        return messages, False
+    return out_messages, True
+
+
 def sanitize_messages_payload(payload: dict) -> dict:
     """对 POST /v1/messages* 进行无损协议清洗。
 
-    硬约束：绝不修改常规请求的 messages 数组内容，100% 保护 prefix_reuse。
+    硬约束：绝不修改常规请求的 messages 数组内容，100% 保护 prefix_reuse；
+    仅当消息中存在 NInfer 必然 400 拒绝的延迟工具搜索块（tool_reference /
+    server_tool_use(tool_search_tool*) / tool_search_tool_result）时才按需降级转换。
     """
     if not isinstance(payload, dict):
         return payload
@@ -210,15 +364,63 @@ def sanitize_messages_payload(payload: dict) -> dict:
     if isinstance(tools, list):
         new_tools = []
         tools_changed = False
+        removed_server_tool = False
+        removed_tool_names = set()
+        dropped_cache_control = None
         for item in tools:
-            if isinstance(item, dict) and "defer_loading" in item:
+            if not isinstance(item, dict):
+                new_tools.append(item)
+                continue
+            if _is_server_tool_search_definition(item):
+                removed_server_tool = True
+                removed_tool_names.update(_infer_server_tool_search_names(item))
+                if item.get("cache_control") is not None:
+                    dropped_cache_control = item["cache_control"]
+                tools_changed = True
+                continue
+            if "defer_loading" in item:
                 new_item = {k: v for k, v in item.items() if k != "defer_loading"}
                 new_tools.append(new_item)
                 tools_changed = True
             else:
                 new_tools.append(item)
+
+        if (
+            dropped_cache_control is not None
+            and new_tools
+            and isinstance(new_tools[-1], dict)
+            and new_tools[-1].get("cache_control") is None
+        ):
+            last_tool = dict(new_tools[-1])
+            last_tool["cache_control"] = _copy_cache_control(dropped_cache_control)
+            new_tools[-1] = last_tool
+
         if tools_changed:
             cleaned["tools"] = new_tools
+
+        if removed_server_tool and isinstance(cleaned.get("tool_choice"), dict):
+            tc = dict(cleaned["tool_choice"])
+            tc_type = tc.get("type")
+            if not new_tools:
+                if tc_type in ("tool", "any", "auto"):
+                    cleaned.pop("tool_choice", None)
+            elif tc_type == "tool":
+                tc_name_low = str(tc.get("name") or "").strip().lower()
+                kept_names_low = {
+                    str(t.get("name") or "").strip().lower()
+                    for t in new_tools
+                    if isinstance(t, dict) and isinstance(t.get("name"), str)
+                }
+                if tc_name_low in removed_tool_names or (
+                    tc_name_low.startswith("tool_search_tool") and tc_name_low not in kept_names_low
+                ):
+                    tc["type"] = "auto"
+                    tc.pop("name", None)
+                    cleaned["tool_choice"] = tc
+
+    sanitized_msgs, msgs_changed = _sanitize_deferred_tool_blocks_in_messages(cleaned.get("messages"))
+    if msgs_changed:
+        cleaned["messages"] = sanitized_msgs
 
     has_thinking = (
         ("thinking" in cleaned and cleaned["thinking"] is not None)
