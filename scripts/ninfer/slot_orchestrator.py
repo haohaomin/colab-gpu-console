@@ -492,8 +492,9 @@ class ClusterOrchestrator:
             timeout=30,
         )
         raw_lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-        status_lines = [ln for ln in raw_lines if ln in ("ONLINE", "OFFLINE", "UNKNOWN")]
-        diag_lines = [ln for ln in raw_lines if ln not in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        valid_states = ("ONLINE", "OFFLINE", "UNKNOWN", "OCCUPIED")
+        status_lines = [ln for ln in raw_lines if ln in valid_states]
+        diag_lines = [ln for ln in raw_lines if ln not in valid_states]
         reason = diag_lines[-1][:140] if diag_lines else (f"rc={rc}" if rc != 0 else "")
         state = status_lines[-1] if (rc == 0 and status_lines) else "UNKNOWN"
         return state, reason
@@ -766,7 +767,13 @@ class ClusterOrchestrator:
                 if self.stop_event.is_set():
                     return
 
-                one_line = re.sub(r"\s+", " ", (out or "").strip())[:500] or f"分配失败 rc={rc}"
+                raw_out = (out or "").strip()
+                if "Traceback (most recent call last):" in raw_out:
+                    tb_lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+                    tail_err = tb_lines[-1] if tb_lines else raw_out
+                    one_line = f"分配脚本异常：{tail_err}"[:500]
+                else:
+                    one_line = re.sub(r"\s+", " ", raw_out)[:500] or f"分配失败 rc={rc}"
                 is_quota_cap = is_quota_cap_error(one_line)
 
                 with self.lock:

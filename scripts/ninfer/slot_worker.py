@@ -92,6 +92,21 @@ def is_quota_cap_error(err_text: str) -> bool:
     return any(k in low for k in QUOTA_CAP_KEYWORDS)
 
 
+def is_no_runtimes_error(err_text: str) -> bool:
+    """区分纯缺货（NO_RUNTIMES）与 429 限流/鉴权/网络异常。"""
+    low = str(err_text or "").lower()
+    if any(k in low for k in ("429", "rate_limit", "rate limit")):
+        return False
+    return any(
+        k in low
+        for k in (
+            "no_runtimes",
+            "generic::resource_exhausted: assignwithretry",
+            "no runtimes available",
+        )
+    )
+
+
 def env_int(name, default, low=0, high=10**9):
     try:
         v = int(float(os.environ.get(name, default)))
@@ -316,8 +331,9 @@ class IndependentSlotWorker:
             timeout=30,
         )
         raw_lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-        status_lines = [ln for ln in raw_lines if ln in ("ONLINE", "OFFLINE", "UNKNOWN")]
-        diag_lines = [ln for ln in raw_lines if ln not in ("ONLINE", "OFFLINE", "UNKNOWN")]
+        valid_states = ("ONLINE", "OFFLINE", "UNKNOWN", "OCCUPIED")
+        status_lines = [ln for ln in raw_lines if ln in valid_states]
+        diag_lines = [ln for ln in raw_lines if ln not in valid_states]
         self._last_probe_reason = (diag_lines[-1][:140] if diag_lines else (f"rc={rc}" if rc != 0 else ""))
         return status_lines[-1] if (rc == 0 and status_lines) else "UNKNOWN"
 
@@ -407,10 +423,23 @@ class IndependentSlotWorker:
                 pass
             fwd_pid_file.unlink(missing_ok=True)
 
-    def calc_backoff(self, streak):
+    def calc_backoff(self, streak, *, is_no_runtimes=False, switching_gpu=False):
+        """计算退避秒数：
+        - 按完整扫完机型池的轮次计算指数翻倍，避免多机型串行轮询过快触发长退避；
+        - 纯缺货（NO_RUNTIMES）且同轮切换不同机型时仅做 5s 短间隔（由全局 2/min rate_limiter 控频）；
+        - 纯缺货扫完一整轮后维持短退避（<=50s+抖动），只有 429/鉴权/网络异常才指数翻倍到 max_retry_wait。
+        """
+        pool_len = max(1, len(self.gpu_pool))
+        round_streak = max(1, (max(1, int(streak)) - 1) // pool_len + 1)
+        if is_no_runtimes:
+            if switching_gpu and pool_len > 1:
+                return min(self.max_retry_wait, min(self.retry_wait, 5))
+            base = min(self.retry_wait, 50)
+            wait_sec = base + random.randint(0, 8)
+            return min(self.max_retry_wait, wait_sec)
         wait_sec = self.retry_wait
-        if streak >= 4:
-            step = min(4, (streak - 1) // 3)
+        if round_streak >= 4:
+            step = min(4, (round_streak - 1) // 3)
             wait_sec = self.retry_wait * (2 ** step)
         jitter_cap = min(15, wait_sec // 10)
         if jitter_cap > 0:
@@ -503,7 +532,7 @@ class IndependentSlotWorker:
                 pass
         # 若仍归属本进程才更新状态与清理标记文件，绝不误删新启动同槽位进程的 PID 与状态
         if self._owns_pid_file():
-            preserve_circuit = self.state.get("state") == "circuit_open"
+            preserve_circuit = self.state.get("state") in ("circuit_open", "quota_cap")
             if not preserve_circuit:
                 self.state["state"] = "stopped"
                 self.state["last_error"] = ""
@@ -581,22 +610,18 @@ class IndependentSlotWorker:
                     if st != "OFFLINE":
                         reason = getattr(self, "_last_probe_reason", "") or "状态未明"
                         reason_low = reason.lower()
-                        if "untracked assignment" in reason_low or "another session is active" in reason_low:
+                        if st == "OCCUPIED" or "untracked assignment" in reason_low or "another session is active" in reason_low:
                             self.state["state"] = "quota_cap"
                             self.state["quota_cap"] = True
-                            self.state["last_error"] = f"当前账号云端已有运行中/未认领机器（{reason}），受 1 账号 1 机限制暂停开新机，请先接管/释放或换号"
-                            self.state["next_retry_at"] = int(time.time()) + 60
+                            self.state["next_retry_at"] = 0
+                            self.state["last_error"] = (
+                                f"检测到该账号云端已有运行中/未认领实例（{reason}），已自动停止本台抢卡（绝不释放外部机器）；"
+                                "如需本端管理请去「云端已有实例」接管或换号"
+                            )
                             self.write_status()
-                            if unknown_streak == 0 or reason != last_unknown_reason:
-                                self.log_acquire(slug, f"QUOTA_CAP 账号云端已有实例，禁止新开（{reason}）")
-                                last_unknown_reason = reason
-                            unknown_streak += 1
-                            self.stop_event.wait(60)
-                            if self.state["state"] == "quota_cap":
-                                self.state["state"] = "acquiring"
-                                self.state["quota_cap"] = False
-                                self.write_status()
-                            continue
+                            self.log_acquire(slug, f"OCCUPIED 检测到账号云端已有在线实例，立即自动停止本台抢卡（{reason}）")
+                            self.log_window(f"检测到账号云端已有在线/未认领实例（{reason}），已自动停止本台抢卡（未释放外部机器）")
+                            return
                         unknown_streak += 1
                         self.state["last_error"] = f"云端会话状态未确认（{reason}），15s 后复探"
                         self.write_status()
@@ -644,37 +669,45 @@ class IndependentSlotWorker:
                     if self.stop_event.is_set():
                         break
 
-                    one_line = re.sub(r"\s+", " ", (out or "").strip())[:400] or f"分配失败 rc={rc}"
+                    raw_out = (out or "").strip()
+                    if "Traceback (most recent call last):" in raw_out:
+                        tb_lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+                        tail_err = tb_lines[-1] if tb_lines else raw_out
+                        one_line = f"分配脚本异常：{tail_err}"[:400]
+                    else:
+                        one_line = re.sub(r"\s+", " ", raw_out)[:400] or f"分配失败 rc={rc}"
                     is_quota_cap = is_quota_cap_error(one_line)
                     if is_quota_cap:
                         self.state["state"] = "quota_cap"
                         self.state["quota_cap"] = True
-                        self.state["last_error"] = "Google 单账号并发上限（账号下已有在线实例占满名额），降频每 5 分钟复探"
-                        self.state["next_retry_at"] = int(time.time()) + 300
+                        self.state["next_retry_at"] = 0
+                        self.state["last_error"] = (
+                            "触发 Google 单账号并发上限（同账号云端已有活跃实例），已自动停止本台抢卡（绝不释放外部机器）；"
+                            "请去「云端已有实例」接管或切换其他账号"
+                        )
                         self.write_status()
-                        self.log_acquire(slug, f"QUOTA_CAP Google 单账号并发上限，降频每 5 分钟复探（{one_line}）")
-                        self.log_window("触发 Google 单账号并发上限，降频每 5 分钟复探")
-                        self.stop_event.wait(300)
-                        if self.state["state"] == "quota_cap":
-                            self.state["state"] = "acquiring"
-                            self.state["quota_cap"] = False
-                            self.write_status()
-                        continue
+                        self.log_acquire(slug, f"OCCUPIED 触发 Google 单账号并发上限，立即自动停止本台抢卡（{one_line}）")
+                        self.log_window("触发 Google 单账号并发上限（账号云端已有实例），已自动停止本台抢卡")
+                        return
 
                     self.state["fail_streak"] += 1
                     streak_now = self.state["fail_streak"]
-                    wait_s = self.calc_backoff(streak_now)
+                    pool_len = max(1, len(self.gpu_pool))
+                    no_rt = is_no_runtimes_error(one_line)
+                    switching_gpu = pool_len > 1 and (cand_idx % pool_len != 0)
+                    wait_s = self.calc_backoff(streak_now, is_no_runtimes=no_rt, switching_gpu=switching_gpu)
                     self.state["last_error"] = one_line
                     self.state["next_retry_at"] = int(time.time()) + wait_s
                     self.write_status()
                     self.log_acquire(slug, f"FAIL (连败 {streak_now} 次，退避 {wait_s}s) {one_line}")
 
-                    if self.circuit_breaker > 0 and streak_now >= self.circuit_breaker:
+                    # 熔断阈值按完整轮次衡量（单机型等价于原次数，多机型避免刚试几遍就整台熔断）
+                    cb_effective = self.circuit_breaker * pool_len if self.circuit_breaker > 0 else 0
+                    if cb_effective > 0 and streak_now >= cb_effective:
                         self.state["state"] = "circuit_open"
                         self.write_status()
                         self.log_acquire(slug, f"CIRCUIT_OPEN 连续失败 {streak_now} 次")
                         self.log_window(f"连续失败 {streak_now} 次触发单台熔断（不影响其他机器）")
-                        self.pid_file.unlink(missing_ok=True)
                         return
                     self.stop_event.wait(wait_s)
 

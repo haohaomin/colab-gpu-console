@@ -10,6 +10,11 @@ def unknown(reason):
     return 'UNKNOWN'
 
 
+def occupied(reason):
+    print(f'[colab-state] {reason}', file=sys.stderr)
+    return 'OCCUPIED'
+
+
 def query(*args):
     try:
         proc = subprocess.run(['colab', *args], stdin=subprocess.DEVNULL, capture_output=True,
@@ -22,11 +27,12 @@ def query(*args):
     return proc.stdout.strip()
 
 
-def _inventory_with_untracked(allow_untracked=False):
-    """返回 ({session: (hardware, shape)}, untracked_count) 或 'UNKNOWN'。
+def _inventory_with_untracked(allow_untracked=False, report_occupied=False):
+    """返回 ({session: (hardware, shape)}, untracked_count) 或 'UNKNOWN' / 'OCCUPIED'。
 
     allow_untracked=True 仅用于 multi_allocate 多机并存场景：忽略未占本槽位名的外部 [?] 实例，
     但仍累计 untracked_count 参与 Active assignments 总数一致性校验，防止接口残缺误判。
+    report_occupied=True 仅用于 allocate 独占抢卡前检查：明确区分「账号云端已有外部实例」与网络未知错误。
     """
     listing = query('sessions')
     if listing == 'UNKNOWN':
@@ -51,6 +57,8 @@ def _inventory_with_untracked(allow_untracked=False):
             if allow_untracked:
                 untracked_count += 1
                 continue
+            if report_occupied:
+                return occupied(f'untracked assignment ({endpoint})')
             return unknown(f'untracked assignment ({endpoint})')
         if sess_name in names:
             return unknown('unrecognized sessions response')
@@ -86,13 +94,15 @@ def _session_slug(name):
     return low.split('-')[0]
 
 
-def session(name, exclusive=False, allocating=False, allow_untracked=False):
-    res = _inventory_with_untracked(allow_untracked=allow_untracked)
-    if res == 'UNKNOWN':
+def session(name, exclusive=False, allocating=False, allow_untracked=False, report_occupied=False):
+    res = _inventory_with_untracked(allow_untracked=allow_untracked, report_occupied=report_occupied)
+    if res in ('UNKNOWN', 'OCCUPIED'):
         return res
     names, untracked_count = res
-    if exclusive and (names.keys() - {name} or untracked_count > 0):
-        return unknown('another session is active')
+    other_names = sorted(names.keys() - {name})
+    if exclusive and (other_names or untracked_count > 0):
+        detail = f'another session is active ({", ".join(other_names)})' if other_names else 'another session is active'
+        return occupied(detail) if report_occupied else unknown('another session is active')
     if name in names:
         raw_entry = names[name]
         hw, shape = raw_entry if isinstance(raw_entry, tuple) else (raw_entry, '')
@@ -140,4 +150,5 @@ if __name__ == '__main__':
         exclusive=args.check in ('exclusive', 'allocate'),
         allocating=args.check in ('allocate', 'multi_allocate'),
         allow_untracked=(args.check == 'multi_allocate'),
+        report_occupied=(args.check == 'allocate'),
     ))

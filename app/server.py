@@ -47,7 +47,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.3.2"
+APP_VERSION = "6.3.3"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -223,7 +223,13 @@ def humanize_log_text(text):
     if not s:
         return ""
 
-    # 1. 抢卡日志：[g4] CIRCUIT_OPEN ... / [a100_std] FAIL (连败 N 次，退避 Xs) ...
+    # 1. 抢卡日志：[g4] OCCUPIED / CIRCUIT_OPEN ... / [a100_std] FAIL (连败 N 次，退避 Xs) ...
+    m_occ = re.match(rf"^(?:\[({GPU_SLUG_PATTERN})\]\s+)?OCCUPIED\s+(.*)$", s, re.I)
+    if m_occ:
+        gpu = (m_occ.group(1) or "").upper()
+        prefix = f"{gpu} " if gpu else ""
+        return f"{prefix}已自动停止抢卡：{m_occ.group(2).strip()}"
+
     m_cb = re.match(rf"^(?:\[({GPU_SLUG_PATTERN})\]\s+)?CIRCUIT_OPEN\s+(.*)$", s, re.I)
     if m_cb:
         gpu = (m_cb.group(1) or "").upper()
@@ -2909,6 +2915,7 @@ _ACQUIRE_LINE_RE = re.compile(
 _STREAK_RE = re.compile(r"连败\s*(\d+)\s*次")
 _WAIT_RE = re.compile(r"退避\s*(\d+)s")
 _CB_STREAK_RE = re.compile(r"连续失败\s*(\d+)\s*次")
+_START_POOL_RE = re.compile(r"机型池\s*([a-z0-9,]+)")
 
 
 def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_interval=90):
@@ -2955,7 +2962,27 @@ def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_
         is_round = (since_epoch > 0 and ts_epoch >= since_epoch - 5)
         entry = per_slug[slug]
 
-        if body.startswith("FAIL"):
+        if body.startswith("START"):
+            if is_round or (since_epoch == 0 and is_today):
+                reset_slugs = {slug}
+                m_pool = _START_POOL_RE.search(body)
+                if m_pool:
+                    for ps in m_pool.group(1).split(","):
+                        ps_clean = ps.strip().lower()
+                        if ps_clean in per_slug:
+                            reset_slugs.add(ps_clean)
+                for rs in reset_slugs:
+                    re_entry = per_slug[rs]
+                    re_entry["fail_streak"] = 0
+                    re_entry["last_error"] = ""
+                    re_entry["last_error_zh"] = ""
+                    re_entry["last_attempt_at"] = ""
+                    re_entry["explicit_wait"] = 0
+                    re_entry["next_retry_at"] = 0
+                    re_entry["circuit_open"] = False
+                    re_entry["circuit_reason"] = ""
+                    times_by_slug[rs].clear()
+        elif body.startswith("FAIL"):
             if is_today:
                 entry["attempts_today"] += 1
             if is_round:
@@ -2976,6 +3003,17 @@ def parse_acquire_log_metrics(log_path, slugs=GPU_SLUGS, since_epoch=0, default_
                 if m_wait:
                     entry["explicit_wait"] = int(m_wait.group(1))
                 times_by_slug[slug].append(ts_epoch)
+        elif body.startswith("OCCUPIED"):
+            if is_round or (since_epoch == 0 and is_today):
+                entry["fail_streak"] = 0
+                entry["last_error"] = body[len("OCCUPIED"):].strip()[:400]
+                entry["last_error_zh"] = body[len("OCCUPIED"):].strip()[:400] or "检测到同账号云端已有在线实例，已自动停止本端抢卡"
+                entry["last_attempt_at"] = clock
+                entry["explicit_wait"] = 0
+                entry["next_retry_at"] = 0
+                entry["circuit_open"] = False
+                entry["circuit_reason"] = ""
+                times_by_slug[slug].clear()
         elif body.startswith("CIRCUIT_OPEN"):
             if is_round or (since_epoch == 0 and is_today):
                 m_cb_streak = _CB_STREAK_RE.search(body)
@@ -4056,6 +4094,21 @@ def build_acquire_alert(
     sl = status_line or ""
     normal_stop_reasons = ("手动收盘", "到结束时刻", "达到累计使用时长上限", "收到停止信号")
     is_normal_stop = sl.startswith("STOPPED") and any(r in sl for r in normal_stop_reasons)
+
+    explicit_occupied_stop = "同账号云端已有在线实例" in sl
+    any_active_occupied = bool(active_slugs) and any(
+        (merged_status.get(s) or "").startswith("OCCUPIED") for s in active_slugs
+    )
+    if not pid and (explicit_occupied_stop or (not is_normal_stop and any_active_occupied)):
+        return {
+            "level": "warn",
+            "circuit_open": False,
+            "occupied_stop": True,
+            "fail_streak": max_streak,
+            "threshold": cb_limit,
+            "title": "已自动停止抢卡：该账号云端已有在线实例",
+            "msg": "检测到当前 Google 账号已在别处（如本地电脑或其他设备）占用在线机器，为防重复抢卡已自动停止本端调度且未改动外部机器。如需在本端纳管，请前往「云端已有实例」点击接管，或切换其他账号后再开抢。",
+        }
 
     explicit_circuit_stop = "连续抢卡失败触发熔断" in sl
     all_active_files_open = bool(active_slugs) and all(
@@ -5647,7 +5700,7 @@ def adopt_orphan_session(endpoint, start_deploy=False, start_keepalive=False, ac
         )
         env = account_pool.build_account_env(PRIVATE_DIR, aid)
         try:
-            proc = subprocess.run([sys.executable, "-B", "-c", helper, ep], env=env, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run([account_pool.resolve_colab_python(), "-B", "-c", helper, ep], env=env, capture_output=True, text=True, timeout=30)
             res = json.loads((proc.stdout or "").strip().splitlines()[-1]) if proc.returncode == 0 and (proc.stdout or "").strip() else {"ok": False, "msg": (proc.stderr or "认领失败")[:160]}
         except Exception as exc:
             return {"ok": False, "msg": f"跨账号认领孤儿实例失败：{type(exc).__name__}"}
@@ -5901,7 +5954,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
             item["running"] = bool(wpid)
             item["pid"] = wpid or 0
             item["paused"] = (PRIVATE_DIR / f"slot-{sid}.paused").is_file()
-            if not wpid and item.get("state") in ("online", "acquiring", "deploying", "paused", "quota_cap"):
+            if not wpid and item.get("state") in ("online", "acquiring", "deploying", "paused"):
                 item["state"] = "stopped"
                 item["session"] = ""
                 item["online_since"] = 0
@@ -5921,7 +5974,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                 item["keepalive"] = None
             indep_slots.append(item)
 
-    if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused") for x in indep_slots)):
+    if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused", "quota_cap", "circuit_open") for x in indep_slots)):
         cfg_n = len(cfg.get("machines") or []) if isinstance(cfg.get("machines"), list) and cfg.get("machines") else int(cfg.get("targetMachines") or 1)
         total_n = max(cfg_n, max((x["slot_id"] for x in indep_slots), default=1))
         return {
@@ -9799,7 +9852,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         acquire_status_map = {}
         for slug in GPU_SLUGS:
             st_line = read_status_file(PRIVATE_DIR / f"acquire-{slug}.status")
-            if not pid and st_line.startswith("ATTEMPT"):
+            if not effective_running and st_line.startswith("ATTEMPT"):
                 st_line = ""
             acquire_status_map[slug] = st_line
         g4_status = acquire_status_map.get("g4", "")
@@ -9810,6 +9863,21 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(runtime_meta, dict)
             else 0
         ) or 0
+        if not since_epoch and active_slot_workers:
+            slot_starts = []
+            for sid in active_slot_workers:
+                sp = PRIVATE_DIR / f"slot-{sid}.status.json"
+                if sp.is_file():
+                    try:
+                        sdata = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(sdata, dict):
+                            st_ts = int(sdata.get("acquire_started_at") or sdata.get("run_started_at") or 0)
+                            if st_ts > 0:
+                                slot_starts.append(st_ts)
+                    except Exception:
+                        pass
+            if slot_starts:
+                since_epoch = min(slot_starts)
         retry_default = (
             runtime_meta["active_policy"]["retryWait"]
             if (pid and runtime_meta)

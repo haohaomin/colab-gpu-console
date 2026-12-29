@@ -1180,6 +1180,45 @@ class TestHardOneAccountOneMachineEnforcement(unittest.TestCase):
         m_sleep2.assert_not_called()
         self.assertIn("invalid_grant", res_auth["error"])
 
+    def test_colab_api_assign_resolves_uv_shebang_and_no_raw_traceback(self):
+        """验证宿主机 uv/pipx 安装 colab 时能自动解析 shebang 解释器，缺包时返回清晰 ENV_ERROR 不吐原始 Traceback。"""
+        import importlib.util as _ilu
+
+        api_path = ROOT / "scripts" / "ninfer" / "colab_api_assign.py"
+        spec = _ilu.spec_from_file_location("colab_api_assign_test_mod", api_path)
+        mod = _ilu.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # 1) 模拟 PATH 中存在指向隔离虚拟环境 python 的 colab 脚本
+        bin_tmp = tempfile.TemporaryDirectory(prefix="colab-shebang-")
+        self.addCleanup(bin_tmp.cleanup)
+        fake_py = Path(bin_tmp.name) / "venv-python"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_py, 0o755)
+        fake_colab = Path(bin_tmp.name) / "colab"
+        fake_colab.write_text(f"#!{fake_py}\nprint('ok')\n", encoding="utf-8")
+        os.chmod(fake_colab, 0o755)
+
+        with mock.patch.object(mod.shutil, "which", side_effect=lambda name: str(fake_colab) if name == "colab" else None):
+            self.assertEqual(mod._resolve_colab_cli_python(), str(fake_py))
+
+        # 2) 当真正缺少 colab_cli 且无外部 colab 时，必须输出单行 ENV_ERROR 而非未捕获 Traceback
+        env = os.environ.copy()
+        env["_COLAB_API_REEXEC"] = "1"
+        env["PATH"] = ""
+        proc = subprocess.run(
+            [sys.executable, "-B", str(api_path), "-s", "g4-ninfer", "--gpu", "G4"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        # 仅在当前测试解释器未全局安装 colab_cli 时会命中 ENV_ERROR；若已安装则不应报 Traceback
+        self.assertNotIn("Traceback (most recent call last):", proc.stderr)
+        if proc.returncode != 0:
+            self.assertIn("[colab-api]", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

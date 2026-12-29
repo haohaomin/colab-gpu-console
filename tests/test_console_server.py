@@ -696,6 +696,205 @@ class TestCoreLogicAndContracts(ConsoleServerTestBase):
         self.assertEqual(metrics["g4"]["fail_streak"], 1)
         self.assertEqual(metrics["g4"]["retry_interval"], 90)
 
+    def test_parse_acquire_log_metrics_clears_stale_receipt_on_start_and_since_epoch(self):
+        """回归：新一轮 START 行应清空上轮残留回执、连败数与重试时间，且不影响今日计数与其他机型池。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        (self.log_dir / "acquire-gpu.log").write_text(
+            f"{today} 10:16:16 [h100] FAIL (连败 1 次，退避 95s) Traceback (most recent call last): stale error [槽位1]\n"
+            f"{today} 10:16:20 [l4] FAIL (连败 2 次，退避 90s) HTTP 503 other pool [槽位2]\n"
+            f"{today} 10:24:40 [h100] START 开始探测并排队抢卡（机型池 h100,a100,g4，目标 Wan2.2） [槽位1]\n",
+            encoding="utf-8",
+        )
+        metrics = server.parse_acquire_log_metrics(self.log_dir / "acquire-gpu.log")
+        self.assertEqual(metrics["h100"]["attempts_today"], 1)
+        self.assertEqual(metrics["h100"]["fail_streak"], 0)
+        self.assertEqual(metrics["h100"]["last_error"], "")
+        self.assertEqual(metrics["h100"]["last_error_zh"], "")
+        self.assertEqual(metrics["h100"]["next_retry_at"], 0)
+        # 非本 START 机型池的 l4 不被误清
+        self.assertEqual(metrics["l4"]["fail_streak"], 2)
+        self.assertIn("HTTP 503", metrics["l4"]["last_error"])
+
+    def test_occupied_auto_stop_and_no_runtimes_short_backoff(self):
+        """回归：同账号已在别处抢到机器时立即停抢（零误杀外部机器），且纯缺货 NO_RUNTIMES 走短退避。"""
+        import shutil
+        import subprocess as sp
+
+        repo_root = Path(__file__).resolve().parent.parent
+        dst_scripts = self.root / "scripts" / "ninfer"
+        dst_scripts.mkdir(parents=True, exist_ok=True)
+        for fn in ("acquire-gpu.sh", "colab_state.py", "rate_limiter.py"):
+            shutil.copy2(repo_root / "scripts" / "ninfer" / fn, dst_scripts / fn)
+            os.chmod(dst_scripts / fn, 0o755)
+
+        fake_bin = self.root / "fakebin_occ"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        events_log = self.root / "occ_events.log"
+        sleep_log = self.root / "occ_sleeps.log"
+
+        # 1) colab_state.py 契约：session 模式遇到 [?] 保持 UNKNOWN，allocate 模式返回 OCCUPIED
+        fake_colab = fake_bin / "colab"
+        fake_colab.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{events_log}"\n'
+            'if [ "$1" = "sessions" ]; then\n'
+            '  echo "[?] gpu-a100-hm-euw4a0-23gcj9378kh9d | Hardware: A100 | Shape: High-RAM | Variant: GPU"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "usage" ]; then\n'
+            '  echo "Current balance: 1800.00 compute units"\n'
+            '  echo "Active assignments: 1"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        os.chmod(fake_colab, 0o755)
+        fake_sleep = fake_bin / "sleep"
+        fake_sleep.write_text(f'#!/bin/sh\necho "$1" >> "{sleep_log}"\nexit 0\n', encoding="utf-8")
+        os.chmod(fake_sleep, 0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["HOME"] = str(self.root)
+        env["COLAB_PRIVATE_DIR"] = str(self.private_dir)
+        local_bin = self.root / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        if (local_bin / "colab").exists() or (local_bin / "colab").is_symlink():
+            (local_bin / "colab").unlink()
+        if (local_bin / "sleep").exists() or (local_bin / "sleep").is_symlink():
+            (local_bin / "sleep").unlink()
+        (local_bin / "colab").symlink_to(fake_colab)
+        (local_bin / "sleep").symlink_to(fake_sleep)
+
+        p_sess = sp.run(["python3", str(dst_scripts / "colab_state.py"), "session", "h100-ninfer"], env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(p_sess.stdout.strip(), "UNKNOWN")
+        p_alloc = sp.run(["python3", str(dst_scripts / "colab_state.py"), "allocate", "h100-ninfer"], env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(p_alloc.stdout.strip(), "OCCUPIED")
+        self.assertIn("untracked assignment (gpu-a100-hm-euw4a0-23gcj9378kh9d)", p_alloc.stderr)
+
+        # 2) acquire-gpu.sh 遇到 OCCUPIED 应立即 exit 4，绝不调 colab new 或 colab stop
+        events_log.write_text("", encoding="utf-8")
+        p_acq = sp.run(
+            ["bash", str(dst_scripts / "acquire-gpu.sh"), "h100", "h100-ninfer", "H100"],
+            env={**env, "COLAB_ASSIGN_BACKEND": "cli"},
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(p_acq.returncode, 4, p_acq.stderr)
+        st_txt = (self.private_dir / "acquire-h100.status").read_text(encoding="utf-8")
+        self.assertTrue(st_txt.startswith("OCCUPIED "), st_txt)
+        ev_txt = events_log.read_text(encoding="utf-8")
+        self.assertNotIn("new", ev_txt)
+        self.assertNotIn("stop", ev_txt)
+
+        # 3) build_acquire_alert 即使 has_existing_machine=True 也准确提示已自动停抢
+        alert = server.build_acquire_alert(
+            None,
+            f"STOPPED {datetime.now().strftime('%Y-%m-%d')} 10:35:00 检测到同账号云端已有在线实例，已自动停止本端抢卡",
+            "",
+            "",
+            {},
+            server.normalize_config({"mode": "custom", "gpuPool": ["h100", "a100"]}),
+            has_existing_machine=True,
+            status_by_slug={"h100": st_txt},
+        )
+        self.assertEqual(alert["level"], "warn")
+        self.assertTrue(alert.get("occupied_stop"))
+        self.assertIn("已自动停止抢卡", alert["title"])
+
+        # 4) acquire-gpu.sh 遇到纯缺货 NO_RUNTIMES 走短退避（<=63s，不触发 180s 长退避）
+        fake_colab.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "sessions" ]; then\n'
+            '  echo "[colab] No active sessions found on server."\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "usage" ]; then\n'
+            '  echo "Current balance: 1800.00 compute units"\n'
+            '  echo "Active assignments: 0"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "new" ]; then\n'
+            '  echo "[colab-api] NO_RUNTIMES (allocating H100, code=9): CreateAssignment: generic::resource_exhausted: assignWithRetry: context deadline exceeded" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        os.chmod(fake_colab, 0o755)
+        sleep_log.write_text("", encoding="utf-8")
+        p_nort = sp.run(
+            ["bash", str(dst_scripts / "acquire-gpu.sh"), "h100", "h100-ninfer", "H100"],
+            env={
+                **env,
+                "COLAB_ASSIGN_BACKEND": "cli",
+                "ACQUIRE_INTERVAL": "90",
+                "ACQUIRE_MAX_INTERVAL": "600",
+                "ACQUIRE_CIRCUIT_BREAKER": "5",
+            },
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(p_nort.returncode, 3, p_nort.stderr)
+        nort_sleeps = [int(x.strip()) for x in sleep_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(len(nort_sleeps), 4)
+        self.assertTrue(all(55 <= s <= 63 for s in nort_sleeps), f"NO_RUNTIMES 应保持 55~63s 短退避，实际 {nort_sleeps}")
+
+        # 5) slot_worker.py：验证按轮次退避 + 缺货切机型 5s 短间隔 + is_no_runtimes_error 过滤 429
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("slot_worker_mod", str(repo_root / "scripts" / "ninfer" / "slot_worker.py"))
+        sw_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sw_mod)
+        self.assertTrue(sw_mod.is_no_runtimes_error("[colab-api] NO_RUNTIMES (allocating H100, code=9)"))
+        self.assertFalse(sw_mod.is_no_runtimes_error("[colab-api] RESOURCE_EXHAUSTED (code=429): RATE_LIMIT"))
+
+        plan_file = self.private_dir / "slot-1.plan.json"
+        plan_file.write_text(
+            json.dumps({"gpuPool": ["h100", "a100", "g4"], "retryWait": 90, "maxRetryWait": 600, "circuitBreaker": 20}),
+            encoding="utf-8",
+        )
+        worker = sw_mod.IndependentSlotWorker(1, plan_file)
+        # 同轮切不同机型缺货仅等 5s
+        self.assertEqual(worker.calc_backoff(1, is_no_runtimes=True, switching_gpu=True), 5)
+        # 扫完一整轮缺货短退避 50~58s
+        w_round_end = worker.calc_backoff(3, is_no_runtimes=True, switching_gpu=False)
+        self.assertTrue(50 <= w_round_end <= 58, w_round_end)
+        # 非缺货异常：3 机型池里第 4 次尝试才刚进第 2 轮（round_streak=2），绝不应翻倍到 180s
+        w_err_4 = worker.calc_backoff(4, is_no_runtimes=False, switching_gpu=False)
+        self.assertTrue(90 <= w_err_4 <= 105, f"第 2 轮异常不应提前翻倍，实际 {w_err_4}")
+        # 第 10 次尝试进入第 4 轮（round_streak=4），才开始翻倍到 180~195s
+        w_err_10 = worker.calc_backoff(10, is_no_runtimes=False, switching_gpu=False)
+        self.assertTrue(180 <= w_err_10 <= 195, f"第 4 轮异常应翻倍，实际 {w_err_10}")
+
+        # 6) slot_worker.py 遇到 OCCUPIED 立即退出、保留 quota_cap 状态给前端且绝不调用 colab stop
+        worker.status_file = self.private_dir / "slot-1.status.json"
+        worker.pid_file = self.private_dir / "slot-1.pid"
+        worker.lock_file = self.private_dir / "slot-1.lock"
+        worker.pause_file = self.private_dir / "slot-1.paused"
+        worker._last_probe_reason = "[colab-state] untracked assignment (gpu-a100-hm-euw4a0-23gcj9378kh9d)"
+        stop_calls = []
+        with mock.patch.object(sw_mod, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(sw_mod, "LOG_DIR", self.log_dir), \
+             mock.patch.object(sw_mod, "WINDOW_LOG", self.log_dir / "daily-window.log"), \
+             mock.patch.object(sw_mod, "ACQUIRE_LOG", self.log_dir / "acquire-gpu.log"), \
+             mock.patch.object(worker, "probe_session", return_value="OCCUPIED"), \
+             mock.patch.object(sw_mod.subprocess, "run", side_effect=lambda *a, **kw: stop_calls.append(a)):
+            worker.run()
+        self.assertEqual(stop_calls, [], "遇到外部占用自动停抢时绝不能调 colab stop")
+        st_slot = json.loads(worker.status_file.read_text(encoding="utf-8"))
+        self.assertEqual(st_slot["state"], "quota_cap")
+        self.assertTrue(st_slot["quota_cap"])
+        self.assertEqual(st_slot["pid"], 0)
+        self.assertIn("已自动停止本台抢卡", st_slot["last_error"])
+        # read_cluster_slots 应保留已退出槽位的 quota_cap 原因供前端展示
+        cluster = server.read_cluster_slots(None, server.DEFAULT_CONFIG, None, [], {"ok": False}, {})
+        self.assertEqual(cluster["mode"], "independent_slots")
+        self.assertEqual(cluster["slots"][0]["state"], "quota_cap")
+        self.assertFalse(cluster["slots"][0]["running"])
+
     def test_diag_connectivity_timeout_with_residual_reports_unreleased(self):
         """回归 High #3：超时且释放失败并复查仍有残留时，released 必须为 False 且带告警。"""
         import subprocess as sp
@@ -2174,6 +2373,10 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         # v6.3.2：1 账号 1 机多账号编排架构下，单机抽屉内已移除过时的多台并行台数控件
         self.assertNotIn("targetCountBar", html)
         self.assertNotIn("targetMachinesSeg", html)
+        # 总控与环境自检默认展开（避免用户首屏看不到环境检测与总控状态）
+        self.assertIn('class="sys-detail-panel open" id="systemDetailPanel"', html)
+        self.assertIn('id="btnToggleSystemDetails" aria-expanded="true"', html)
+        self.assertIn("systemDetailsOpen: true,", html)
 
     def test_v61_logs_dynamic_keepalive_no_120_truncation_and_raw_mode(self):
         """v6.1 回归：动态扫描任意会话与宿主机保活日志、解除 120 行硬截断、支持原文模式与无错排时间戳。"""

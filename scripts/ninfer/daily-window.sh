@@ -625,8 +625,18 @@ cmd_run() {
         workers="${workers:+${workers} }$!"
         idx=$((idx + 1))
       done
-      local workers_alive=1 running_jobs wp
+      local workers_alive=1 running_jobs wp occupied_hit=0 st_file
       while window_open && [ ! -s "$WINNER" ]; do
+        occupied_hit=0
+        for slug in "${pool_arr[@]}"; do
+          st_file="$PRIVATE_DIR/acquire-${slug}.status"
+          if grep -q '^OCCUPIED ' "$st_file" 2>/dev/null; then
+            occupied_hit=1
+            break
+          fi
+        done
+        [ "$occupied_hit" -eq 1 ] && break
+
         workers_alive=0
         running_jobs="$(jobs -pr)"
         for wp in $workers; do
@@ -639,9 +649,31 @@ cmd_run() {
         sleep 5 & wait $!
       done
       if [ ! -s "$WINNER" ]; then
+        if [ "$occupied_hit" -eq 0 ]; then
+          for slug in "${pool_arr[@]}"; do
+            st_file="$PRIVATE_DIR/acquire-${slug}.status"
+            if grep -q '^OCCUPIED ' "$st_file" 2>/dev/null; then
+              occupied_hit=1
+              break
+            fi
+          done
+        fi
+        if [ "$occupied_hit" -eq 1 ]; then
+          # 同账号云端已有外部/未认领实例：立即停掉其余在睡抢卡进程并优雅收盘，WINNER 为空故绝不误杀外部机器
+          running_jobs="$(jobs -pr)"
+          for wp in $workers; do
+            if grep -qx "$wp" <<<"$running_jobs"; then
+              kill -TERM "$wp" 2>/dev/null || true
+            fi
+          done
+          for wp in $workers; do wait "$wp" 2>/dev/null || true; done
+          workers=""
+          shutdown_window "检测到同账号云端已有在线实例，已自动停止本端抢卡"
+          return 0
+        fi
         # 仅当全部已启动抢卡子进程均已退出，且全部已启用机型均已熔断时才判定为熔断收盘
         if [ "$workers_alive" -eq 0 ]; then
-          local all_circuit_open=1 st_file
+          local all_circuit_open=1
           for slug in "${pool_arr[@]}"; do
             st_file="$PRIVATE_DIR/acquire-${slug}.status"
             if ! grep -q '^CIRCUIT_OPEN ' "$st_file" 2>/dev/null; then

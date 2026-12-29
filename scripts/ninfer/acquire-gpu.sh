@@ -15,6 +15,7 @@
 #   ATTEMPT      <时间> 第 N 次（<GPU>）
 #   FAIL         <时间> <完整单行错误，最多 600 字>
 #   CIRCUIT_OPEN <时间> 连续失败 N 次，已自动熔断（<GPU>）
+#   OCCUPIED     <时间> <GPU> | 检测到同账号云端已有在线实例，已自动停止本端抢卡
 #   READY        <时间> <GPU>
 #   YIELDED      <时间> <先抢到的标识>
 #   TIMEOUT      <时间>
@@ -114,6 +115,48 @@ calc_backoff_wait() {
   echo "$wait_sec"
 }
 
+# 纯缺货（NO_RUNTIMES）短退避：通道本身正常且未限流，靠全局 2/min 节流器保底不撞 429
+calc_short_stock_wait() {
+  local base="$INTERVAL"
+  [ "$base" -gt 55 ] && base=55
+  local jitter=$(( RANDOM % 9 ))
+  local wait_sec=$((base + jitter))
+  if [ "$wait_sec" -gt "$MAX_INTERVAL" ]; then
+    wait_sec="$MAX_INTERVAL"
+  fi
+  if [ "$DEADLINE" -gt 0 ]; then
+    local now rem
+    now="$(date +%s)"
+    rem=$((DEADLINE - now))
+    if [ "$rem" -le 0 ]; then
+      wait_sec=1
+    elif [ "$wait_sec" -gt "$rem" ]; then
+      wait_sec="$rem"
+    fi
+  fi
+  echo "$wait_sec"
+}
+
+is_quota_cap_err() {
+  local low
+  low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$low" in
+    *too_many_active_runtimes*|*"too many active runtimes"*|*toomanyassignments*|*too_many_assignments*|*"too many assignments"*|*"too many sessions"*|*"max concurrent"*|*"maximum concurrent assignments"*|*"exceeded maximum concurrent"*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_no_runtimes_err() {
+  local low
+  low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$low" in
+    *429*|*rate_limit*|*rate\ limit*) return 1 ;;
+    *no_runtimes*|*"generic::resource_exhausted: assignwithretry"*|*"no runtimes available"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # 可中断睡眠：收到 SIGTERM/SIGINT 时一并终止 sleep 子进程，杜绝孤儿进程
 interruptible_sleep() {
   local secs="$1"
@@ -154,8 +197,12 @@ while true; do
 
   yield_if_lost
 
-  # 之前某次请求超时但实际建成了会话，这里认领
-  state="$(python3 "$ROOT/scripts/ninfer/colab_state.py" allocate "$SESSION" 2>>"$LOG")"
+  # 之前某次请求超时但实际建成了会话，这里认领；若检测到同账号已有外部/其他实例则立即停止本端抢卡
+  probe_err_tmp="$(mktemp "${TMPDIR:-/tmp}/probe-${SLUG}.XXXXXX")"
+  state="$(python3 "$ROOT/scripts/ninfer/colab_state.py" allocate "$SESSION" 2>"$probe_err_tmp")"
+  probe_reason="$(tr '\r\n' ' ' <"$probe_err_tmp" | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
+  rm -f "$probe_err_tmp"
+  [ -n "$probe_reason" ] && printf '%s\n' "$probe_reason" >>"$LOG"
   if [ "$state" = ONLINE ]; then
     if claim_winner; then
       echo "READY $(stamp) $GPU" >"$STATUS"
@@ -167,6 +214,11 @@ while true; do
       log "READY（会话已存在，winner 为本路）"
       exit 0
     }
+  elif [ "$state" = OCCUPIED ]; then
+    occ_note="${probe_reason:-同账号云端已有运行中实例}"
+    echo "OCCUPIED $(stamp) ${GPU} | 检测到该账号云端已有在线/未认领实例（${occ_note}），已自动停止本端抢卡" >"$STATUS"
+    log "OCCUPIED 检测到同账号云端已有在线/未认领实例（${occ_note}），立即自动停止本端抢卡（绝不释放外部机器，请去「云端已有实例」接管或换号）"
+    exit 4
   elif [ "$state" != OFFLINE ]; then
     unknown_streak=$((unknown_streak + 1))
     u_wait="$(calc_backoff_wait "$unknown_streak")"
@@ -245,11 +297,19 @@ while true; do
     exit 0
   fi
 
-  fail_streak=$((fail_streak + 1))
   # 保留完整单行错误信息（按 Unicode 字符安全截断状态摘要，避免 GNU cut 切裂 UTF-8 中文）
   full_err="$(printf '%s\n' "$output" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
   [ -n "$full_err" ] || full_err="未知错误（无输出）"
   status_err="$(python3 -c 'import sys; print(sys.stdin.read()[:600], end="")' <<<"$full_err" 2>/dev/null || printf '%s' "${full_err:0:600}")"
+
+  # 服务端明确返回单账号并发已满（如别处刚抢到实例），立即停止本端抢卡绝不空转或误杀外部机器
+  if is_quota_cap_err "$full_err"; then
+    echo "OCCUPIED $(stamp) ${GPU} | 触发 Google 单账号并发上限（账号云端已有活跃实例），已自动停止本端抢卡 | ${status_err}" >"$STATUS"
+    log "OCCUPIED 触发 Google 单账号并发上限（同账号云端已有活跃实例），立即自动停止本端抢卡：${full_err}"
+    exit 4
+  fi
+
+  fail_streak=$((fail_streak + 1))
 
   if [ "$CIRCUIT_BREAKER" -gt 0 ] && [ "$fail_streak" -ge "$CIRCUIT_BREAKER" ]; then
     echo "CIRCUIT_OPEN $(stamp) 连续失败 ${fail_streak} 次（${GPU}），已自动熔断 | ${status_err}" >"$STATUS"
@@ -258,7 +318,11 @@ while true; do
     exit 3
   fi
 
-  wait_sec="$(calc_backoff_wait "$fail_streak")"
+  if is_no_runtimes_err "$full_err"; then
+    wait_sec="$(calc_short_stock_wait)"
+  else
+    wait_sec="$(calc_backoff_wait "$fail_streak")"
+  fi
   echo "FAIL $(stamp) (连败 ${fail_streak} 次，退避 ${wait_sec}s) ${status_err}" >"$STATUS"
   log "FAIL (连败 ${fail_streak} 次，退避 ${wait_sec}s) ${full_err}"
   interruptible_sleep "$wait_sec"

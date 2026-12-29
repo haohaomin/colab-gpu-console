@@ -418,6 +418,31 @@ def extract_email_from_credentials(creds):
     return ""
 
 
+def resolve_colab_python():
+    """返回可导入 colab_cli 的 Python 解释器（兼容宿主机 uv tool / pipx / venv 安装方式）。"""
+    try:
+        import colab_cli  # noqa: F401
+        return sys.executable
+    except ImportError:
+        pass
+    colab_bin = shutil.which("colab")
+    if colab_bin:
+        try:
+            with open(colab_bin, "r", encoding="utf-8", errors="ignore") as fh:
+                first_line = fh.readline(512).strip()
+            if first_line.startswith("#!"):
+                parts = first_line[2:].strip().split()
+                if parts:
+                    cand = parts[0]
+                    if os.path.basename(cand) == "env" and len(parts) >= 2:
+                        cand = shutil.which(parts[1]) or ""
+                    if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                        return cand
+        except OSError:
+            pass
+    return sys.executable
+
+
 def save_account_oauth_token(private_dir, account_id, token_json):
     """将 OAuth token_json 安全写入指定账号隔离 keyring（stdin 传递，绝不进命令行）。"""
     aid = str(account_id or "").strip().lower() or DEFAULT_ACCOUNT_ID
@@ -431,7 +456,7 @@ def save_account_oauth_token(private_dir, account_id, token_json):
         "cli_auth._save_token_to_keyring(data)\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", helper],
+        [resolve_colab_python(), "-B", "-c", helper],
         input=str(token_json),
         env=env,
         capture_output=True,
@@ -606,6 +631,8 @@ def clear_account_oauth_token_detailed(private_dir, account_id):
         "        cleared = True\n"
         "    except PasswordDeleteError:\n"
         "        pass\n"
+        "    except ImportError:\n"
+        "        pass\n"
         "    except Exception as exc:\n"
         "        err = f'{type(exc).__name__}: {exc}'\n"
         "except ImportError:\n"
@@ -614,7 +641,7 @@ def clear_account_oauth_token_detailed(private_dir, account_id):
     )
     try:
         proc = subprocess.run(
-            [sys.executable, "-B", "-c", helper],
+            [resolve_colab_python(), "-B", "-c", helper],
             env=env,
             capture_output=True,
             text=True,

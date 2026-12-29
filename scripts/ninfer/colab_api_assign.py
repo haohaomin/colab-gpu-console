@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -229,6 +230,52 @@ def register_session_state(session_name: str, runtime_obj: dict, gpu: Optional[s
     return endpoint
 
 
+def _resolve_colab_cli_python() -> str:
+    """从 PATH 中的 `colab` 可执行脚本首行 shebang 解析其专属 Python 解释器（兼容 uv tool / pipx / venv）。"""
+    colab_bin = shutil.which("colab")
+    if not colab_bin:
+        return ""
+    try:
+        with open(colab_bin, "r", encoding="utf-8", errors="ignore") as fh:
+            first_line = fh.readline(512).strip()
+        if not first_line.startswith("#!"):
+            return ""
+        parts = first_line[2:].strip().split()
+        if not parts:
+            return ""
+        cand = parts[0]
+        if os.path.basename(cand) == "env" and len(parts) >= 2:
+            cand = shutil.which(parts[1]) or ""
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    except OSError:
+        pass
+    return ""
+
+
+def _ensure_colab_cli_or_reexec() -> tuple[Optional[object], str]:
+    """导入 colab_cli.auth；若当前 python3 缺包但 colab CLI 独立 venv 存在则自动 execv 切换一次。"""
+    try:
+        from colab_cli import auth
+        return auth, ""
+    except ModuleNotFoundError:
+        if os.environ.get("_COLAB_API_REEXEC") != "1":
+            alt_py = _resolve_colab_cli_python()
+            if alt_py:
+                try:
+                    if os.path.realpath(alt_py) != os.path.realpath(sys.executable):
+                        os.environ["_COLAB_API_REEXEC"] = "1"
+                        os.execv(alt_py, [alt_py, *sys.argv])
+                except OSError:
+                    pass
+        return None, (
+            "当前 Python 环境缺少 google-colab-cli（colab_cli 模块），"
+            "请确认已安装 google-colab-cli 或通过 Docker 容器运行"
+        )
+    except Exception as exc:
+        return None, f"加载 colab_cli 失败：{type(exc).__name__}: {exc}"
+
+
 def allocate_via_colab_api(
     session_name: str,
     gpu: Optional[str] = None,
@@ -236,7 +283,10 @@ def allocate_via_colab_api(
     high_mem: bool = False,
     timeout: int = 95,
 ) -> int:
-    from colab_cli import auth
+    auth, import_err = _ensure_colab_cli_or_reexec()
+    if auth is None:
+        print(f"[colab-api] ENV_ERROR: {import_err}", file=sys.stderr)
+        return 1
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
@@ -263,7 +313,11 @@ def allocate_via_colab_api(
 
     shape = "SHAPE_HIGHMEM" if (high_mem and accel in HIGH_MEM_SUPPORTED) else "SHAPE_STANDARD"
 
-    sess = auth.get_credentials()
+    try:
+        sess = auth.get_credentials()
+    except Exception as exc:
+        print(f"[colab-api] AUTH_ERROR: 读取或刷新 Colab 登录凭据失败（{type(exc).__name__}: {exc}）", file=sys.stderr)
+        return 1
     try:
         project_id = discover_quota_project(sess)
     except Exception as exc:
