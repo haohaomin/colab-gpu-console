@@ -1872,7 +1872,7 @@ body.log-expanded .log-expanded-chip { display: inline-flex; }
 .stop-warn-box.show { display: block; }
 
 /* ===== 底部悬浮灵动状态岛（Floating Live Island · 取消全屏黑遮罩，零挡屏） ===== */
-body.island-mounted main.container { padding-bottom: 92px; }
+body.island-mounted main.container { padding-bottom: 120px; }
 body.island-mounted .toast { bottom: 76px; }
 
 .orb-backdrop {
@@ -5585,13 +5585,56 @@ main.container {
   align-items: flex-end;
   gap: 6px;
   flex-shrink: 0;
-  max-width: 420px;
+  max-width: 520px;
 }
 .cmd-actions-row {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
+  align-items: center;
+}
+.cmd-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.cmd-more-pop {
+  display: none;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 176px;
+  padding: 6px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  z-index: 45;
+  flex-direction: column;
+  gap: 3px;
+}
+.cmd-more-pop.open {
+  display: flex;
+}
+.cmd-more-pop .btn {
+  width: 100%;
+  justify-content: flex-start;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.cmd-more-pop .btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: transparent;
+}
+.cmd-more-pop .btn.btn-ok {
+  color: var(--ok-text);
+  background: var(--ok-bg);
 }
 .cmd-hint {
   font-size: 11.5px;
@@ -6337,7 +6380,426 @@ main.container {
   max-width: 460px;
 }
 
+/* B-0. 独立显眼的账号算力与策略总览卡 */
+.acct-quota-sec {
+  padding: 13px 15px;
+  display: grid;
+  gap: 10px;
+}
+.acct-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.acct-quota-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.acct-quota-card.is-running {
+  border-color: var(--ok-border);
+  background: var(--surface);
+}
+.acct-quota-card.is-acquiring {
+  border-color: var(--accent-border);
+  background: var(--surface);
+}
+.acct-quota-card.is-warn {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+.acct-q-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.acct-q-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.acct-q-name {
+  font-size: 13.5px;
+  font-weight: 750;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.acct-q-email {
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.acct-q-hero {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.acct-q-balance {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  color: var(--fg);
+}
+.acct-q-balance small {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-left: 3px;
+}
+.acct-q-balance.is-low {
+  color: var(--danger-text);
+}
+.acct-q-balance.is-unknown {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.acct-q-metrics {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.acct-q-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bar-track);
+  overflow: hidden;
+}
+.acct-q-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 240ms ease;
+}
+.acct-q-fill.is-ok {
+  background: var(--ok);
+}
+.acct-q-fill.is-low {
+  background: var(--danger);
+}
+.acct-q-floor-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--danger);
+}
+.acct-q-bar-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--dim);
+  margin-top: 4px;
+  gap: 8px;
+}
+.acct-q-bar-meta .is-risk {
+  color: var(--danger-text);
+  font-weight: 650;
+}
+.acct-q-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+  margin-top: auto;
+}
+.acct-q-tags {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+.acct-q-actions {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* 机器卡高对比余额胶囊、抢卡实时扫描遥测盒、旧调度锁定说明框 */
+.mc-cu-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 750;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mc-cu-chip:hover {
+  filter: brightness(0.96);
+}
+.mc-cu-chip.is-low {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.acq-telemetry {
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.acq-gpu-chips {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.acq-gpu-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-text);
+}
+.acq-gpu {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+}
+.acq-gpu.is-trying {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+.acq-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--fg);
+}
+.acq-receipt {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-legacy-box {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mc-legacy-box strong {
+  font-size: 12.5px;
+}
+.mc-block-box {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 设置弹窗：按账号独立策略卡片 */
+.acct-pol-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.acct-pol-card {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 11px 12px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.acct-pol-card.is-focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-bg);
+}
+.acct-pol-card.is-risk {
+  border-color: var(--danger-border);
+}
+.acct-pol-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.acct-pol-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.acct-pol-bal-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 750;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+.acct-pol-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+.pol-subbox {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.pol-subbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.pol-subbox-head select {
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 11.5px;
+  padding: 0 7px;
+}
+.pol-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.pol-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.pol-field label {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.pol-field input,
+.pol-field select {
+  width: 100%;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 0 8px;
+}
+.pol-field input:disabled,
+.pol-field select:disabled {
+  background: var(--disabled-bg);
+  color: var(--dim);
+  cursor: not-allowed;
+}
+.pol-warn {
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  font-weight: 650;
+}
+.pol-ok {
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+}
+.pol-muted {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
 @media (max-width: 640px) {
+  .acct-quota-grid,
+  .acct-pol-grid,
+  .pol-inputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cmd-more-wrap {
+    width: 100%;
+  }
+  .cmd-more-wrap > .btn {
+    width: 100%;
+  }
+  .cmd-more-pop {
+    left: 0;
+    right: 0;
+  }
   .cmd {
     padding: 12px;
   }
@@ -6422,7 +6884,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.3</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.4</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -6542,7 +7004,7 @@ main.container {
         </div>
       </section>
 
-      <!-- A. 集群指挥条：状态徽章 + 标题 + 主操作 + 5 个计数格 + 全局策略胶囊 -->
+      <!-- A. 集群指挥条：状态徽章 + 标题 + 单行收口操作 + 5 个计数格 + 按账号策略摘要 -->
       <section class="card cmd" id="clusterCommandBar" aria-label="集群指挥条">
         <div class="cmd-top">
           <div class="cmd-copy">
@@ -6551,6 +7013,8 @@ main.container {
               <span class="pill mono" id="roundPill" style="display:none;">第 1 轮</span>
               <span class="pill mono" id="onlineDurationPill" style="display:none;">在线 0分 00秒</span>
               <span class="pill mono" id="roundCuPill" style="display:none;">本轮已耗 0.00 CU</span>
+              <span class="pill accent mono" id="cmdTotalCuPill" style="display:none;">总可用 0 CU</span>
+              <span class="pill warn mono" id="cmdLegacyPidPill" style="display:none;">旧单机调度</span>
               <span class="pill accent" id="substagePill" style="display:none;"></span>
               <span class="pill warn" id="cockpitDirtyPill" style="display:none;">配置已改 · 待保存/重启生效</span>
             </div>
@@ -6560,18 +7024,23 @@ main.container {
           <div class="cmd-actions">
             <div class="cmd-actions-row" id="cmdPrimaryRow">
               <button type="button" class="btn btn-lg btn-primary" id="btnStartMain" disabled><svg class="icon" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>开抢就绪机器</button>
-              <button type="button" class="btn btn-lg" id="btnPauseMain" style="display:none;">暂停调度</button>
               <button type="button" class="btn btn-lg btn-danger-solid" id="btnStopMain" style="display:none;">停止全部并释放</button>
+              <div class="cmd-more-wrap" id="cmdMoreWrap" style="display:none;">
+                <button type="button" class="btn btn-lg" id="btnCmdMore" aria-haspopup="true" aria-expanded="false">更多 ▾</button>
+                <div class="cmd-more-pop" id="cmdMorePop" role="menu">
+                  <button type="button" class="btn" id="btnPauseMain" style="display:none;" role="menuitem">暂停调度</button>
+                  <button type="button" class="btn" id="btnRedeployMain" style="display:none;" role="menuitem" title="不释放当前已抢到的显卡，直接重新部署当前所选模型">重新部署</button>
+                  <button type="button" class="btn" id="btnRestartSupMain" style="display:none;" role="menuitem" title="重启远端推理与隧道守护">重启守护</button>
+                  <button type="button" class="btn" id="btnQuickTestChat" style="display:none;" role="menuitem" title="发一条真实消息检验推理接口">实测对话</button>
+                  <button type="button" class="btn" id="btnOpenStatusOrb" style="display:none;" role="menuitem" title="展开或收起底部悬浮灵动状态岛">展开灵动岛</button>
+                </div>
+              </div>
             </div>
-            <div class="cmd-actions-row is-extra" id="cmdExtraRow">
+            <div class="cmd-actions-row is-extra" id="cmdExtraRow" style="display:none;">
               <button type="button" class="btn btn-sm" id="btnSaveDraftOnly" style="display:none;">仅保存修改</button>
               <button type="button" class="btn btn-sm btn-warn" id="btnSaveRestartNow" style="display:none;">保存并重启生效</button>
-              <button type="button" class="btn btn-sm" id="btnRedeployMain" style="display:none;" title="不释放当前已抢到的显卡，直接重新部署当前所选模型">重新部署</button>
-              <button type="button" class="btn btn-sm" id="btnRestartSupMain" style="display:none;" title="重启远端推理与隧道守护">重启守护</button>
-              <button type="button" class="btn btn-sm" id="btnQuickTestChat" style="display:none;" title="发一条真实消息检验推理接口">实测对话</button>
               <button type="button" class="btn btn-sm btn-primary" id="btnAdoptOrphanMain" style="display:none;" title="将云端未登记的孤儿实例认领为受控会话并开启保活">接管并保活</button>
               <button type="button" class="btn btn-sm btn-danger" id="btnStopOrphanMain" style="display:none;" title="按云端 Endpoint ID 强制释放孤儿实例，立即停止扣费">单独释放止损</button>
-              <button type="button" class="btn btn-sm" id="btnOpenStatusOrb" style="display:none;" title="展开或收起底部悬浮灵动状态岛">展开灵动岛</button>
             </div>
             <div class="cmd-hint" id="cmdHint"></div>
           </div>
@@ -6593,15 +7062,28 @@ main.container {
         </div>
 
         <div class="policy-row" id="cmdPolicyRow">
-          <span class="lbl">全局策略</span>
-          <button type="button" class="pill pill-btn" id="autoStartPill" title="点击设置或关闭每日定时自动开抢">定时开抢：关</button>
+          <span class="lbl">策略摘要</span>
+          <button type="button" class="pill pill-btn" id="autoStartPill" title="点击设置或关闭按账号每日定时自动开抢">定时开抢：关</button>
           <button type="button" class="pill pill-btn" id="cockpitStopPill" title="点击调整定时自动停止策略">停止策略加载中</button>
           <button type="button" class="pill pill-btn" id="heroKeepalivePill" title="点击查看实时保活巡检日志">保活待命</button>
           <button type="button" class="pill pill-btn" id="cmdCuGuardPill" title="点击调整按账号 CU 止损">按账号 CU 止损</button>
+          <button type="button" class="btn btn-sm" id="btnManageAcctPolicies" style="margin-left:auto;">管理各账号策略 →</button>
         </div>
       </section>
 
-      <!-- B. 共享资源：只保留真正全局共用的 3 项，每项写清影响哪几台；下方为账号池标签行 -->
+      <!-- A-2. 独立显眼的「账号算力与策略总览卡」：每个账号大号余额、水位红线、独立止损与定时 -->
+      <section class="card acct-quota-sec" id="accountQuotaSection" aria-label="账号算力与策略">
+        <div class="sec-head">
+          <div class="sec-title">账号算力与策略 <span class="pill accent mono" id="acctQuotaTotalPill">读取中…</span><span class="sec-sub">独立余额 · 独立止损 · 独立定时</span></div>
+          <div class="sec-actions">
+            <button type="button" class="btn btn-sm" id="btnAcctQuotaPolicy">按账号设策略</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnAcctQuotaManage">管理账号池</button>
+          </div>
+        </div>
+        <div class="acct-quota-grid" id="sharedAcctRow" aria-label="账号算力卡片列表"></div>
+      </section>
+
+      <!-- B. 共享资源：只保留真正全局共用的 3 项，每项写清影响哪几台 -->
       <section class="card shared" id="sharedResourcesCard" aria-label="共享资源">
         <div class="sec-head">
           <div class="sec-title">共享资源 <span class="sec-sub">所有机器共用 · 仅影响依赖它的机器</span></div>
@@ -6627,7 +7109,6 @@ main.container {
             <div class="res-scope" id="sharedGatewayScope">按 model 字段分发到在线机器</div>
           </button>
         </div>
-        <div class="acct-row" id="sharedAcctRow" aria-label="账号池"></div>
       </section>
     </section>
     <!-- 情景告警区（仅异常时出现） -->
@@ -8124,6 +8605,11 @@ const App = {
   settingsModalDirty: false,
   settingsInitialSnapshot: "",
   deferredOrphansSyncedFromServer: false,
+  legacyPid: 0,
+  startingSlotIds: new Map(),
+  focusPolicyAccountId: "",
+  acctPoliciesDraft: {},
+  cmdMoreOpen: false,
 
   usage: null,
   roundUsage: null,
@@ -8141,7 +8627,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.4.1",
+  version: "6.4.4",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -8804,9 +9290,21 @@ function updateStatusOrbContent() {
   const ru = App.roundUsage;
   const ruHasVal = Boolean(ru && ru.available && ru.consumed_cu !== null && ru.consumed_cu !== undefined);
   const ruShortStr = ruHasVal ? `${ru.is_estimated ? "约 " : ""}${Number(ru.consumed_cu).toFixed(2)} CU` : "";
+  const _orbPool = typeof getAccountsPool === "function" ? getAccountsPool() : [];
+  const _orbKnownAccts = _orbPool.filter(a => a && a.known && a.balance != null);
+  const _orbHasTotal = _orbKnownAccts.length > 0;
+  const _orbTotalBal = _orbKnownAccts.reduce((s, a) => s + Number(a.balance || 0), 0);
+  const _orbBalDetail = _orbKnownAccts.length > 1
+    ? `多账号合计：${_orbKnownAccts.map(a => `${a.label || a.id} ${formatRoundedCu(a.balance)} CU`).join(" + ")}`
+    : "";
   if (compactBal) {
-    compactBal.textContent = App.usage?.known ? `· ${formatRoundedCu(App.usage.balance)} CU` : "";
-    compactBal.title = ruHasVal ? `本轮已耗 ${ruShortStr}（${ru.detail || ""}）` : "";
+    if (_orbHasTotal) {
+      compactBal.textContent = `· ${formatRoundedCu(_orbTotalBal)} CU`;
+      compactBal.title = [_orbBalDetail, ruHasVal ? `本轮已耗 ${ruShortStr}` : ""].filter(Boolean).join("｜");
+    } else {
+      compactBal.textContent = App.usage?.known ? `· ${formatRoundedCu(App.usage.balance)} CU` : "";
+      compactBal.title = ruHasVal ? `本轮已耗 ${ruShortStr}（${ru.detail || ""}）` : "";
+    }
   }
 
   const activeModel = App.activePlan?.selectedModel?.name || App.draftModel?.name || App.endpoint.model_id || "未指定模型";
@@ -8871,7 +9369,15 @@ function updateStatusOrbContent() {
   }
 
   const balVal = document.getElementById("orbBalanceVal");
-  if (balVal) balVal.textContent = App.usage?.known ? `${formatRoundedCu(App.usage.balance)} CU` : "待同步";
+  if (balVal) {
+    if (_orbHasTotal) {
+      balVal.textContent = `${formatRoundedCu(_orbTotalBal)} CU${_orbKnownAccts.length > 1 ? `（${_orbKnownAccts.length}号）` : ""}`;
+      balVal.title = _orbBalDetail;
+    } else {
+      balVal.textContent = App.usage?.known ? `${formatRoundedCu(App.usage.balance)} CU` : "待同步";
+      balVal.title = "";
+    }
+  }
 
   const vramLabel = document.getElementById("orbVramLabel");
   const vramVal = document.getElementById("orbVramVal");
@@ -9319,6 +9825,15 @@ function syncStatusOrbLifecycle() {
   const onlineNow = isDeployedOnlineForOrb();
   const canShow = canShowStatusOrb();
   if (btnOrb) btnOrb.style.display = canShow ? "inline-flex" : "none";
+  const moreWrapOrb = document.getElementById("cmdMoreWrap");
+  if (moreWrapOrb) {
+    const anyMoreNow = ["btnPauseMain", "btnRedeployMain", "btnRestartSupMain", "btnQuickTestChat", "btnOpenStatusOrb"]
+      .some(id => {
+        const el = document.getElementById(id);
+        return Boolean(el && el.style.display !== "none");
+      });
+    moreWrapOrb.style.display = anyMoreNow ? "inline-flex" : "none";
+  }
   const topOrbBtn = document.getElementById("btnTopStatusOrb");
   if (topOrbBtn) {
     topOrbBtn.classList.toggle("is-active", Boolean(App.orbOpen || canShow));
@@ -10205,7 +10720,10 @@ function computeSlotReadiness(machine, idx) {
     checks = buildClientSlotChecks(m, idx, acct, ls);
   }
   const fails = checks.filter(c => c.state === "fail").length;
+  const legacyPid = Number((source === "backend" && gate?.legacy_pid) || App.legacyPid || 0);
+  const legacyLocked = Boolean(!running && ((source === "backend" && gate?.legacy_locked) || legacyPid > 0));
   if (running) status = "running";
+  else if (legacyLocked) status = "pending";
   else if (!status || status === "running") status = occupied ? "cloud_managed" : (fails > 0 ? "pending" : "ready");
   const firstFail = checks.find(c => c.state === "fail") || null;
   const driveConfigured = Boolean(App.driveConfigured || App.driveData?.available);
@@ -10219,14 +10737,73 @@ function computeSlotReadiness(machine, idx) {
     account_exists: Boolean(acct),
     status,
     ready: status === "ready",
+    legacy_locked: legacyLocked,
+    legacy_pid: legacyLocked ? legacyPid : 0,
     checks,
-    fails,
-    first_blocker: (source === "backend" && gate.first_blocker) ? String(gate.first_blocker) : (firstFail ? `${firstFail.label}：${firstFail.detail}` : ""),
+    fails: legacyLocked ? Math.max(1, fails) : fails,
+    first_blocker: legacyLocked
+      ? `旧单机调度正在运行（PID: ${legacyPid}），请先停止旧调度再改用独立追加`
+      : ((source === "backend" && gate.first_blocker) ? String(gate.first_blocker) : (firstFail ? `${firstFail.label}：${firstFail.detail}` : "")),
     source,
     needsDrive: (source === "backend" && typeof gate.needs_drive === "boolean") ? gate.needs_drive : slotNeedsDrive(m, driveConfigured),
     running,
     live: ls,
   };
+}
+
+// 按账号解析实际生效的 CU 止损策略（纯函数，兼容 custom / inherit / off）
+function resolveAccountCuPolicy(acctId, policy) {
+  const p = policy && typeof policy === "object" ? policy : (App.policy || {});
+  const aid = String(acctId || "default").trim().toLowerCase() || "default";
+  const gMax = Math.max(0, Number(p.maxConsumedCu || 0));
+  const gMin = Math.max(0, Number(p.minRemainingCu || 0));
+  const map = p.accountPolicies && typeof p.accountPolicies === "object" ? p.accountPolicies : {};
+  const raw = map[aid] && typeof map[aid] === "object" ? map[aid] : null;
+  const mode = String(raw?.cuMode || "inherit").trim().toLowerCase();
+  if (mode === "off") {
+    return { mode: "off", maxConsumed: 0, minRemaining: 0, enabled: false, modeLabel: "已关闭" };
+  }
+  if (mode === "custom") {
+    const mx = Math.max(0, Number(raw?.maxConsumedCu || 0));
+    const mn = Math.max(0, Number(raw?.minRemainingCu || 0));
+    return { mode: "custom", maxConsumed: mx, minRemaining: mn, enabled: mx > 0 || mn > 0, modeLabel: "独立设置" };
+  }
+  return { mode: "inherit", maxConsumed: gMax, minRemaining: gMin, enabled: gMax > 0 || gMin > 0, modeLabel: "跟随全局" };
+}
+
+// 按账号解析实际生效的每日定时自动开抢策略（纯函数，兼容 custom / inherit / off）
+function resolveAccountAutoStartPolicy(acctId, policy) {
+  const p = policy && typeof policy === "object" ? policy : (App.policy || {});
+  const aid = String(acctId || "default").trim().toLowerCase() || "default";
+  const gEn = Boolean(p.autoStartEnabled);
+  const gH = String(p.autoStartHour ?? "09").padStart(2, "0");
+  const gM = String(p.autoStartMinute ?? "00").padStart(2, "0");
+  const map = p.accountPolicies && typeof p.accountPolicies === "object" ? p.accountPolicies : {};
+  const raw = map[aid] && typeof map[aid] === "object" ? map[aid] : null;
+  const mode = String(raw?.autoStartMode || "inherit").trim().toLowerCase();
+  if (mode === "off") {
+    return { mode: "off", enabled: false, hour: gH, minute: gM, timeStr: `${gH}:${gM}`, modeLabel: "已关闭" };
+  }
+  if (mode === "custom") {
+    const h = String(raw?.autoStartHour ?? gH).padStart(2, "0");
+    const m = String(raw?.autoStartMinute ?? gM).padStart(2, "0");
+    return { mode: "custom", enabled: true, hour: h, minute: m, timeStr: `${h}:${m}`, modeLabel: "独立定时" };
+  }
+  return { mode: "inherit", enabled: gEn, hour: gH, minute: gM, timeStr: `${gH}:${gM}`, modeLabel: "跟随全局" };
+}
+
+// 按账号实时核对是否触及 CU 保底红线或本轮限耗上限（纯函数）
+function computeAccountPolicyRisk(acct, cuPol, cuEntry) {
+  if (!cuPol || !cuPol.enabled) return "";
+  const bal = acct && acct.known && acct.balance != null ? Number(acct.balance) : (cuEntry && cuEntry.known && cuEntry.balance != null ? Number(cuEntry.balance) : null);
+  const cons = cuEntry && cuEntry.consumed_cu != null ? Number(cuEntry.consumed_cu) : 0;
+  if (cuPol.minRemaining > 0 && bal !== null && bal <= cuPol.minRemaining) {
+    return `余额 ${bal.toFixed(1)} CU 已低于或等于保底线 ${cuPol.minRemaining} CU`;
+  }
+  if (cuPol.maxConsumed > 0 && cons >= cuPol.maxConsumed) {
+    return `本轮已耗 ${cons.toFixed(1)} CU 已达上限 ${cuPol.maxConsumed} CU`;
+  }
+  return "";
 }
 
 // 全部机器汇总：计数、可开抢编号、共享资源（云盘受影响机器 / 访问通道）与全局阻断
@@ -10362,6 +10939,7 @@ function computeCommandState(fr, env) {
   }
   if (anyRunning) {
     const paused = Boolean(e.paused);
+    const legacyPid = Number(e.legacyPid || 0);
     Object.assign(res, {
       mode: "running", pillCls: paused ? "pill warn" : "pill ok", pillText: paused ? "调度已暂停" : "集群运行中", pulse: !paused,
       stateCls: paused ? "state-warn" : "",
@@ -10369,16 +10947,18 @@ function computeCommandState(fr, env) {
       sub: paused
         ? "调度推进已暂停（独立保活仍在运行），可随时恢复调度或停止释放。"
         : `统一网关 ${String(e.gatewayBase || "").replace(/\/$/, "")}/v1 按请求里的 model 字段自动分发到在线机器。`,
-      hint: firstPending
-        ? `机器 #${firstPending.slot_id} 处理好后可单独追加申请`
-        : (Number(c.ready || 0) > 0 ? `另有 ${c.ready} 台就绪，可在机器卡上单独申请` : ""),
+      hint: legacyPid > 0 && rows.length > 1
+        ? `当前为旧单机调度（PID ${legacyPid}），停止后重新开抢将自动切换为可随时并发追加的独立槽位`
+        : (firstPending
+          ? `机器 #${firstPending.slot_id} 处理好后可单独追加申请`
+          : (Number(c.ready || 0) > 0 ? `另有 ${c.ready} 台就绪，可在机器卡上单独申请` : "")),
       buttons: [],
     });
     if (e.schedulerRunning) {
       res.buttons.push({ id: "btnPauseMain", label: paused ? "恢复调度" : "暂停调度", cls: paused ? "btn btn-lg btn-ok" : "btn btn-lg", disabled: false, action: "pause" });
     }
     res.buttons.push(stopBtn());
-    if (Number(c.ready || 0) > 0) {
+    if (Number(c.ready || 0) > 0 && legacyPid <= 0) {
       res.buttons.push({ id: "btnStartMain", label: `追加开抢 ${c.ready} 台就绪机器`, cls: "btn btn-lg", disabled: false, icon: "play", action: "start" });
     }
     return res;
@@ -12096,6 +12676,22 @@ function isLiveSlotActive(ls) {
   return Boolean(App.running && ["online", "deploying", "acquiring", "paused", "quota_cap"].includes(ls.state));
 }
 
+function pruneStartingSlotIds(liveSlots, nowMs = Date.now()) {
+  if (!App.startingSlotIds || typeof App.startingSlotIds.entries !== "function" || !App.startingSlotIds.size) return;
+  const slotMap = new Map((Array.isArray(liveSlots) ? liveSlots : []).map(sl => [Number(sl?.slot_id), sl]));
+  for (const [sid, startedAt] of [...App.startingSlotIds.entries()]) {
+    const sl = slotMap.get(Number(sid));
+    const terminalOrRunning = Boolean(
+      App.stopping
+      || (sl && (sl.running || sl.state === "blocked" || sl.state === "stopped" || sl.blocker_code))
+    );
+    const expired = (Number(nowMs) - Number(startedAt || 0)) >= 8000;
+    if (terminalOrRunning || expired) {
+      App.startingSlotIds.delete(sid);
+    }
+  }
+}
+
 async function startSingleMachineSlot(idx) {
   syncCurrentDraftToActiveMachine();
   const m = App.draftMachines[idx];
@@ -12109,8 +12705,10 @@ async function startSingleMachineSlot(idx) {
     return;
   }
   const busyKey = `fleet:${slotId}`;
-  if (App.busyButtons.has(busyKey)) return;
+  if (App.busyButtons.has(busyKey) || App.startingSlotIds.has(slotId)) return;
   App.busyButtons.add(busyKey);
+  App.startingSlotIds.set(slotId, Date.now());
+  App.fleetRenderSig = "";
   renderMachineFleet();
   try {
     const payload = buildDraftConfigPayload();
@@ -12131,21 +12729,27 @@ async function startSingleMachineSlot(idx) {
     if (res && res.ok) {
       ++App.saveSeq;
       App.draftDirty = false;
+    } else {
+      App.startingSlotIds.delete(slotId);
     }
+  } catch (err) {
+    App.startingSlotIds.delete(slotId);
+    throw err;
   } finally {
     App.busyButtons.delete(busyKey);
+    App.fleetRenderSig = "";
     renderMachineFleet();
   }
 }
 
-// 批量开抢就绪机器：统一调用后端 POST /api/action { action: "start" }，消费 started/skipped 展示逐台结果 Toast
+// 批量开抢就绪机器：统一传 prefer_slots:true 走独立槽位，杜绝单机落入旧单机调度锁死追加
 async function startReadyMachines() {
   syncCurrentDraftToActiveMachine();
   const payload = buildDraftConfigPayload();
   try {
     const res = await apiRequest("/api/action", {
       method: "POST",
-      body: JSON.stringify({ action: "start", config: payload }),
+      body: JSON.stringify({ action: "start", prefer_slots: true, config: payload }),
     });
     const toastMsg = formatStartResultToast(res);
     pushLocalEvent(toastMsg, "ACTION");
@@ -12289,21 +12893,31 @@ function buildMachineCardHtml(r, m, idx, ctx) {
   const ls = r.live || null;
   const label = m.label || `机器 #${sid}`;
   const standaloneOcc = isStandaloneOccupiedSlot(ls);
-  const isBusy = App.busyButtons.has(`fleet:${sid}`);
+  const isStarting = Boolean(!r.running && App.startingSlotIds && App.startingSlotIds.has(sid));
+  const isBusy = App.busyButtons.has(`fleet:${sid}`) || isStarting;
   const acctPool = ctx.acctPool;
   const acct = acctPool.find(a => a.id === r.account_id) || null;
   const identText = acct ? formatAccountIdentityText(acct, r.account_id) : `已删除账号 (${r.account_id})`;
   const dotCls = getAccountColorClass(r.account_id, acctPool);
-  const key = r.status === "running" ? (r.runKind === "online" ? "online" : "acquiring") : (r.status === "cloud_managed" ? "cloud" : r.status);
+  const key = (r.running || isStarting)
+    ? (r.runKind === "online" ? "online" : "acquiring")
+    : (r.status === "cloud_managed" ? "cloud" : r.status);
   const isEd = idx === App.activeMachineIdx && App.configDrawerOpen && key !== "cloud";
+  const cuPol = resolveAccountCuPolicy(r.account_id, effectivePolicy());
+  const perAcctCu = Array.isArray(App.cuGuard?.per_account) ? App.cuGuard.per_account : [];
+  const cuEntry = perAcctCu.find(it => String(it.account_id || "default").toLowerCase() === r.account_id) || null;
+  const cuRisk = computeAccountPolicyRisk(acct, cuPol, cuEntry);
+  const acctCuChipHtml = (acct && acct.known && acct.balance != null)
+    ? `<button type="button" class="mc-cu-chip${cuRisk ? " is-low" : ""}" data-open-acct-policy="${escapeHtml(r.account_id)}" title="${escapeHtml(cuRisk || `余额 ${Number(acct.balance).toFixed(1)} CU · 点击调整「${acct.label || r.account_id}」止损与定时策略`)}">${escapeHtml(formatRoundedCu(acct.balance))} CU</button>`
+    : "";
 
-  // 头部：机器编号 + 账号身份标签（未运行时点击即可换绑）+ 状态徽章
+  // 头部：机器编号 + 账号身份标签（未运行时点击即可换绑）+ 显眼余额胶囊 + 状态徽章
   const otherUsed = new Map();
   ctx.list.forEach((om, oidx) => {
     if (oidx === idx) return;
     otherUsed.set(String(om.accountId || "default").trim().toLowerCase() || "default", om.label || `机器 #${getMachineSlotId(om, oidx)}`);
   });
-  const canSwitch = !r.running;
+  const canSwitch = !r.running && !isStarting;
   let optionsHtml = "";
   if (canSwitch) {
     optionsHtml = (acct ? "" : `<option value="" selected disabled>原账号「${escapeHtml(r.account_id)}」已删除，请重新选择</option>`)
@@ -12324,20 +12938,22 @@ function buildMachineCardHtml(r, m, idx, ctx) {
   let pill = "";
   const isPausedSlot = Boolean(ls && (ls.paused || ls.state === "paused"));
   if (key === "cloud") pill = '<span class="pill">云端管理中</span>';
+  else if (isStarting) pill = '<span class="pill accent"><span class="pill-dot is-pulsing"></span>提交抢卡中</span>';
   else if (key === "online") pill = standaloneOcc && !ls?.keepalive?.process_running
     ? '<span class="pill ok"><span class="pill-dot"></span>已纳管</span>'
     : '<span class="pill ok"><span class="pill-dot is-pulsing"></span>在线服务中</span>';
   else if (key === "acquiring") {
     if (isPausedSlot) pill = '<span class="pill warn"><span class="pill-dot"></span>已暂停</span>';
     else if (ls?.state === "quota_cap") pill = '<span class="pill warn"><span class="pill-dot"></span>并发上限</span>';
-    else if (ls?.state === "deploying") pill = '<span class="pill accent"><span class="pill-dot is-pulsing"></span>部署中</span>';
-    else pill = '<span class="pill accent"><span class="pill-dot is-pulsing"></span>抢卡中</span>';
-  } else if (key === "ready") pill = '<span class="pill ok"><span class="pill-dot"></span>可开抢</span>';
+    else if (ls?.state === "deploying") pill = '<span class="pill accent"><span class="pill-dot is-pulsing"></span>载入模型中</span>';
+    else pill = '<span class="pill accent"><span class="pill-dot is-pulsing"></span>排队抢卡中</span>';
+  } else if (r.legacy_locked) pill = '<span class="pill warn">⊘ 旧单机调度占用</span>';
+  else if (key === "ready") pill = '<span class="pill ok"><span class="pill-dot"></span>可开抢</span>';
   else pill = `<span class="pill warn"><span class="pill-dot"></span>待处理 ${r.fails} 项</span>`;
-  const delBtn = (ctx.list.length > 1 && !r.running)
+  const delBtn = (ctx.list.length > 1 && !r.running && !isStarting)
     ? `<button type="button" class="btn btn-ghost btn-sm mc-del" data-fleet-del="${idx}" title="移除此机器" aria-label="移除${escapeHtml(label)}">✕</button>`
     : "";
-  const head = `<div class="mc-head"><span class="mc-name">${escapeHtml(label)}</span>${acctChip}${pill}${delBtn}</div>`;
+  const head = `<div class="mc-head"><span class="mc-name">${escapeHtml(label)}</span>${acctChip}${acctCuChipHtml}${pill}${delBtn}</div>`;
   const attrs = `id="mc-${sid}" data-st="${key}" data-fleet-idx="${idx}" data-cloud-managed="${key === "cloud" ? 1 : 0}"`;
 
   // 云端管理中：整卡置灰居中，点空白处不打开配置抽屉
@@ -12375,9 +12991,9 @@ function buildMachineCardHtml(r, m, idx, ctx) {
   const gpuChips = (r.running && liveGpu) ? [liveGpu] : pool.map(gpuShort);
   const cfg = `<div class="mc-cfg"><span class="model${modelEmpty ? " is-empty" : ""}" title="${escapeHtml(modelTxt)}">${escapeHtml(modelTxt)}</span>${gpuChips.map(g => `<span class="gpu">${escapeHtml(g)}</span>`).join("")}${!gpuChips.length ? '<span class="gpu is-empty">未选显卡</span>' : ""}</div>`;
 
-  // 运行中：本机 3 段进度 + 关键指标 + 最近一条日志
-  if (r.running) {
-    const st = standaloneOcc ? "online" : (ls?.state || "acquiring");
+  // 提交中或运行中：严禁再出现「单独申请此台」，实时展示 3 步进度 + 抢卡扫描遥测盒
+  if (r.running || isStarting) {
+    const st = isStarting ? "acquiring" : (standaloneOcc ? "online" : (ls?.state || "acquiring"));
     const sinceAttr = (epoch, prefix) => Number(epoch) > 0
       ? `data-mc-since="${Number(epoch)}" data-mc-prefix="${escapeHtml(prefix)}"`
       : "";
@@ -12387,11 +13003,11 @@ function buildMachineCardHtml(r, m, idx, ctx) {
     const gpuTxt = liveGpu || pool.map(gpuShort).join(" / ") || "GPU";
     const driveHit = m.selectedModel?.drive_status === "hit";
     let rail;
-    let meta;
+    let bodyMid;
     let logLine;
     if (st === "online") {
       rail = `<div class="rail"><div class="rs done"><b>${MC_ICON.check}排队抢卡</b><small>已抢到 ${escapeHtml(gpuTxt)}</small></div><div class="rs done"><b>${MC_ICON.check}载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (standaloneOcc ? "已纳管云端实例" : "模型已载入")}</small></div><div class="rs now"><b><span class="pill-dot is-pulsing"></span>在线服务</b><small class="mono" ${sinceAttr(ls?.online_since, "")}>${escapeHtml(elapsed(ls?.online_since) || "在线中")}</small></div></div>`;
-      meta = `<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>保活</span><b>${kaOn ? `第 ${kaCnt} 次` : "未开启"}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || (m.keepaliveOnly ? "仅保活" : (m.selectedModel?.model_id || "—")))}</b></div></div>`;
+      bodyMid = `<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>保活</span><b>${kaOn ? `第 ${kaCnt} 次` : "未开启"}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || (m.keepaliveOnly ? "仅保活" : (m.selectedModel?.model_id || "—")))}</b></div></div>`;
       const ka = ls?.keepalive || {};
       const hasTorch = Boolean(ka.torch_info && ka.torch_info !== "off" && ka.torch_info !== "none");
       logLine = kaOn
@@ -12399,35 +13015,70 @@ function buildMachineCardHtml(r, m, idx, ctx) {
         : (ls?.last_error || "在线服务中 · 尚未检测到保活进程");
     } else if (st === "deploying") {
       rail = `<div class="rail"><div class="rs done"><b>${MC_ICON.check}排队抢卡</b><small>已抢到 ${escapeHtml(gpuTxt)}</small></div><div class="rs now"><b><span class="pill-dot is-pulsing"></span>载入模型</b><small class="mono" ${sinceAttr(ls?.acquired_at, "已载入 ")}>${escapeHtml(Number(ls?.acquired_at) > 0 ? `已载入 ${elapsed(ls.acquired_at)}` : "载入中…")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
-      meta = `<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>会话</span><b title="${escapeHtml(ls?.session || "")}">${escapeHtml(ls?.session || "—")}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || m.selectedModel?.model_id || "—")}</b></div></div>`;
+      bodyMid = `<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>会话</span><b title="${escapeHtml(ls?.session || "")}">${escapeHtml(ls?.session || "—")}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || m.selectedModel?.model_id || "—")}</b></div></div>`;
       logLine = ls?.deploy_substage || "正在自动载入模型…";
     } else {
-      const railNowTitle = isPausedSlot ? "已暂停" : "排队抢卡";
-      rail = `<div class="rail"><div class="rs now"><b><span class="pill-dot${isPausedSlot ? "" : " is-pulsing"}"></span>${railNowTitle}</b><small class="mono" ${sinceAttr(ls?.acquire_started_at, "已排队 ")}>${escapeHtml(Number(ls?.acquire_started_at) > 0 ? `已排队 ${elapsed(ls.acquire_started_at)}` : "排队中…")}</small></div><div class="rs todo"><b>载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (driveHit ? "云盘命中 · 优先复用" : "HF 下载 + 守护")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
+      const railNowTitle = isStarting ? "提交抢卡" : (isPausedSlot ? "已暂停" : "排队抢卡");
+      rail = `<div class="rail"><div class="rs now"><b><span class="pill-dot${isPausedSlot ? "" : " is-pulsing"}"></span>${railNowTitle}</b><small class="mono" ${sinceAttr(ls?.acquire_started_at, "已排队 ")}>${escapeHtml(isStarting ? "启动独立槽位…" : (Number(ls?.acquire_started_at) > 0 ? `已排队 ${elapsed(ls.acquire_started_at)}` : "排队中…"))}</small></div><div class="rs todo"><b>载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (driveHit ? "云盘命中 · 优先复用" : "HF 下载 + 守护")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
       const nextAt = Number(ls?.next_retry_at || ls?.retry_at || 0);
-      const tryCount = Number(ls?.attempts_round || ls?.round || 0);
-      const retryLabel = isPausedSlot ? "已暂停" : (nextAt > 0 ? formatRetryCountdown(nextAt) : "持续抢占中");
-      meta = `<div class="run-meta"><div><span>候选显卡</span><b>${escapeHtml(pool.map(gpuShort).join(" / ") || "—")}</b></div><div><span>已尝试</span><b>${tryCount} 次</b></div><div><span>下次重试</span><b ${nextAt > 0 ? `data-mc-until="${nextAt}"` : ""}>${escapeHtml(retryLabel)}</b></div></div>`;
-      logLine = ls?.last_error || ls?.last_log || `第 ${Number(ls?.round || 1)} 轮抢卡${Number(ls?.fail_streak || 0) ? ` · 连败 ${Number(ls.fail_streak)} 次` : ""}`;
+      const tryCount = Number(ls?.attempts_round || 0);
+      const roundNum = Number(ls?.round || 1);
+      const retryLabel = isStarting ? "提交中…" : (isPausedSlot ? "已暂停" : (nextAt > 0 ? formatRetryCountdown(nextAt) : "持续抢占中"));
+      const curGpuSlug = String(ls?.current_gpu || ls?.trying_gpu || ls?.gpu || "").toLowerCase();
+      const tryingIdx = curGpuSlug
+        ? Math.max(0, pool.findIndex(g => String(g || "").toLowerCase() === curGpuSlug))
+        : (pool.length ? (Math.max(0, tryCount - 1) % pool.length) : 0);
+      const receipt = isStarting
+        ? "正在下发独立抢卡指令，完成后自动开始轮询候选显卡…"
+        : (ls?.last_error || ls?.last_log || `正在按顺序请求候选显卡池（第 ${roundNum} 轮${Number(ls?.fail_streak || 0) ? ` · 连败 ${Number(ls.fail_streak)} 次` : ""}）`);
+      bodyMid = `
+        <div class="acq-telemetry">
+          <div class="acq-gpu-chips">
+            <span class="acq-gpu-lbl">${isPausedSlot ? "候选显卡：" : "正在轮询："}</span>
+            ${(pool.length ? pool : ["g4"]).map((g, gi) => {
+              const isTry = !isPausedSlot && gi === tryingIdx;
+              return `<span class="acq-gpu${isTry ? " is-trying" : ""}">${isTry ? "⟳ " : ""}${escapeHtml(gpuShort(g))}</span>`;
+            }).join("")}
+          </div>
+          <div class="acq-kv mono">
+            <span>第 ${roundNum} 轮 · 已尝试 ${tryCount} 次</span>
+            <span ${nextAt > 0 ? `data-mc-until="${nextAt}"` : ""}>下次尝试：${escapeHtml(retryLabel)}</span>
+          </div>
+          <div class="acq-receipt" title="${escapeHtml(receipt)}">回执：${escapeHtml(receipt)}</div>
+        </div>`;
+      logLine = receipt;
     }
-    const miniLog = `<div class="mini-log"><span>最近</span><span class="mono" title="${escapeHtml(logLine)}">${escapeHtml(logLine)}</span></div>`;
+    const miniLog = st === "acquiring" ? "" : `<div class="mini-log"><span>最近</span><span class="mono" title="${escapeHtml(logLine)}">${escapeHtml(logLine)}</span></div>`;
     const logBtn = ls?.session
       ? `<button type="button" class="btn btn-sm" data-fleet-gpu="${idx}">看日志</button>`
-      : `<button type="button" class="btn btn-sm" data-mc-log="acquire">看日志</button>`;
-    const dirtyBtn = (ls?.config_dirty && !standaloneOcc)
+      : `<button type="button" class="btn btn-sm" data-mc-log="acquire">${st === "acquiring" ? "看抢卡日志" : "看日志"}</button>`;
+    const dirtyBtn = (ls?.config_dirty && !standaloneOcc && !isStarting)
       ? `<button type="button" class="btn btn-sm btn-warn" data-fleet-restart="${idx}" ${isBusy ? "disabled" : ""} title="本台配置已改，仅重启此台生效，不影响其他机器">重启此台生效</button>`
       : "";
     let foot;
-    if (standaloneOcc) {
+    if (isStarting) {
+      foot = `<div class="mc-foot">${logBtn}<span class="spacer"></span><button type="button" class="btn btn-sm" disabled>提交抢卡中…</button></div>`;
+    } else if (standaloneOcc) {
       foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，更换或复用部署模型到 ${escapeHtml(ls.session)}">${MC_ICON.gear}换模型</button>${kaOn ? "" : `<button type="button" class="btn btn-sm btn-primary" data-fleet-start-ka="${idx}" ${isBusy ? "disabled" : ""}>开启保活</button>`}${logBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop-standalone="${idx}" ${isBusy ? "disabled" : ""} title="停止保活并释放云端实例 ${escapeHtml(ls.session)}">${MC_ICON.stop}释放此台</button></div>`;
     } else if (st === "online") {
       foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-mc-chat="${idx}">实测对话</button>${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他机器">${MC_ICON.stop}停止此台</button></div>`;
     } else if (st === "deploying") {
       foot = `<div class="mc-foot">${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他机器">${MC_ICON.stop}停止此台</button></div>`;
     } else {
-      foot = `<div class="mc-foot">${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm${isPausedSlot ? " btn-ok" : ""}" data-fleet-pause="${idx}" ${isBusy ? "disabled" : ""}>${isPausedSlot ? "恢复" : "暂停"}</button><button type="button" class="btn btn-sm" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅取消这一台机器的抢卡，不影响其他机器">取消抢卡</button></div>`;
+      foot = `<div class="mc-foot">${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm${isPausedSlot ? " btn-ok" : ""}" data-fleet-pause="${idx}" ${isBusy ? "disabled" : ""}>${isPausedSlot ? "恢复" : "暂停"}</button><button type="button" class="btn btn-sm btn-danger-outline" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅取消这一台机器的抢卡，不影响其他机器">取消抢卡</button></div>`;
     }
-    return `<article class="mc st-${key}${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfg}<div class="mc-body">${rail}${meta}${miniLog}</div>${foot}</article>`;
+    return `<article class="mc st-${key}${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfg}<div class="mc-body">${rail}${bodyMid}${miniLog}</div>${foot}</article>`;
+  }
+
+  // 旧单机调度锁定态：明确告知 PID 互斥并禁用申请按钮，杜绝亮绿灯「可开抢」诱骗点击报错
+  if (r.legacy_locked) {
+    const legacyBox = `
+      <div class="mc-legacy-box">
+        <strong>⚠ 当前不可直接追加申请：旧单机调度正在运行（PID: ${escapeHtml(String(r.legacy_pid || App.legacyPid || ""))}）</strong>
+        <span>请先在顶部停止旧单机调度，之后重新开抢会自动走独立槽位并支持随时并发追加多台机器。</span>
+      </div>`;
+    const foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">${MC_ICON.gear}配置</button><button type="button" class="btn btn-sm" data-open-acct-policy="${escapeHtml(r.account_id)}">账号策略</button><span class="spacer"></span><button type="button" class="btn btn-sm" disabled title="旧单机调度窗口正在运行，停止后再使用独立追加">申请已锁定</button></div>`;
+    return `<article class="mc st-pending${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfg}<div class="mc-body">${legacyBox}</div>${foot}</article>`;
   }
 
   // 可开抢 / 待处理：4 项就绪检查 + 就地修复按钮
@@ -12444,7 +13095,7 @@ function buildMachineCardHtml(r, m, idx, ctx) {
   }).join("");
   const checksHtml = `<div class="checks${collapsed ? " collapsed" : ""}"><button type="button" class="checks-head" data-mc-collapse="${sid}" aria-expanded="${!collapsed}">${sum}${MC_ICON.chev}</button>${rows}</div>`;
   const ready = r.status === "ready";
-  const foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">${MC_ICON.gear}配置</button><label class="ka" data-fleet-ka-wrap="${idx}"><input type="checkbox" data-fleet-ka="${idx}" ${m.keepaliveOnly ? "checked" : ""}> 仅保活</label><span class="spacer"></span>${ready
+  const foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">${MC_ICON.gear}配置</button><label class="ka" data-fleet-ka-wrap="${idx}"><input type="checkbox" data-fleet-ka="${idx}" ${m.keepaliveOnly ? "checked" : ""}> 仅保活</label><button type="button" class="btn btn-sm btn-ghost" data-open-acct-policy="${escapeHtml(r.account_id)}" title="调整该账号独立 CU 止损与定时开抢策略">账号策略</button><span class="spacer"></span>${ready
     ? `<button type="button" class="btn btn-sm btn-primary" data-fleet-start="${idx}" ${isBusy || !App.online ? "disabled" : ""} title="${ctx.list.length >= 2 ? "单独启动申请这 1 台机器，不影响其他机器" : "启动申请这台机器并自动部署上线"}">${MC_ICON.play}单独申请此台</button>`
     : `<span class="why">处理完 ${r.fails} 项后可申请</span>`}</div>`;
   return `<article class="mc st-${key}${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfg}<div class="mc-body">${checksHtml}</div>${foot}</article>`;
@@ -12485,7 +13136,8 @@ function renderMachineFleet() {
   renderFleetContextWarning(list);
   renderFleetAddHint(false);
 
-  const busyKey = [...App.busyButtons].filter(k => k.startsWith("fleet:")).sort().join(",");
+  const busyKey = [...App.busyButtons].filter(k => k.startsWith("fleet:")).sort().join(",")
+    + `|start:${[...(App.startingSlotIds && typeof App.startingSlotIds.keys === "function" ? App.startingSlotIds.keys() : (App.startingSlotIds || []))].sort().join(",")}|leg:${Number(App.legacyPid || 0)}`;
   const deferredSig = Object.keys(App.deferredOrphans || {}).sort().join(",") + `/${(App.rawOrphanItems || []).length}`;
   const acctPool = getAccountsPool();
   const acctsSig = acctPool.map(a => {
@@ -12663,6 +13315,12 @@ function renderMachineFleet() {
         App.busyButtons.delete(busyKey);
         renderMachineFleet();
       }
+    };
+  });
+  grid.querySelectorAll("[data-open-acct-policy]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      openStopSettingsTab(btn.dataset.openAcctPolicy || "");
     };
   });
   grid.querySelectorAll("[data-fleet-config]").forEach(btn => {
@@ -12914,14 +13572,115 @@ function updateEnvironmentStrip() {
     setSharedRes("envCardPublic", "", "sharedGatewayStatus", "● 待开机", "sharedGatewayVal", `待开机 · ${onlineN} 个模型在线`, "sharedGatewayScope", "按 model 字段分发到在线机器");
   }
 
-  // 4. 账号池标签行（点击定位到账号池中的该账号）
+  // 4. 显眼的「账号算力与策略总览卡」（大号余额 + 水位红线 + 独立止损/定时直达）
   const acctRow = document.getElementById("sharedAcctRow");
+  const totalPill = document.getElementById("acctQuotaTotalPill");
+  const pool = getAccountsPool();
+  const knownAccts = pool.filter(a => a && a.known && a.balance != null);
+  const totalCu = knownAccts.reduce((sum, a) => sum + Number(a.balance || 0), 0);
+  if (totalPill) {
+    if (!App.online) setTextIfChanged(totalPill, "待连接");
+    else if (knownAccts.length) setTextIfChanged(totalPill, `${pool.length} 账号 · 合计 ${formatRoundedCu(totalCu)} CU`);
+    else setTextIfChanged(totalPill, `${pool.length} 账号 · 余额同步中`);
+  }
   if (acctRow) {
     if (!App.online) {
-      setHtmlIfChanged(acctRow, '<span class="lbl">账号池</span><span class="sec-sub">等待本地服务上线后读取账号状态</span>');
+      setHtmlIfChanged(acctRow, '<div class="sec-sub" style="padding:6px 2px;">等待本地服务上线后读取各账号算力余额与独立策略</div>');
     } else {
-      const tags = computeAccountTags(fr);
-      setHtmlIfChanged(acctRow, `<span class="lbl">账号池 ${tags.length}</span>${tags.map(t => `<button type="button" class="acct-tag" data-acct-tag="${escapeHtml(t.id)}" title="打开账号池并定位「${escapeHtml(t.label)}」"><span class="fleet-acct-dot ${t.dotCls}"></span><span class="nm">${escapeHtml(t.label)}</span><span class="st ${t.tone}">${escapeHtml(t.status)}</span><span class="bind">→ ${escapeHtml(t.bind)}</span></button>`).join("")}<button type="button" class="btn btn-sm btn-ghost" data-acct-manage="1">管理账号池</button>`);
+      const perAcctCu = Array.isArray(App.cuGuard?.per_account) ? App.cuGuard.per_account : [];
+      const cuByAid = new Map(perAcctCu.map(it => [String(it.account_id || "default").toLowerCase(), it]));
+      const rows = Array.isArray(fr?.rows) ? fr.rows : [];
+      const pol = effectivePolicy();
+      const maxBalRef = Math.max(200, ...knownAccts.map(a => Number(a.balance || 0)));
+      const cardsHtml = pool.map(a => {
+        const aid = String(a.id || "default").toLowerCase();
+        const dotCls = getAccountColorClass(aid, pool);
+        const bound = rows.filter(r => r.account_id === aid);
+        const runRow = bound.find(r => r.status === "running");
+        const rd = getAccountReadiness(a);
+        const code = String(rd.blocker_code || "").toUpperCase();
+        const cuEntry = cuByAid.get(aid) || null;
+        const cuPol = resolveAccountCuPolicy(aid, pol);
+        const asPol = resolveAccountAutoStartPolicy(aid, pol);
+        const risk = computeAccountPolicyRisk(a, cuPol, cuEntry);
+        const balKnown = Boolean(a.known && a.balance != null);
+        const balNum = balKnown ? Number(a.balance) : 0;
+        const rateNum = (cuEntry && Number(cuEntry.rate) > 0) ? Number(cuEntry.rate) : (a.known && Number(a.rate) > 0 ? Number(a.rate) : 0);
+        const consNum = cuEntry && cuEntry.consumed_cu != null ? Number(cuEntry.consumed_cu) : 0;
+        const bindLabel = bound.length ? bound.map(r => `机器 #${r.slot_id}`).join("、") : "未绑定机器";
+        let statePill = '<span class="pill">空闲</span>';
+        let cardTone = "";
+        if (runRow) {
+          const isOn = runRow.runKind === "online";
+          statePill = `<span class="pill ${isOn ? "ok" : "accent"}">${isOn ? "● 在线" : "⟳ 抢卡/部署"} · ${escapeHtml(bindLabel)}</span>`;
+          cardTone = isOn ? "is-running" : "is-acquiring";
+        } else if (risk) {
+          statePill = `<span class="pill danger">⚠ 触及红线</span>`;
+          cardTone = "is-warn";
+        } else if (a.cloud_occupied || (Number(a.assignments) || 0) > 0) {
+          statePill = `<span class="pill">☁ 云端占用 · ${escapeHtml(bindLabel)}</span>`;
+        } else if (code === "NO_AUTH" || code === "AUTH_EXPIRED" || !(a.authorized || a.token_present || a.known)) {
+          statePill = `<span class="pill warn">${code === "AUTH_EXPIRED" ? "授权过期" : "待授权"}</span>`;
+        } else if (rd.status === "blocked") {
+          statePill = `<span class="pill warn">${escapeHtml(rd.blocker_title || "待准入")}</span>`;
+        } else if (rd.ready) {
+          statePill = `<span class="pill ok">✓ 就绪 · ${escapeHtml(bindLabel)}</span>`;
+        } else {
+          statePill = `<span class="pill">${rd.status === "checking" ? "检测中" : "同步中"}</span>`;
+        }
+        if (risk) cardTone = "is-warn";
+        const refCap = Math.max(maxBalRef, balNum, cuPol.minRemaining * 2, 100);
+        const pct = balKnown ? Math.min(100, Math.max(4, Math.round((balNum / refCap) * 100))) : 0;
+        const floorPct = (balKnown && cuPol.minRemaining > 0)
+          ? Math.min(96, Math.max(2, Math.round((cuPol.minRemaining / refCap) * 100)))
+          : 0;
+        const cuTagHtml = cuPol.enabled
+          ? `<span class="pill ${risk ? "danger" : "warn"}">${cuPol.minRemaining > 0 ? `保底 ${cuPol.minRemaining}` : ""}${cuPol.minRemaining > 0 && cuPol.maxConsumed > 0 ? " / " : ""}${cuPol.maxConsumed > 0 ? `限耗 ${cuPol.maxConsumed}` : ""} CU</span>`
+          : '<span class="pill">CU 止损关</span>';
+        const asTagHtml = asPol.enabled
+          ? `<span class="pill accent">定时 ${escapeHtml(asPol.timeStr)}</span>`
+          : '<span class="pill">定时关</span>';
+        const metaLeft = risk
+          ? `<span class="is-risk">⚠ ${escapeHtml(risk)}</span>`
+          : (balKnown && cuPol.minRemaining > 0
+            ? `<span>距保底余量 ${Math.max(0, balNum - cuPol.minRemaining).toFixed(1)} CU</span>`
+            : `<span>${balKnown ? "未设保底红线" : "等待余额同步"}</span>`);
+        return `
+          <div class="acct-quota-card ${cardTone}" data-acct-card="${escapeHtml(aid)}">
+            <div class="acct-q-top">
+              <div class="acct-q-id">
+                <span class="fleet-acct-dot ${dotCls}"></span>
+                <span class="acct-q-name" title="${escapeHtml(a.label || aid)}">${escapeHtml(a.label || aid)}</span>
+                ${a.email ? `<span class="acct-q-email mono" title="${escapeHtml(a.email)}">${escapeHtml(a.email)}</span>` : ""}
+              </div>
+              ${statePill}
+            </div>
+            <div class="acct-q-hero">
+              ${balKnown
+                ? `<div class="acct-q-balance ${risk ? "is-low" : ""}">${balNum.toFixed(1)}<small>CU</small></div>`
+                : `<div class="acct-q-balance is-unknown">${a.authorized ? "余额同步中…" : "尚未授权"}</div>`}
+              <div class="acct-q-metrics mono">
+                <span>速率 ${rateNum > 0 ? `${rateNum.toFixed(1)}/hr` : "待机"}</span>
+                <span>本轮耗 ${consNum.toFixed(1)}</span>
+              </div>
+            </div>
+            <div>
+              <div class="acct-q-bar">
+                <div class="acct-q-fill ${risk ? "is-low" : (runRow?.runKind === "online" ? "is-ok" : "")}" style="width:${pct}%;"></div>
+                ${floorPct > 0 ? `<div class="acct-q-floor-mark" style="left:${floorPct}%;" title="保底红线 ${cuPol.minRemaining} CU"></div>` : ""}
+              </div>
+              <div class="acct-q-bar-meta">${metaLeft}<span class="mono">${escapeHtml(cuPol.modeLabel)}</span></div>
+            </div>
+            <div class="acct-q-foot">
+              <div class="acct-q-tags">${cuTagHtml}${asTagHtml}</div>
+              <div class="acct-q-actions">
+                <button type="button" class="btn btn-sm" data-open-acct-policy="${escapeHtml(aid)}" title="独立设置「${escapeHtml(a.label || aid)}」的 CU 止损与每日定时">调整策略</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-acct-tag="${escapeHtml(aid)}" title="在账号池中查看或重登「${escapeHtml(a.label || aid)}」">详情</button>
+              </div>
+            </div>
+          </div>`;
+      }).join("");
+      setHtmlIfChanged(acctRow, cardsHtml || '<div class="sec-sub">尚未添加账号，请点右上角「管理账号池」完成授权。</div>');
     }
   }
 
@@ -12995,6 +13754,7 @@ function renderCockpit() {
     hasManagedMachine: hasManaged,
     circuitOpen: Boolean(App.acquireAlert?.circuit_open),
     stale: Boolean(App.staleState),
+    legacyPid: Number(App.legacyPid || 0),
     gatewayBase: String(App.endpoint?.base_url || "").replace(/^https?:\/\//, ""),
   };
   const cs = computeCommandState(fr, env);
@@ -13005,6 +13765,27 @@ function renderCockpit() {
     setClassIfChanged(pill, cs.pillCls);
     setHtmlIfChanged(pill, `<span class="pill-dot${cs.pulse ? " is-pulsing" : ""}"></span>${escapeHtml(cs.pillText)}`);
   }
+  const cmdTotalCuPill = document.getElementById("cmdTotalCuPill");
+  if (cmdTotalCuPill) {
+    const knownBalAccts = getAccountsPool().filter(a => a && a.known && a.balance != null);
+    if (App.online && knownBalAccts.length) {
+      const totBal = knownBalAccts.reduce((s, a) => s + Number(a.balance || 0), 0);
+      cmdTotalCuPill.style.display = "inline-flex";
+      setTextIfChanged(cmdTotalCuPill, `总可用 ${formatRoundedCu(totBal)} CU`);
+      cmdTotalCuPill.title = knownBalAccts.map(a => `${a.label || a.id}：${formatRoundedCu(a.balance)} CU`).join(" · ");
+    } else {
+      cmdTotalCuPill.style.display = "none";
+    }
+  }
+  const cmdLegacyPidPill = document.getElementById("cmdLegacyPidPill");
+  if (cmdLegacyPidPill) {
+    if (App.online && Number(App.legacyPid || 0) > 0) {
+      cmdLegacyPidPill.style.display = "inline-flex";
+      setTextIfChanged(cmdLegacyPidPill, `旧单机调度 PID ${App.legacyPid}`);
+    } else {
+      cmdLegacyPidPill.style.display = "none";
+    }
+  }
   setTextIfChanged(headline, cs.headline);
   setTextIfChanged(sub, cs.sub);
   if (hintEl) {
@@ -13012,7 +13793,7 @@ function renderCockpit() {
     hintEl.style.display = cs.hint ? "" : "none";
   }
 
-  // 主操作区：按视图模型显示/排序（DOM ID 保持不变，旧事件绑定继续生效）
+  // 主操作区：主按钮与停止按钮单行收口，次级动作统一收敛进「更多 ▾」菜单
   const ICONS = {
     play: '<svg class="icon" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>',
     wrench: '<svg class="icon" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/></svg>',
@@ -13029,24 +13810,32 @@ function renderCockpit() {
     }
     const b = cs.buttons[bi];
     el.style.display = "inline-flex";
-    el.style.order = String(bi);
-    setClassIfChanged(el, b.cls);
+    if (id !== "btnPauseMain") el.style.order = String(bi);
+    setClassIfChanged(el, id === "btnPauseMain" ? (b.cls.includes("btn-ok") ? "btn btn-ok" : "btn") : b.cls);
     const icon = id === "btnStopMain" ? ICONS.stop : (ICONS[b.icon] || "");
     setHtmlIfChanged(el, `${icon}${escapeHtml(b.label)}`);
     el.disabled = Boolean(b.disabled) || App.busyButtons.has(id);
     el.dataset.action = b.action || "";
   });
 
-  // 次级操作：运行中改配置保存、旧单机在线实例的免释放重部署/重启守护/实测、未纳管孤儿接管
+  // 折叠菜单项（暂停/重部署/重启守护/实测对话/灵动岛）与特殊情景行（脏保存/孤儿接管）
   const hasActiveOrphan = Boolean(
     App.hasOrphan && Array.isArray(App.orphanItems) && App.orphanItems.some(it => !isOrphanDeferred(it))
   );
-  const extra = {
-    btnSaveDraftOnly: Boolean(App.online && App.running && App.draftDirty && App.matchPreview?.valid),
-    btnSaveRestartNow: Boolean(App.online && App.running && App.draftDirty && App.matchPreview?.valid),
+  const moreMenuFlags = {
     btnRedeployMain: Boolean(cs.mode === "running" && hasManaged && (App.running || fr.counts.running === 0)),
     btnRestartSupMain: Boolean(cs.mode === "running" && hasManaged && (App.running || fr.counts.running === 0)),
     btnQuickTestChat: Boolean(cs.mode === "running" && hasManaged && (App.running || fr.counts.running === 0)),
+  };
+  Object.entries(moreMenuFlags).forEach(([id, show]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.style.display = show ? "inline-flex" : "none";
+    el.disabled = App.busyButtons.has(id);
+  });
+  const extra = {
+    btnSaveDraftOnly: Boolean(App.online && App.running && App.draftDirty && App.matchPreview?.valid),
+    btnSaveRestartNow: Boolean(App.online && App.running && App.draftDirty && App.matchPreview?.valid),
     btnAdoptOrphanMain: Boolean(App.online && hasActiveOrphan && !hasManaged && !App.running && !App.stopping),
     btnStopOrphanMain: Boolean(App.online && hasActiveOrphan && !hasManaged && !App.running && !App.stopping),
   };
@@ -13060,6 +13849,21 @@ function renderCockpit() {
   });
   const extraRow = document.getElementById("cmdExtraRow");
   if (extraRow) extraRow.style.display = anyExtra ? "flex" : "none";
+
+  const moreWrap = document.getElementById("cmdMoreWrap");
+  if (moreWrap) {
+    const anyMore = ["btnPauseMain", "btnRedeployMain", "btnRestartSupMain", "btnQuickTestChat", "btnOpenStatusOrb"]
+      .some(id => {
+        const el = document.getElementById(id);
+        return Boolean(el && el.style.display !== "none");
+      });
+    moreWrap.style.display = anyMore ? "inline-flex" : "none";
+    if (!anyMore) {
+      App.cmdMoreOpen = false;
+      document.getElementById("cmdMorePop")?.classList.remove("open");
+      document.getElementById("btnCmdMore")?.setAttribute("aria-expanded", "false");
+    }
+  }
 
   // 5 个计数格（点击高亮对应机器）
   const statDefs = [
@@ -13160,24 +13964,35 @@ function renderCockpit() {
     }
   }
   const asPill = document.getElementById("autoStartPill");
+  const acctPoolPolicy = getAccountsPool();
+  const effPol = effectivePolicy();
   if (asPill) {
-    const asEnabled = Boolean(App.policy.autoStartEnabled);
-    const asTime = `${String(App.policy.autoStartHour ?? "09").padStart(2, "0")}:${String(App.policy.autoStartMinute ?? "00").padStart(2, "0")}`;
+    const asPerAcct = acctPoolPolicy.map(a => ({ label: a.label || a.id, pol: resolveAccountAutoStartPolicy(a.id, effPol) }));
+    const asOnList = asPerAcct.filter(x => x.pol.enabled);
+    const hasCustomAs = asPerAcct.some(x => x.pol.mode !== "inherit");
+    const asEnabled = asOnList.length > 0;
+    const asTime = `${String(effPol.autoStartHour ?? "09").padStart(2, "0")}:${String(effPol.autoStartMinute ?? "00").padStart(2, "0")}`;
     setClassIfChanged(asPill, asEnabled ? "pill accent pill-btn" : "pill pill-btn");
-    setTextIfChanged(asPill, asEnabled ? `定时开抢：每日 ${asTime}` : "定时开抢：关");
+    const asLabel = (acctPoolPolicy.length > 1 || hasCustomAs)
+      ? (asEnabled ? `按账号定时：${asOnList.length}/${acctPoolPolicy.length} 开启` : "按账号定时：关")
+      : (asEnabled ? `定时开抢：每日 ${asOnList[0].pol.timeStr || asTime}` : "定时开抢：关");
+    setTextIfChanged(asPill, asLabel);
     asPill.title = asEnabled
-      ? (App.autoStart?.last_msg ? `${App.autoStart.last_msg}（点击修改或关闭定时开抢）` : `每日 ${asTime} 自动开抢就绪机器（点击可随时关闭或改时间）`)
-      : "当前未开启定时自动开抢，点击可开启并设定每日启动时间";
+      ? `${asOnList.map(x => `${x.label} ${x.pol.timeStr}`).join(" · ")}${App.autoStart?.last_msg ? `（${App.autoStart.last_msg}）` : ""}（点击管理各账号定时）`
+      : "当前未开启定时自动开抢，点击可按账号分别开启并设定每日启动时间";
   }
   const cuPill = document.getElementById("cmdCuGuardPill");
   if (cuPill) {
-    const maxCu = Number(App.policy.maxConsumedCu || 0);
-    const minCu = Number(App.policy.minRemainingCu || 0);
-    const cuOn = maxCu > 0 || minCu > 0;
-    setTextIfChanged(cuPill, cuOn ? "按账号 CU 止损" : "CU 止损：关");
+    const cuPerAcct = acctPoolPolicy.map(a => ({ label: a.label || a.id, pol: resolveAccountCuPolicy(a.id, effPol) }));
+    const cuOnList = cuPerAcct.filter(x => x.pol.enabled);
+    const cuOn = cuOnList.length > 0;
+    setClassIfChanged(cuPill, cuOn ? "pill warn pill-btn" : "pill pill-btn");
+    setTextIfChanged(cuPill, cuOn
+      ? (acctPoolPolicy.length > 1 ? `按账号 CU 止损：${cuOnList.length}/${acctPoolPolicy.length} 护航` : "按账号 CU 止损")
+      : "CU 止损：关");
     cuPill.title = cuOn
-      ? `已开启按账号 CU 止损${maxCu > 0 ? ` · 本轮最多消耗 ${maxCu} CU` : ""}${minCu > 0 ? ` · 余额保底 ${minCu} CU` : ""}（点击调整）`
-      : "未设置 CU 止损，点击设置本轮消耗上限或余额保底线";
+      ? `${cuOnList.map(x => `${x.label}(${x.pol.minRemaining > 0 ? `保底${x.pol.minRemaining}` : ""}${x.pol.minRemaining > 0 && x.pol.maxConsumed > 0 ? "/" : ""}${x.pol.maxConsumed > 0 ? `限耗${x.pol.maxConsumed}` : ""} CU)`).join(" · ")}（点击调整）`
+      : "未设置 CU 止损，点击可按账号分别设置本轮消耗上限或余额保底线";
   }
 
   renderMachineFleet();
@@ -14426,6 +15241,8 @@ async function syncStatus() {
     App.usage = s.usage || null;
     App.roundUsage = s.round_usage || null;
     App.cuGuard = s.cu_guard || null;
+    App.legacyPid = Number(s.legacy_pid || 0);
+    pruneStartingSlotIds(s.cluster?.slots, Date.now());
     if (document.getElementById("settingsModal")?.classList.contains("open")) {
       updateSettingsLiveCuStrip();
       updateSettingsCuPreview();
@@ -14687,14 +15504,294 @@ function initTimeSelectors() {
   }
 }
 
+function ensureAccountPolicyDraft(acctId) {
+  const aid = String(acctId || "default").trim().toLowerCase() || "default";
+  if (!App.acctPoliciesDraft || typeof App.acctPoliciesDraft !== "object") App.acctPoliciesDraft = {};
+  if (!App.acctPoliciesDraft[aid] || typeof App.acctPoliciesDraft[aid] !== "object") {
+    const src = (App.policy?.accountPolicies && App.policy.accountPolicies[aid]) || {};
+    App.acctPoliciesDraft[aid] = {
+      cuMode: String(src.cuMode || "inherit").toLowerCase(),
+      maxConsumedCu: Number(src.maxConsumedCu || 0),
+      minRemainingCu: Number(src.minRemainingCu || 0),
+      autoStartMode: String(src.autoStartMode || "inherit").toLowerCase(),
+      autoStartHour: String(src.autoStartHour ?? App.policy?.autoStartHour ?? "09").padStart(2, "0"),
+      autoStartMinute: String(src.autoStartMinute ?? App.policy?.autoStartMinute ?? "00").padStart(2, "0"),
+    };
+  }
+  return App.acctPoliciesDraft[aid];
+}
+
+function getSettingsDraftPolicyView() {
+  const maxInp = document.getElementById("cfgMaxConsumedCu");
+  const minInp = document.getElementById("cfgMinRemainingCu");
+  const asEnEl = document.getElementById("cfgAutoStartEnabled");
+  const asHEl = document.getElementById("cfgAutoStartHour");
+  const asMEl = document.getElementById("cfgAutoStartMinute");
+  return {
+    ...(App.policy || {}),
+    maxConsumedCu: Math.max(0, Number(maxInp?.value ?? App.policy?.maxConsumedCu ?? 0) || 0),
+    minRemainingCu: Math.max(0, Number(minInp?.value ?? App.policy?.minRemainingCu ?? 0) || 0),
+    autoStartEnabled: asEnEl ? Boolean(asEnEl.checked) : Boolean(App.policy?.autoStartEnabled),
+    autoStartHour: String(asHEl?.value ?? App.policy?.autoStartHour ?? "09").padStart(2, "0"),
+    autoStartMinute: String(asMEl?.value ?? App.policy?.autoStartMinute ?? "00").padStart(2, "0"),
+    accountPolicies: App.acctPoliciesDraft || {},
+  };
+}
+
+function refreshSettingsPerAccountRiskBanners() {
+  const wrap = document.getElementById("settingsCuAccountsWrap");
+  if (!wrap) return;
+  const draftPol = getSettingsDraftPolicyView();
+  const pool = getAccountsPool();
+  const perAcctCu = Array.isArray(App.cuGuard?.per_account) ? App.cuGuard.per_account : [];
+  const cuByAid = new Map(perAcctCu.map(it => [String(it.account_id || "default").toLowerCase(), it]));
+  pool.forEach(a => {
+    const aid = String(a.id || "default").toLowerCase();
+    const card = wrap.querySelector(`[data-acct-pol-card="${CSS.escape ? CSS.escape(aid) : aid}"]`);
+    if (!card) return;
+    const cuEntry = cuByAid.get(aid) || null;
+    const cuPol = resolveAccountCuPolicy(aid, draftPol);
+    const asPol = resolveAccountAutoStartPolicy(aid, draftPol);
+    const risk = computeAccountPolicyRisk(a, cuPol, cuEntry);
+    const dDraft = ensureAccountPolicyDraft(aid);
+    if (dDraft.cuMode !== "custom") {
+      const maxInp = card.querySelector("[data-pol-cu-max]");
+      const minInp = card.querySelector("[data-pol-cu-min]");
+      if (maxInp && maxInp.disabled) maxInp.value = String(cuPol.maxConsumed);
+      if (minInp && minInp.disabled) minInp.value = String(cuPol.minRemaining);
+    }
+    if (dDraft.autoStartMode !== "custom") {
+      const hSel = card.querySelector("[data-pol-as-h]");
+      const mSel = card.querySelector("[data-pol-as-m]");
+      if (hSel && hSel.disabled) hSel.value = asPol.hour;
+      if (mSel && mSel.disabled) {
+        if (![...mSel.options].some(o => o.value === asPol.minute)) {
+          const opt = document.createElement("option");
+          opt.value = asPol.minute;
+          opt.textContent = `${asPol.minute} 分`;
+          mSel.appendChild(opt);
+        }
+        mSel.value = asPol.minute;
+      }
+    }
+    const balKnown = Boolean(a.known && a.balance != null);
+    const balNum = balKnown ? Number(a.balance) : 0;
+    const consNum = cuEntry && cuEntry.consumed_cu != null ? Number(cuEntry.consumed_cu) : 0;
+    const balBadge = card.querySelector("[data-pol-bal-badge]");
+    if (balBadge) {
+      balBadge.textContent = balKnown
+        ? `余额 ${balNum.toFixed(1)} CU · 已耗 ${consNum.toFixed(1)}`
+        : (a.authorized ? "余额同步中" : "尚未授权");
+    }
+    card.classList.toggle("is-risk", Boolean(risk));
+    const cuBanner = card.querySelector("[data-pol-cu-banner]");
+    if (cuBanner) {
+      if (risk) {
+        cuBanner.className = "pol-warn";
+        cuBanner.textContent = `⚠ ${risk}（保存后仅拦截/停止「${a.label || aid}」，不影响其他账号）`;
+      } else if (cuPol.enabled) {
+        const remTxt = (balKnown && cuPol.minRemaining > 0) ? ` · 距保底余量 ${Math.max(0, balNum - cuPol.minRemaining).toFixed(1)} CU` : "";
+        cuBanner.className = "pol-ok";
+        cuBanner.textContent = `✓ ${cuPol.modeLabel}生效中（${cuPol.minRemaining > 0 ? `保底 ${cuPol.minRemaining} CU` : "不限保底"} / ${cuPol.maxConsumed > 0 ? `限耗 ${cuPol.maxConsumed} CU` : "不限消耗"}${remTxt}）`;
+      } else {
+        cuBanner.className = "pol-muted";
+        cuBanner.textContent = "已关闭该账号 CU 止损保护（仅按时间或手动停止）。";
+      }
+    }
+    const asBanner = card.querySelector("[data-pol-as-banner]");
+    if (asBanner) {
+      if (asPol.enabled) {
+        asBanner.textContent = `每日 ${asPol.timeStr} 独立检查并启动「${a.label || aid}」绑定槽位（独立当日防重标记）。`;
+      } else {
+        asBanner.textContent = `已关闭「${a.label || aid}」定时开抢，不影响其他账号按各自计划运行。`;
+      }
+    }
+  });
+}
+
+function renderSettingsPerAccountPolicies() {
+  const wrap = document.getElementById("settingsCuAccountsWrap");
+  if (!wrap) return;
+  const pool = getAccountsPool();
+  if (!pool.length) {
+    wrap.style.display = "none";
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.style.display = "block";
+  const draftPol = getSettingsDraftPolicyView();
+  const perAcctCu = Array.isArray(App.cuGuard?.per_account) ? App.cuGuard.per_account : [];
+  const cuByAid = new Map(perAcctCu.map(it => [String(it.account_id || "default").toLowerCase(), it]));
+  const hours = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0"));
+  const mins = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, "0"));
+  const cardsHtml = pool.map(a => {
+    const aid = String(a.id || "default").toLowerCase();
+    const d = ensureAccountPolicyDraft(aid);
+    const cuPol = resolveAccountCuPolicy(aid, draftPol);
+    const asPol = resolveAccountAutoStartPolicy(aid, draftPol);
+    const cuEntry = cuByAid.get(aid) || null;
+    const risk = computeAccountPolicyRisk(a, cuPol, cuEntry);
+    const dotCls = getAccountColorClass(aid, pool);
+    const isFocus = Boolean(App.focusPolicyAccountId && App.focusPolicyAccountId === aid);
+    const isCuCustom = d.cuMode === "custom";
+    const isAsCustom = d.autoStartMode === "custom";
+    const boundSlots = (Array.isArray(App.draftMachines) ? App.draftMachines : [])
+      .map((m, idx) => ({ m, sid: getMachineSlotId(m, idx) }))
+      .filter(x => (String(x.m?.accountId || "default").trim().toLowerCase() || "default") === aid);
+    const slotTag = boundSlots.length
+      ? `<span class="pill accent">${escapeHtml(boundSlots.map(x => `机器 #${x.sid}`).join(" / "))}</span>`
+      : '<span class="pill">未绑机器</span>';
+    const minOpts = mins.includes(d.autoStartMinute) ? mins : [...mins, d.autoStartMinute].sort();
+    return `
+      <div class="acct-pol-card${isFocus ? " is-focus" : ""}${risk ? " is-risk" : ""}" data-acct-pol-card="${escapeHtml(aid)}">
+        <div class="acct-pol-head">
+          <div class="acct-pol-id">
+            <span class="fleet-acct-dot ${dotCls}"></span>
+            <strong style="font-size:13px;">${escapeHtml(a.label || aid)}</strong>
+            ${a.email ? `<span class="mono" style="font-size:11px;color:var(--dim);">${escapeHtml(a.email)}</span>` : ""}
+            ${slotTag}
+          </div>
+          <span class="acct-pol-bal-badge" data-pol-bal-badge="1">${a.known && a.balance != null ? `余额 ${Number(a.balance).toFixed(1)} CU` : "余额同步中"}</span>
+        </div>
+        <div class="acct-pol-grid">
+          <div class="pol-subbox">
+            <div class="pol-subbox-head">
+              <span>CU 止损保护</span>
+              <select data-pol-cu-mode="${escapeHtml(aid)}" aria-label="${escapeHtml(a.label || aid)} CU 止损模式">
+                <option value="inherit"${d.cuMode === "inherit" ? " selected" : ""}>跟随全局默认</option>
+                <option value="custom"${d.cuMode === "custom" ? " selected" : ""}>独立设置</option>
+                <option value="off"${d.cuMode === "off" ? " selected" : ""}>关闭止损</option>
+              </select>
+            </div>
+            <div class="pol-inputs">
+              <div class="pol-field">
+                <label>本轮限耗上限 (CU)</label>
+                <input type="number" min="0" max="10000" step="0.5" data-pol-cu-max="${escapeHtml(aid)}" value="${isCuCustom ? Number(d.maxConsumedCu || 0) : cuPol.maxConsumed}"${isCuCustom ? "" : " disabled"}>
+              </div>
+              <div class="pol-field">
+                <label>最低剩余保底 (CU)</label>
+                <input type="number" min="0" max="10000" step="0.5" data-pol-cu-min="${escapeHtml(aid)}" value="${isCuCustom ? Number(d.minRemainingCu || 0) : cuPol.minRemaining}"${isCuCustom ? "" : " disabled"}>
+              </div>
+            </div>
+            <div class="pol-muted" data-pol-cu-banner="1"></div>
+          </div>
+          <div class="pol-subbox">
+            <div class="pol-subbox-head">
+              <span>每日定时自动开抢</span>
+              <select data-pol-as-mode="${escapeHtml(aid)}" aria-label="${escapeHtml(a.label || aid)} 定时开抢模式">
+                <option value="inherit"${d.autoStartMode === "inherit" ? " selected" : ""}>跟随全局默认</option>
+                <option value="custom"${d.autoStartMode === "custom" ? " selected" : ""}>独立定时</option>
+                <option value="off"${d.autoStartMode === "off" ? " selected" : ""}>单独关闭</option>
+              </select>
+            </div>
+            <div class="pol-inputs">
+              <div class="pol-field">
+                <label>开机小时</label>
+                <select data-pol-as-h="${escapeHtml(aid)}"${isAsCustom ? "" : " disabled"}>
+                  ${hours.map(h => `<option value="${h}"${h === (isAsCustom ? d.autoStartHour : asPol.hour) ? " selected" : ""}>${h} 时</option>`).join("")}
+                </select>
+              </div>
+              <div class="pol-field">
+                <label>开机分钟</label>
+                <select data-pol-as-m="${escapeHtml(aid)}"${isAsCustom ? "" : " disabled"}>
+                  ${minOpts.map(m => `<option value="${m}"${m === (isAsCustom ? d.autoStartMinute : asPol.minute) ? " selected" : ""}>${m} 分</option>`).join("")}
+                </select>
+              </div>
+            </div>
+            <div class="pol-muted" data-pol-as-banner="1"></div>
+          </div>
+        </div>
+      </div>`;
+  }).join("");
+  wrap.innerHTML = `
+    <div class="settings-group-card is-cu" style="margin-bottom:0;">
+      <div class="settings-group-head" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <div class="settings-group-head-row">
+          <div class="settings-group-title"><span>按账号独立策略（CU 止损 + 每日定时开抢）</span></div>
+          <span class="pill accent">${pool.length} 个账号</span>
+        </div>
+        <div class="settings-group-sub">大号与小号可分别设置保底线、本轮限耗与定时开抢时间；选择「跟随全局默认」时继承下方全局基准。</div>
+      </div>
+      <div class="acct-pol-list">${cardsHtml}</div>
+    </div>`;
+
+  wrap.querySelectorAll("[data-pol-cu-mode]").forEach(sel => {
+    sel.onchange = () => {
+      const aid = sel.dataset.polCuMode;
+      const d = ensureAccountPolicyDraft(aid);
+      const prevMode = d.cuMode;
+      d.cuMode = sel.value;
+      if (d.cuMode === "custom" && prevMode !== "custom" && d.maxConsumedCu === 0 && d.minRemainingCu === 0) {
+        const gMax = Math.max(0, Number(document.getElementById("cfgMaxConsumedCu")?.value) || 0);
+        const gMin = Math.max(0, Number(document.getElementById("cfgMinRemainingCu")?.value) || 0);
+        d.maxConsumedCu = gMax;
+        d.minRemainingCu = gMin;
+      }
+      renderSettingsPerAccountPolicies();
+      updateSettingsCuPreview();
+      if (typeof syncSettingsModalDirty === "function") syncSettingsModalDirty();
+    };
+  });
+  wrap.querySelectorAll("[data-pol-cu-max]").forEach(inp => {
+    inp.oninput = () => {
+      const d = ensureAccountPolicyDraft(inp.dataset.polCuMax);
+      d.maxConsumedCu = Math.max(0, Math.min(10000, Number(inp.value) || 0));
+      refreshSettingsPerAccountRiskBanners();
+      updateSettingsCuPreview();
+      if (typeof syncSettingsModalDirty === "function") syncSettingsModalDirty();
+    };
+  });
+  wrap.querySelectorAll("[data-pol-cu-min]").forEach(inp => {
+    inp.oninput = () => {
+      const d = ensureAccountPolicyDraft(inp.dataset.polCuMin);
+      d.minRemainingCu = Math.max(0, Math.min(10000, Number(inp.value) || 0));
+      refreshSettingsPerAccountRiskBanners();
+      updateSettingsCuPreview();
+      if (typeof syncSettingsModalDirty === "function") syncSettingsModalDirty();
+    };
+  });
+  wrap.querySelectorAll("[data-pol-as-mode]").forEach(sel => {
+    sel.onchange = () => {
+      const d = ensureAccountPolicyDraft(sel.dataset.polAsMode);
+      d.autoStartMode = sel.value;
+      renderSettingsPerAccountPolicies();
+      if (typeof syncSettingsModalDirty === "function") syncSettingsModalDirty();
+    };
+  });
+  wrap.querySelectorAll("[data-pol-as-h]").forEach(sel => {
+    sel.onchange = () => {
+      const d = ensureAccountPolicyDraft(sel.dataset.polAsH);
+      d.autoStartHour = String(sel.value || "09").padStart(2, "0");
+      refreshSettingsPerAccountRiskBanners();
+      if (typeof syncSettingsModalDirty === "function") syncSettingsModalDirty();
+    };
+  });
+  wrap.querySelectorAll("[data-pol-as-m]").forEach(sel => {
+    sel.onchange = () => {
+      const d = ensureAccountPolicyDraft(sel.dataset.polAsM);
+      d.autoStartMinute = String(sel.value || "00").padStart(2, "0");
+      refreshSettingsPerAccountRiskBanners();
+      if (typeof syncSettingsModalDirty === "function") syncSettingsModalDirty();
+    };
+  });
+  refreshSettingsPerAccountRiskBanners();
+}
+
 function updateSettingsLiveCuStrip() {
   const balEl = document.getElementById("settingsCuBalanceVal");
   const rateEl = document.getElementById("settingsCuRateVal");
   const consEl = document.getElementById("settingsCuConsumedVal");
+  const pool = getAccountsPool();
+  const knownAccts = pool.filter(a => a && a.known && a.balance != null);
   if (balEl) {
-    balEl.textContent = App.usage?.known && App.usage.balance != null
-      ? `${Number(App.usage.balance).toFixed(2)} CU`
-      : "待同步";
+    if (knownAccts.length > 1) {
+      const tot = knownAccts.reduce((s, a) => s + Number(a.balance || 0), 0);
+      balEl.textContent = `${tot.toFixed(1)} CU（${knownAccts.length}号）`;
+    } else if (App.usage?.known && App.usage.balance != null) {
+      balEl.textContent = `${Number(App.usage.balance).toFixed(2)} CU`;
+    } else {
+      balEl.textContent = "待同步";
+    }
   }
   if (rateEl) {
     rateEl.textContent = App.usage?.known && Number(App.usage.rate) > 0
@@ -14708,34 +15805,7 @@ function updateSettingsLiveCuStrip() {
       : (App.cuGuard?.current_consumed != null ? Number(App.cuGuard.current_consumed) : 0);
     consEl.textContent = `${cuVal.toFixed(2)} CU`;
   }
-  const cuAcctsWrap = document.getElementById("settingsCuAccountsWrap");
-  if (cuAcctsWrap) {
-    const perAcct = Array.isArray(App.cuGuard?.per_account) ? App.cuGuard.per_account : [];
-    if (perAcct.length > 1) {
-      cuAcctsWrap.style.display = "block";
-      const rows = perAcct.map(it => {
-        const balStr = it.known && it.balance != null ? `${formatRoundedCu(it.balance)} CU` : (it.authorized ? "同步中" : "未登录");
-        const rateStr = it.known && Number(it.rate) > 0 ? `${Number(it.rate).toFixed(2)}/hr` : "--";
-        const consStr = it.consumed_cu != null ? `${Number(it.consumed_cu).toFixed(2)} CU` : "--";
-        const runTag = (it.running_slot_ids || []).length
-          ? `<span class="pill ok">运行中 #${escapeHtml(it.running_slot_ids.join("/#"))}</span>`
-          : (it.assignments > 0 ? `<span class="pill warn">云端 ${it.assignments} 台</span>` : '<span class="pill">空闲</span>');
-        return `<tr><td><strong>${escapeHtml(it.label)}</strong></td><td class="mono">${escapeHtml(balStr)}</td><td class="mono">${escapeHtml(rateStr)} · ${escapeHtml(consStr)}</td><td>${runTag}</td></tr>`;
-      }).join("");
-      const mcards = perAcct.map(it => {
-        const balStr = it.known && it.balance != null ? `${formatRoundedCu(it.balance)} CU` : (it.authorized ? "同步中" : "未登录");
-        const rateStr = it.known && Number(it.rate) > 0 ? `${Number(it.rate).toFixed(2)}/hr` : "--";
-        const consStr = it.consumed_cu != null ? `${Number(it.consumed_cu).toFixed(2)} CU` : "--";
-        const runTag = (it.running_slot_ids || []).length
-          ? `<span class="pill ok">运行中 #${escapeHtml(it.running_slot_ids.join("/#"))}</span>`
-          : (it.assignments > 0 ? `<span class="pill warn">云端 ${it.assignments} 台</span>` : '<span class="pill">空闲</span>');
-        return `<div class="cu-acct-mcard"><div class="cu-acct-mcard-top"><strong>${escapeHtml(it.label)}</strong>${runTag}</div><div class="cu-acct-mcard-meta mono"><span>余额 ${escapeHtml(balStr)}</span><span>速率 ${escapeHtml(rateStr)}</span><span>已耗 ${escapeHtml(consStr)}</span></div></div>`;
-      }).join("");
-      cuAcctsWrap.innerHTML = `<div class="proto-mini-table-wrap"><table class="proto-mini-table" style="min-width:320px;"><thead><tr><th>账号（独立止损）</th><th>当前余额</th><th>速率 · 本轮已耗</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div><div class="cu-acct-mobile-cards">${mcards}</div>`;
-    } else {
-      cuAcctsWrap.style.display = "none";
-    }
-  }
+  refreshSettingsPerAccountRiskBanners();
 }
 
 function updateSettingsCuPreview() {
@@ -14753,18 +15823,37 @@ function updateSettingsCuPreview() {
     btn.classList.toggle("active", Math.abs(Number(btn.dataset.val) - minV) < 0.001);
   });
 
+  // 逐账号按各自生效策略实时核验（避免主号余额高时漏报副号超保底红线）
+  refreshSettingsPerAccountRiskBanners();
+  const draftPol = getSettingsDraftPolicyView();
+  const pool = getAccountsPool();
+  const perAcctCu = Array.isArray(App.cuGuard?.per_account) ? App.cuGuard.per_account : [];
+  const cuByAid = new Map(perAcctCu.map(it => [String(it.account_id || "default").toLowerCase(), it]));
+  const breached = [];
+  pool.forEach(a => {
+    const aid = String(a.id || "default").toLowerCase();
+    const cuPol = resolveAccountCuPolicy(aid, draftPol);
+    const risk = computeAccountPolicyRisk(a, cuPol, cuByAid.get(aid) || null);
+    if (risk) breached.push(`${a.label || aid}（${risk}）`);
+  });
+  if (breached.length) {
+    box.className = "cu-preview-box is-danger";
+    box.textContent = `⚠ 注意：以下账号已触及止损线：${breached.join("；")}。保存后将仅精准拦截/停止对应账号显卡！`;
+    return;
+  }
+
   const rate = App.usage?.known && Number(App.usage.rate) > 0 ? Number(App.usage.rate) : 0;
   const curBal = App.usage?.known && App.usage.balance != null ? Number(App.usage.balance) : null;
   const ru = App.roundUsage;
   const curConsumed = (ru && ru.available && ru.consumed_cu != null)
     ? Number(ru.consumed_cu)
     : (App.cuGuard?.current_consumed != null ? Number(App.cuGuard.current_consumed) : 0);
-  if (minV > 0 && curBal !== null && curBal <= minV) {
+  if (minV > 0 && curBal !== null && curBal <= minV && !pool.length) {
     box.className = "cu-preview-box is-danger";
     box.textContent = `⚠ 注意：当前账号余额（${curBal.toFixed(2)} CU）已低于或等于设定的保底线（${minV.toFixed(2)} CU），保存后运行中的受控显卡将被立即自动停止释放！`;
     return;
   }
-  if (maxV > 0 && (App.running || App.hasMachine) && curConsumed >= maxV) {
+  if (maxV > 0 && (App.running || App.hasMachine) && curConsumed >= maxV && !pool.length) {
     box.className = "cu-preview-box is-danger";
     box.textContent = `⚠ 注意：本轮已消耗（${curConsumed.toFixed(2)} CU）已达到或超过设定的上限（${maxV.toFixed(2)} CU），保存后运行中的受控显卡将被立即自动停止释放！`;
     return;
@@ -14775,15 +15864,14 @@ function updateSettingsCuPreview() {
     parts.push(`本轮累计消耗达 ${maxV.toFixed(1)} CU${hrHint}`);
   }
   if (minV > 0) {
-    const availHint = (curBal !== null && curBal > minV) ? `（当前还可消耗约 ${(curBal - minV).toFixed(1)} CU）` : "";
-    parts.push(`账号余额降至 ≤ ${minV.toFixed(1)} CU${availHint}`);
+    parts.push(`账号余额降至 ≤ ${minV.toFixed(1)} CU`);
   }
   if (!parts.length) {
     box.className = "cu-preview-box is-off";
-    box.textContent = "当前未设置 CU 止损上限（仅按下方时间策略或手动停止）。";
+    box.textContent = "全局默认未设 CU 止损上限（上方独立设置过止损的账号仍按其自身规则护航）。";
   } else {
     box.className = "cu-preview-box";
-    box.textContent = `生效规则：当${parts.join("，或")}时，后台将自动停止并释放显卡。`;
+    box.textContent = `全局默认基准：当继承全局的账号${parts.join("，或")}时，后台将仅精准停止对应账号显卡。`;
   }
 }
 
@@ -14862,6 +15950,21 @@ function fillSettingsModal() {
     }
     updIvSel.value = ivStr;
   }
+  App.acctPoliciesDraft = {};
+  const rawPols = p.accountPolicies && typeof p.accountPolicies === "object" ? p.accountPolicies : {};
+  Object.entries(rawPols).forEach(([aid, pol]) => {
+    if (!pol || typeof pol !== "object") return;
+    const key = String(aid || "default").trim().toLowerCase() || "default";
+    App.acctPoliciesDraft[key] = {
+      cuMode: String(pol.cuMode || "inherit").toLowerCase(),
+      maxConsumedCu: Number(pol.maxConsumedCu || 0),
+      minRemainingCu: Number(pol.minRemainingCu || 0),
+      autoStartMode: String(pol.autoStartMode || "inherit").toLowerCase(),
+      autoStartHour: String(pol.autoStartHour ?? p.autoStartHour ?? "09").padStart(2, "0"),
+      autoStartMinute: String(pol.autoStartMinute ?? p.autoStartMinute ?? "00").padStart(2, "0"),
+    };
+  });
+  renderSettingsPerAccountPolicies();
   updateSettingsLiveCuStrip();
   updateSettingsCuPreview();
   toggleStopFields();
@@ -14886,6 +15989,27 @@ function collectSettingsModal() {
   const maxCuRaw = Math.max(0, Math.min(10000, Number(document.getElementById("cfgMaxConsumedCu").value) || 0));
   const minCuRaw = Math.max(0, Math.min(10000, Number(document.getElementById("cfgMinRemainingCu").value) || 0));
   const autoUpdEl = document.getElementById("cfgSettingsAutoUpdate");
+  const cleanAcctPolicies = {};
+  Object.entries(App.acctPoliciesDraft || {}).forEach(([aid, pol]) => {
+    if (!pol || typeof pol !== "object") return;
+    const key = String(aid || "").trim().toLowerCase();
+    if (!key) return;
+    const cuMode = ["inherit", "custom", "off"].includes(String(pol.cuMode || "inherit").toLowerCase())
+      ? String(pol.cuMode || "inherit").toLowerCase()
+      : "inherit";
+    const asMode = ["inherit", "custom", "off"].includes(String(pol.autoStartMode || "inherit").toLowerCase())
+      ? String(pol.autoStartMode || "inherit").toLowerCase()
+      : "inherit";
+    if (cuMode === "inherit" && asMode === "inherit") return;
+    cleanAcctPolicies[key] = {
+      cuMode,
+      maxConsumedCu: Math.round(Math.max(0, Math.min(10000, Number(pol.maxConsumedCu) || 0)) * 100) / 100,
+      minRemainingCu: Math.round(Math.max(0, Math.min(10000, Number(pol.minRemainingCu) || 0)) * 100) / 100,
+      autoStartMode: asMode,
+      autoStartHour: String(pol.autoStartHour ?? "09").padStart(2, "0"),
+      autoStartMinute: String(pol.autoStartMinute ?? "00").padStart(2, "0"),
+    };
+  });
   return {
     gpuPool: App.draftPool.length ? App.draftPool : getPoolOf(App.policy),
     targetMachines: App.draftTargetMachines || Number(App.policy.targetMachines || 1),
@@ -14901,6 +16025,7 @@ function collectSettingsModal() {
     stopDuration: Number(document.getElementById("cfgStopDuration").value) || 120,
     maxConsumedCu: Math.round(maxCuRaw * 100) / 100,
     minRemainingCu: Math.round(minCuRaw * 100) / 100,
+    accountPolicies: cleanAcctPolicies,
     retryWait: Number(document.getElementById("cfgRetry").value) || 90,
     maxRetryWait: Number(document.getElementById("cfgMaxRetry").value) || 600,
     circuitBreaker: Number.isNaN(cbVal) ? 20 : cbVal,
@@ -16410,6 +17535,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("settingsDirtyDot")?.classList.toggle("show", Boolean(App.configDirty || App.settingsModalDirty));
     if (!App.settingsModalDirty) document.getElementById("settingsDirtyConfirmBar")?.classList.remove("show");
   };
+  window.syncSettingsModalDirty = checkSettingsDirty;
   settingsModalEl?.addEventListener("input", checkSettingsDirty);
   settingsModalEl?.addEventListener("change", checkSettingsDirty);
   document.getElementById("btnSettingsKeepEditing")?.addEventListener("click", () => {
@@ -16578,8 +17704,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!btn || btn.disabled) return;
     flashMachinesByState(btn.dataset.filter || "");
   });
-  // 共享资源区账号池标签行：点击定位账号池对应账号或打开账号池管理
+  // 账号算力总览卡点击委托：直达该账号策略 / 定位账号池详情
   document.getElementById("sharedAcctRow")?.addEventListener("click", ev => {
+    const polBtn = ev.target.closest("[data-open-acct-policy]");
+    if (polBtn) {
+      openStopSettingsTab(polBtn.dataset.openAcctPolicy || "");
+      return;
+    }
     const tag = ev.target.closest("[data-acct-tag]");
     if (tag) {
       jumpToAccountPrereq(tag.dataset.acctTag || "default", "fix");
@@ -16589,6 +17720,25 @@ document.addEventListener("DOMContentLoaded", () => {
       openSetupModal("setupPaneColab");
     }
   });
+  // 集群指挥条「更多 ▾」菜单展开与外点关闭
+  const closeCmdMoreMenu = () => {
+    App.cmdMoreOpen = false;
+    document.getElementById("cmdMorePop")?.classList.remove("open");
+    document.getElementById("btnCmdMore")?.setAttribute("aria-expanded", "false");
+  };
+  document.getElementById("btnCmdMore")?.addEventListener("click", ev => {
+    ev.stopPropagation();
+    App.cmdMoreOpen = !App.cmdMoreOpen;
+    document.getElementById("cmdMorePop")?.classList.toggle("open", App.cmdMoreOpen);
+    document.getElementById("btnCmdMore")?.setAttribute("aria-expanded", String(App.cmdMoreOpen));
+  });
+  document.getElementById("cmdMorePop")?.addEventListener("click", () => closeCmdMoreMenu());
+  document.addEventListener("click", ev => {
+    if (App.cmdMoreOpen && !ev.target.closest("#cmdMoreWrap")) closeCmdMoreMenu();
+  });
+  document.getElementById("btnManageAcctPolicies")?.addEventListener("click", () => openStopSettingsTab(""));
+  document.getElementById("btnAcctQuotaPolicy")?.addEventListener("click", () => openStopSettingsTab(""));
+  document.getElementById("btnAcctQuotaManage")?.addEventListener("click", () => openSetupModal("setupPaneColab"));
   document.querySelectorAll("#mobileBottomNav .mob-tab-btn").forEach(btn => {
     btn.addEventListener("click", () => setMobileTab(btn.dataset.mobTab));
   });
@@ -17724,7 +18874,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("heroKeepalivePill").onclick = () => {
     openLogsWithFilter("keepalive", "all", { expand: false, scroll: true });
   };
-  const openStopSettingsTab = () => {
+  window.openStopSettingsTab = (focusAccountId = "") => {
+    App.focusPolicyAccountId = String(focusAccountId || "").trim().toLowerCase();
     fillSettingsModal();
     refreshNotifyPermHint();
     document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
@@ -17734,12 +18885,29 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     document.querySelectorAll("#settingsModal .tab-pane").forEach(p => p.classList.toggle("active", p.id === "paneStop"));
     openModal("settingsModal");
+    if (App.focusPolicyAccountId) {
+      requestAnimationFrame(() => {
+        const card = document.querySelector(`#settingsCuAccountsWrap [data-acct-pol-card="${CSS.escape ? CSS.escape(App.focusPolicyAccountId) : App.focusPolicyAccountId}"]`);
+        card?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
   };
-  document.getElementById("autoStartPill").onclick = openStopSettingsTab;
-  document.getElementById("cockpitStopPill").onclick = openStopSettingsTab;
-  document.getElementById("cmdCuGuardPill").onclick = openStopSettingsTab;
-  document.getElementById("cfgAutoStartEnabled").onchange = toggleStopFields;
-  document.getElementById("btnOpenSettings").onclick = () => { fillSettingsModal(); refreshNotifyPermHint(); openModal("settingsModal"); };
+  document.getElementById("autoStartPill").onclick = () => window.openStopSettingsTab("");
+  document.getElementById("cockpitStopPill").onclick = () => window.openStopSettingsTab("");
+  document.getElementById("cmdCuGuardPill").onclick = () => window.openStopSettingsTab("");
+  document.getElementById("cfgAutoStartEnabled").onchange = () => {
+    toggleStopFields();
+    refreshSettingsPerAccountRiskBanners();
+  };
+  ["cfgAutoStartHour", "cfgAutoStartMinute"].forEach(id => {
+    document.getElementById(id)?.addEventListener("change", refreshSettingsPerAccountRiskBanners);
+  });
+  document.getElementById("btnOpenSettings").onclick = () => {
+    App.focusPolicyAccountId = "";
+    fillSettingsModal();
+    refreshNotifyPermHint();
+    openModal("settingsModal");
+  };
   document.getElementById("btnTestTone").onclick = () => {
     playAlertTone("acquired", true);
     showToast("已播放抢卡成功提示音");

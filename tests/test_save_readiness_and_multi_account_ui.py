@@ -730,6 +730,380 @@ console.log(JSON.stringify({{
         self.assertEqual(out["errResult"]["kind"], "err")
         self.assertIn("缺少 GCP 工作区项目", out["errResult"]["html"])
 
+    def test_per_account_policies_cu_guard_and_auto_start(self):
+        """按账号独立 CU 止损与按账号独立每日定时开抢：支持 inherit/custom/off，精准只停超限账号，各账号独立时刻互不锁死。"""
+        ok2, _, a2 = account_pool.add_account(self.private_dir, label="副号")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+        m_builtin = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+
+        # 1) normalize_config 规范化与非法 ID 拦截
+        cfg = server.normalize_config({
+            "maxConsumedCu": 50.0,
+            "minRemainingCu": 10.0,
+            "autoStartEnabled": True,
+            "autoStartHour": "09",
+            "autoStartMinute": "00",
+            "targetMachines": 2,
+            "machines": [
+                {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "selectedModel": m_builtin, "keepaliveOnly": False, "autoCacheDrive": False},
+                {"slot_id": 2, "label": "机器 #2", "accountId": aid2, "gpuPool": ["a100"], "selectedModel": m_builtin, "keepaliveOnly": False, "autoCacheDrive": False},
+            ],
+            "accountPolicies": {
+                "default": {"cuMode": "custom", "maxConsumedCu": 80, "minRemainingCu": 500, "autoStartMode": "custom", "autoStartHour": "08", "autoStartMinute": "00"},
+                aid2: {"cuMode": "custom", "maxConsumedCu": 30, "minRemainingCu": 20, "autoStartMode": "custom", "autoStartHour": "14", "autoStartMinute": "30"},
+                "../evil": {"cuMode": "off"},
+            },
+        })
+        self.assertNotIn("../evil", cfg["accountPolicies"])
+        p1_cu = server.resolve_account_cu_policy(cfg, "default")
+        p2_cu = server.resolve_account_cu_policy(cfg, aid2)
+        self.assertEqual((p1_cu["mode"], p1_cu["min_remaining_cu"], p1_cu["max_consumed_cu"]), ("custom", 500.0, 80.0))
+        self.assertEqual((p2_cu["mode"], p2_cu["min_remaining_cu"], p2_cu["max_consumed_cu"]), ("custom", 20.0, 30.0))
+
+        # 2) 按账号独立 CU 止损：default 余额 1775 安全，aid2 余额 18 <= 20 命中独立保底线 -> 仅停槽位 2
+        server.save_config(cfg)
+        usage_map = {
+            "default": {"known": True, "balance": 1775.0, "rate": 15.9, "assignments": 1},
+            aid2: {"known": True, "balance": 18.0, "rate": 11.0, "assignments": 1},
+        }
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={1: 11111, 2: 22222}), \
+             mock.patch.object(server, "_get_running_slot_account_id", side_effect=lambda sid: "default" if sid == 1 else aid2), \
+             mock.patch.object(server, "get_colab_usage", side_effect=lambda force=False: dict(usage_map["default"])), \
+             mock.patch.object(server, "get_account_usage", side_effect=lambda aid, force=False: dict(usage_map[aid])), \
+             mock.patch.object(server, "get_cloud_sessions", return_value={"known": True, "items": []}), \
+             mock.patch.object(server, "get_account_cloud_sessions", return_value={"known": True, "items": []}), \
+             mock.patch.object(server, "stop_independent_slot", return_value={"ok": True}) as stop_slot_mock, \
+             mock.patch.object(server, "send_webhook_async"):
+            res_cu = server.maybe_enforce_cu_guard()
+        self.assertEqual(res_cu["status"], "triggered")
+        self.assertEqual(res_cu["account_id"], aid2)
+        stop_slot_mock.assert_called_once_with(2)
+
+        # 反例：当 aid2 把 cuMode 设为 off 时，即使余额 5 <= 全局保底 10 也不应误杀 aid2
+        cfg_off = dict(cfg)
+        cfg_off["accountPolicies"] = dict(cfg["accountPolicies"])
+        cfg_off["accountPolicies"][aid2] = {**cfg["accountPolicies"][aid2], "cuMode": "off"}
+        server.save_config(cfg_off)
+        usage_map[aid2] = {"known": True, "balance": 5.0, "rate": 11.0, "assignments": 1}
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={1: 11111, 2: 22222}), \
+             mock.patch.object(server, "_get_running_slot_account_id", side_effect=lambda sid: "default" if sid == 1 else aid2), \
+             mock.patch.object(server, "get_colab_usage", side_effect=lambda force=False: dict(usage_map["default"])), \
+             mock.patch.object(server, "get_account_usage", side_effect=lambda aid, force=False: dict(usage_map[aid])), \
+             mock.patch.object(server, "get_cloud_sessions", return_value={"known": True, "items": []}), \
+             mock.patch.object(server, "get_account_cloud_sessions", return_value={"known": True, "items": []}), \
+             mock.patch.object(server, "stop_independent_slot") as stop_slot_mock2:
+            res_off = server.maybe_enforce_cu_guard()
+        self.assertNotEqual(res_off["status"], "triggered")
+        stop_slot_mock2.assert_not_called()
+
+        # 3) 按账号独立每日定时开抢：08:05 只启动 default（#1），14:35 独立启动 aid2（#2）
+        server.save_config(cfg)
+        fake_pf = {
+            "ready": True,
+            "global_blocked": False,
+            "global_blockers": [],
+            "ready_slot_ids": [1, 2],
+            "slot_gates": [
+                {"slot_id": 1, "account_id": "default", "status": "ready", "ready": True, "first_blocker": ""},
+                {"slot_id": 2, "account_id": aid2, "status": "ready", "ready": True, "first_blocker": ""},
+            ],
+        }
+        import datetime as _dt
+        t_morning = _dt.datetime(2026, 12, 29, 8, 2, 0)
+        t_afternoon = _dt.datetime(2026, 12, 29, 14, 32, 0)
+        fake_probes = {
+            "cloud": {"known": True, "items": []},
+            "usage": {"known": True, "balance": 1775.0},
+            "vps_tunnel": {"known": True, "ok": True},
+        }
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "get_external_runtime", return_value={"available": False, "active": False}), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={}), \
+             mock.patch.object(server, "fetch_status_probes", return_value=fake_probes), \
+             mock.patch.object(server, "get_auth_health", return_value={"ok": True, "msg": ""}), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value={"available": True, "stale": False, "files": [], "quota": {"known": False}}), \
+             mock.patch.object(server, "get_accounts_overview", return_value=[]), \
+             mock.patch.object(server, "evaluate_preflight_gate", return_value=fake_pf), \
+             mock.patch.object(server, "launch_ready_slots", return_value=([1], [], 200)) as launch_mock:
+            r_morn = server.maybe_trigger_auto_start(now_dt=t_morning)
+            self.assertEqual(r_morn["status"], "triggered")
+            self.assertEqual(launch_mock.call_args.args[1]["ready_slot_ids"], [1])
+
+            launch_mock.reset_mock()
+            launch_mock.return_value = ([2], [], 200)
+            r_aft = server.maybe_trigger_auto_start(now_dt=t_afternoon)
+            self.assertEqual(r_aft["status"], "triggered")
+            self.assertEqual(launch_mock.call_args.args[1]["ready_slot_ids"], [2])
+
+    def test_prefer_slots_single_machine_and_legacy_pid_gate_lock(self):
+        """网页单机开抢传 prefer_slots=True 统一走独立槽位；旧单机 legacy_pid 在跑时门禁必须锁定其余槽位防点报错。"""
+        ok2, _, a2 = account_pool.add_account(self.private_dir, label="副号")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+        m_builtin = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+
+        # 1) 单机 + prefer_slots=True 必须走 launch_ready_slots 而非旧 start_window_with_config
+        cfg1 = server.normalize_config({
+            "targetMachines": 1,
+            "autoCacheDrive": False,
+            "machines": [
+                {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "selectedModel": m_builtin, "keepaliveOnly": False, "autoCacheDrive": False}
+            ],
+        })
+        server.save_config(cfg1)
+        self._start_http()
+        fake_pf1 = {
+            "ready": True, "global_blocked": False, "global_blockers": [],
+            "ready_slot_ids": [1],
+            "slot_gates": [{"slot_id": 1, "account_id": "default", "status": "ready", "ready": True, "first_blocker": ""}],
+        }
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "get_auth_health", return_value={"ok": True, "msg": ""}), \
+             mock.patch.object(server, "get_colab_usage", return_value={"known": True, "balance": 1775.0}), \
+             mock.patch.object(server, "get_vps_tunnel_status", return_value={"known": True, "ok": True}), \
+             mock.patch.object(server, "get_accounts_overview", return_value=[]), \
+             mock.patch.object(server, "evaluate_preflight_gate", return_value=fake_pf1), \
+             mock.patch.object(server, "_get_drive_scan", return_value={"available": True, "files": []}), \
+             mock.patch.object(server, "launch_ready_slots", return_value=([1], [], 200)) as slot_launch_mock, \
+             mock.patch.object(server, "start_window_with_config") as legacy_start_mock:
+            st, data = self._post_json("/api/action", {"action": "start", "prefer_slots": True, "config": cfg1})
+        self.assertEqual(st, 200, data)
+        self.assertTrue(data["ok"])
+        slot_launch_mock.assert_called_once()
+        legacy_start_mock.assert_not_called()
+
+        # 2) 旧单机 legacy_pid=39600 运行中时，机器 #2 必须标记 legacy_locked=True 且不在 ready_slot_ids 中
+        cfg2 = server.normalize_config({
+            "targetMachines": 2,
+            "autoCacheDrive": False,
+            "machines": [
+                {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "selectedModel": m_builtin, "keepaliveOnly": False, "autoCacheDrive": False},
+                {"slot_id": 2, "label": "机器 #2", "accountId": aid2, "gpuPool": ["a100"], "selectedModel": m_builtin, "keepaliveOnly": False, "autoCacheDrive": False},
+            ],
+        })
+        accounts_ov = [
+            {"id": "default", "label": "个人", "known": True, "balance": 1775.0, "authorized": True, "readiness": {"ready": True, "selectable": True, "status": "ready"}},
+            {"id": aid2, "label": "陈剑", "known": True, "balance": 200.0, "authorized": True, "readiness": {"ready": True, "selectable": True, "status": "ready"}},
+        ]
+        pf_leg = server.evaluate_preflight_gate(
+            cfg2,
+            {"ok": True, "msg": ""},
+            {"known": True, "balance": 1775.0},
+            {"available": True, "stale": False, "files": [{"name": m_builtin["file"], "kind": "weight", "size": 1024}], "quota": {"known": True, "free": 10**11, "free_text": "100 GiB"}},
+            {"known": True, "ok": True},
+            {"valid": True, "gpu_pool": ["g4"], "model": m_builtin},
+            {"access_mode": "local_forward", "base_url": "http://127.0.0.1:18080"},
+            accounts_overview=accounts_ov,
+            running_slot_ids={1},
+            legacy_pid=39600,
+        )
+        self.assertEqual(pf_leg["ready_slot_ids"], [])
+        g2 = pf_leg["slot_gates"][1]
+        self.assertTrue(g2["legacy_locked"])
+        self.assertEqual(g2["legacy_pid"], 39600)
+        self.assertFalse(g2["ready"])
+        self.assertEqual(g2["status"], "pending")
+        self.assertIn("39600", g2["first_blocker"])
+
+    @staticmethod
+    def _extract_js_fn(js, name):
+        marker = f"function {name}("
+        idx = js.index(marker)
+        brace = js.index("{", js.index(")", idx))
+        depth = 0
+        for pos in range(brace, len(js)):
+            ch = js[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return js[idx:pos + 1]
+        raise AssertionError(name)
+
+    def test_frontend_per_account_policies_legacy_lock_and_acquiring_guard(self):
+        """Node vm 实测前端：按账号止损/定时解析、副账号保底红线精准预警、旧单机 legacyPid 禁用追加与抢卡态隐藏申请按钮。"""
+        if not shutil.which("node"):
+            self.skipTest("需要 node 执行前端逻辑回归")
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=re.S | re.I)
+        js = max(scripts, key=len)
+
+        fn_names = (
+            "getAccountsPool", "getAccountById", "getAccountReadiness", "getMachineSlotId",
+            "getLiveSlotForId", "isStandaloneOccupiedSlot", "isLiveSlotActive", "isPureHfModel",
+            "slotHasModel", "slotNeedsDrive", "classifyAccountBlockerFix", "buildClientSlotChecks",
+            "computeSlotReadiness", "computeFleetReadiness",
+            "resolveAccountCuPolicy", "resolveAccountAutoStartPolicy", "computeAccountPolicyRisk",
+            "computeCommandState",
+        )
+        snippet = "\n\n".join(self._extract_js_fn(js, n) for n in fn_names)
+        harness = f"""
+        const vm = require("vm");
+        const sandbox = {{
+          App: {{
+            maxMachines: 5, maxAccounts: 5, online: true, running: true, draftDirty: false,
+            legacyPid: 39600, activeMachineIdx: 0, matchPreview: null,
+            accounts: [
+              {{ id: "default", label: "主号", authorized: true, known: true, balance: 1775, readiness: {{ ready: true, selectable: true, status: "ready" }} }},
+              {{ id: "acct-2", label: "副号", authorized: true, known: true, balance: 18, readiness: {{ ready: true, selectable: true, status: "ready" }} }},
+            ],
+            draftMachines: [
+              {{ slot_id: 1, label: "机器 #1", accountId: "default", gpuPool: ["g4"], selectedModel: {{ id: "m1", name: "Qwen", source: "hf", repo: "Q/Q" }}, autoCacheDrive: false }},
+              {{ slot_id: 2, label: "机器 #2", accountId: "acct-2", gpuPool: ["h100", "a100"], selectedModel: {{ id: "m2", name: "Wan", source: "hf", repo: "W/W" }}, autoCacheDrive: false }},
+            ],
+            policy: {{
+              maxConsumedCu: 50, minRemainingCu: 10, autoStartEnabled: false, autoStartHour: "09", autoStartMinute: "00",
+              accountPolicies: {{
+                default: {{ cuMode: "custom", maxConsumedCu: 80, minRemainingCu: 500, autoStartMode: "custom", autoStartHour: "08", autoStartMinute: "00" }},
+                "acct-2": {{ cuMode: "custom", maxConsumedCu: 30, minRemainingCu: 20, autoStartMode: "off" }},
+              }},
+            }},
+            cluster: {{ slots: [{{ slot_id: 1, running: true, state: "online" }}] }},
+            preflight: null, driveData: {{ available: true, stale: false }}, driveConfigured: true,
+            authHealth: {{ ok: true }}, usage: {{ known: true, balance: 1775 }},
+            endpoint: {{ access_mode: "local_forward", base_url: "http://127.0.0.1:18080" }}, vpsTunnel: null,
+          }},
+          gpuShort: id => String(id || "").toUpperCase(),
+          formatRoundedCu: v => String(Math.round(Number(v) || 0)),
+          computeDraftStorageFit: () => ({{ needed: false, sufficient: true, reason: "" }}),
+          console,
+        }};
+        vm.createContext(sandbox);
+        vm.runInContext({json.dumps(snippet)}, sandbox);
+        const p1 = sandbox.resolveAccountCuPolicy("default", sandbox.App.policy);
+        const p2 = sandbox.resolveAccountCuPolicy("acct-2", sandbox.App.policy);
+        const a1 = sandbox.resolveAccountAutoStartPolicy("default", sandbox.App.policy);
+        const a2 = sandbox.resolveAccountAutoStartPolicy("acct-2", sandbox.App.policy);
+        const risk1 = sandbox.computeAccountPolicyRisk(sandbox.App.accounts[0], p1, null);
+        const risk2 = sandbox.computeAccountPolicyRisk(sandbox.App.accounts[1], p2, null);
+        const frLeg = sandbox.computeFleetReadiness();
+        const cmdLeg = sandbox.computeCommandState(frLeg, {{
+          online: true, loading: false, schedulerRunning: true, paused: false, hasManagedMachine: true, legacyPid: 39600, gatewayBase: "127.0.0.1:18080"
+        }});
+        // 切到独立槽位抢卡态验证 slot #2 标记为 acquiring 且 ready 为 false
+        sandbox.App.legacyPid = 0;
+        sandbox.App.cluster.slots.push({{ slot_id: 2, running: true, state: "acquiring", account_id: "acct-2" }});
+        const frAcq = sandbox.computeFleetReadiness();
+        console.log(JSON.stringify({{
+          p1, p2, a1, a2, risk1, risk2,
+          leg2Locked: frLeg.rows[1].legacy_locked,
+          leg2Status: frLeg.rows[1].status,
+          leg2Ready: frLeg.rows[1].ready,
+          cmdLegBtns: cmdLeg.buttons.map(b => b.id),
+          cmdLegHint: cmdLeg.hint,
+          acq2Status: frAcq.rows[1].status,
+          acq2RunKind: frAcq.rows[1].runKind,
+          acq2Ready: frAcq.rows[1].ready,
+        }}));
+        """
+        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["p1"]["minRemaining"], 500)
+        self.assertEqual(out["p2"]["minRemaining"], 20)
+        self.assertTrue(out["a1"]["enabled"])
+        self.assertEqual(out["a1"]["timeStr"], "08:00")
+        self.assertFalse(out["a2"]["enabled"])
+        self.assertEqual(out["risk1"], "")
+        self.assertIn("20", out["risk2"])
+        self.assertTrue(out["leg2Locked"])
+        self.assertEqual(out["leg2Status"], "pending")
+        self.assertFalse(out["leg2Ready"])
+        self.assertNotIn("btnStartMain", out["cmdLegBtns"])
+        self.assertIn("39600", out["cmdLegHint"])
+        self.assertEqual(out["acq2Status"], "running")
+        self.assertEqual(out["acq2RunKind"], "acquiring")
+        self.assertFalse(out["acq2Ready"])
+        # 静态锚点确认：新指挥条更多菜单、显眼账号算力卡与抢卡扫描遥测盒均在 HTML 中
+        for anchor in ('id="cmdMoreWrap"', 'id="btnCmdMore"', 'id="accountQuotaSection"', 'id="btnManageAcctPolicies"', 'acq-telemetry', 'mc-legacy-box', 'prefer_slots: true'):
+            self.assertIn(anchor, html)
+
+    def test_ocr_review_fixes_starting_slot_prune_strict_top_level_and_markers(self):
+        """OCR 审查 5 项修复回归：startingSlotIds 防永久卡死、prefer_slots 空 machines 严格校验、全局切换按账号防重与 CU 摘要一致。"""
+        ok2, _, a2 = account_pool.add_account(self.private_dir, label="副号")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+
+        # 1) get_cu_guard_status(accounts_overview=None) 在仅按账号启用止损时仍必须报 enabled=True
+        cfg_custom_cu = server.normalize_config({
+            "maxConsumedCu": 0.0,
+            "minRemainingCu": 0.0,
+            "accountPolicies": {
+                aid2: {"cuMode": "custom", "maxConsumedCu": 25.0, "minRemainingCu": 15.0},
+            },
+        })
+        cu_st = server.get_cu_guard_status(cfg_custom_cu, None, {"known": True, "balance": 100.0}, accounts_overview=None)
+        self.assertTrue(cu_st["enabled"])
+        self.assertEqual(cu_st["enabled_account_count"], 1)
+        self.assertEqual(cu_st["total_account_count"], 2)
+
+        # 2) 同 5 分钟窗口内全局已触发写入 auto-start.last 后，把副号改 off 切入按账号分支时，继承全局的主号不得重复触发
+        cfg_inherit_mix = server.normalize_config({
+            "autoStartEnabled": True,
+            "autoStartHour": "08",
+            "autoStartMinute": "00",
+            "accountPolicies": {
+                aid2: {"autoStartMode": "off"},
+            },
+        })
+        server.save_config(cfg_inherit_mix)
+        server._auto_start_marker_path().write_text("2026-12-29 08:00\n", encoding="utf-8")
+        import datetime as _dt
+        with mock.patch.object(server, "launch_ready_slots") as launch_dup_mock:
+            r_dup = server.maybe_trigger_auto_start(now_dt=_dt.datetime(2026, 12, 29, 8, 2, 0))
+        self.assertEqual(r_dup["status"], "waiting")
+        launch_dup_mock.assert_not_called()
+
+        # 3) prefer_slots=True + 无 machines 的纯顶层单机补丁若模型与显卡不兼容必须 400 拦截（不再跳过 strict=True）
+        server.save_config(server.normalize_config({"machines": [], "gpuPool": ["l4"], "selectedModel": None}))
+        self._start_http()
+        m_big = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+        m_big["min_vram_gb"] = 80
+        with mock.patch.object(server, "get_running_process", return_value=(None, False)), \
+             mock.patch.object(server, "list_active_slot_workers", return_value={}), \
+             mock.patch.object(server, "get_cloud_sessions", return_value={"known": True, "items": []}), \
+             mock.patch.object(server, "_get_drive_scan", return_value={"available": True, "files": []}), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value={"available": True, "files": []}), \
+             mock.patch.object(server, "launch_ready_slots") as bad_launch_mock:
+            st_bad, data_bad = self._post_json("/api/action", {
+                "action": "start",
+                "prefer_slots": True,
+                "config": {"gpuPool": ["l4"], "selectedModel": m_big},
+            })
+        self.assertEqual(st_bad, 400, data_bad)
+        bad_launch_mock.assert_not_called()
+
+        # 4) 前端 Node vm 实测：pruneStartingSlotIds 在 blocked/超时/stopping 时可靠清理，绝不永久卡死
+        if shutil.which("node"):
+            html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+            scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=re.S | re.I)
+            js = max(scripts, key=len)
+            prune_src = self._extract_js_fn(js, "pruneStartingSlotIds")
+            harness = f"""
+            const vm = require("vm");
+            const sandbox = {{ App: {{ stopping: false, startingSlotIds: new Map([[1, 1000], [2, 1000], [3, 9500]]) }} }};
+            vm.createContext(sandbox);
+            vm.runInContext({json.dumps(prune_src)}, sandbox);
+            // #1 快速 blocked 退出、#2 超时 9s、#3 仍在 500ms 宽限期内
+            sandbox.pruneStartingSlotIds([{{ slot_id: 1, running: false, state: "blocked" }}], 10000);
+            const remain1 = [...sandbox.App.startingSlotIds.keys()];
+            // 触发停止全部时，#3 也立即释放
+            sandbox.App.stopping = true;
+            sandbox.pruneStartingSlotIds([], 10100);
+            const remain2 = [...sandbox.App.startingSlotIds.keys()];
+            console.log(JSON.stringify({{ remain1, remain2 }}));
+            """
+            proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_p = json.loads(proc.stdout.strip())
+            self.assertEqual(out_p["remain1"], [3])
+            self.assertEqual(out_p["remain2"], [])
+            self.assertIn("window.syncSettingsModalDirty = checkSettingsDirty;", html)
+
 
 if __name__ == "__main__":
     unittest.main()
