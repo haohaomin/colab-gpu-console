@@ -1,5 +1,14 @@
 # 更新日志（Changelog）
 
+## [6.3.5] - 2026-12-29
+
+### 问题修复
+
+- **修复 vLLM-Omni 远端独立虚拟环境创建失败与锁定版本失效导致提前收盘的问题**：
+  - 入口复用校验新增 `import vllm, vllm_omni` 导入自检，发现损坏或半残虚拟环境时自动清理重建，防止误跳过。
+  - 创建独立虚拟环境改为多级回退策略：优先使用 `uv venv --seed`（彻底绕开 Colab 容器缺失 `python3.x-venv` / `ensurepip` 的问题），无 `uv` 时依次回退原生 `python3 -m venv` → 自动 `apt-get install pythonX.Y-venv python3-venv` 重试 → `virtualenv` → `python3 -m venv --without-pip` + `get-pip.py`，全程不污染系统 Python。
+  - 将默认锁定版本从 PyPI 不存在的 `vllm-omni==0.1.0` / `vllm==0.11.0` 更新为实际配套的 `vllm==0.34.0` 与 `vllm-omni==0.34.0`，支持 `uv pip install --torch-backend=auto` 自动匹配云端 CUDA 驱动并在安装后执行导入自检。
+
 ## [6.3.4] - 2026-12-29
 
 ### 体验优化
