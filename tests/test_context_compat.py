@@ -669,7 +669,7 @@ class TestCatalogRenderAndSupervise(unittest.TestCase):
             ini_proxy = (out_dir / "ninfer-a100.ini").read_text(encoding="utf-8")
             self.assertIn("port = 18081", ini_proxy)
 
-            # S5: supervise.py 仅对 LLM + compat_proxy=True 返回代理启动命令，媒体引擎返回 None
+            # S5: supervise.py 对 LLM 与 sd.cpp（compat_proxy=True）返回代理启动命令，vllm-omni 仍返回 None
             (out_dir / "compat_proxy.py").write_text("# stub\n", encoding="utf-8")
             (out_dir / "deploy-spec.json").write_text(json.dumps(spec_proxy), encoding="utf-8")
             proxy_cmd, _ = sup_mod.resolve_compat_proxy_command(str(out_dir))
@@ -677,6 +677,11 @@ class TestCatalogRenderAndSupervise(unittest.TestCase):
             self.assertIn("18081", proxy_cmd)
 
             (out_dir / "deploy-spec.json").write_text(json.dumps({"engine": "sd.cpp", "compat_proxy": True}), encoding="utf-8")
+            sd_proxy_cmd, _ = sup_mod.resolve_compat_proxy_command(str(out_dir))
+            self.assertIsNotNone(sd_proxy_cmd)
+            self.assertIn("18081", sd_proxy_cmd)
+
+            (out_dir / "deploy-spec.json").write_text(json.dumps({"engine": "vllm-omni", "compat_proxy": True}), encoding="utf-8")
             self.assertIsNone(sup_mod.resolve_compat_proxy_command(str(out_dir)))
 
             # P2 #1: 跨引擎 engine_args 提早在 normalize_selected_model(strict=True) 拦截
@@ -1358,6 +1363,164 @@ console.log("VM_ADV_CONTEXT_OK");
                 st_ct, _, body_ct = _http_json(proxy_port, "POST", "/v1/messages/count_tokens", body=orig_payload)
                 self.assertEqual(st_ct, 200, body_ct)
                 self.assertEqual(body_ct, {"input_tokens": 321})
+            finally:
+                _stop_server(proxy_srv)
+                _stop_server(up_srv)
+
+    def test_sd_cpp_compat_proxy_health_models_and_auth_isolation(self):
+        """验证 sd.cpp 接入 compat_proxy：匿名 /health 内部鉴权探 /v1/models 返 200，业务接口严守 API Key 鉴权并映射 model_id。"""
+        expected_key = "sd-secret-key-9527"
+        model_loaded = {"ready": True}
+
+        class MockSdServerHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _check_auth(self):
+                auth = self.headers.get("Authorization") or ""
+                if auth != f"Bearer {expected_key}":
+                    raw = json.dumps({"error": {"code": 401, "message": "Invalid API Key"}}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                if self.path == "/health":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/v1/models":
+                    items = [{"id": "sd-cpp-local", "object": "model", "owned_by": "local"}] if model_loaded["ready"] else []
+                    raw = json.dumps({"data": items}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                if cl > 0:
+                    self.rfile.read(cl)
+                if not self._check_auth():
+                    return
+                raw = json.dumps({"created": 1, "data": [{"b64_json": "AAAA"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec_path = root / "deploy-spec.json"
+            spec_path.write_text(
+                json.dumps({
+                    "engine": "sd.cpp",
+                    "modality": "image",
+                    "model_id": "minimax_h3_image_pruned_w4a8",
+                    "compat_proxy": True,
+                    "upstream_port": 18081,
+                }),
+                encoding="utf-8",
+            )
+            key_file = root / ".sd-api-key"
+            key_file.write_text(expected_key + "\n", encoding="utf-8")
+
+            up_srv, up_port = _start_mock_upstream(MockSdServerHandler)
+            proxy_port = _free_port()
+            proxy_srv = cp_mod.CompatProxyServer(
+                ("127.0.0.1", proxy_port),
+                upstream_host="127.0.0.1",
+                upstream_port=up_port,
+                spec_path=str(spec_path),
+            )
+            self.assertEqual(proxy_srv.effective_max_body_bytes(), 64 * 1024 * 1024)
+            t = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                # 1. 匿名 GET /health 必须返回 200（兼容 deploy-unified / frpc / keepalive / gateway）
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request("GET", "/health")
+                r = conn.getresponse()
+                body = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(body.get("status"), "ok")
+                self.assertEqual(body.get("engine"), "sd.cpp")
+
+                # 2. 匿名 GET /v1/models 绝不得绕过鉴权，仍返回 401
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request("GET", "/v1/models")
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                self.assertEqual(r.status, 401)
+
+                # 3. 带正确 Key GET /v1/models 返 200 且把 sd-cpp-local 映射为真实 model_id
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {expected_key}"})
+                r = conn.getresponse()
+                m_body = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(m_body["data"][0]["id"], "minimax_h3_image_pruned_w4a8")
+                self.assertEqual(m_body["data"][0]["x_upstream_model_id"], "sd-cpp-local")
+                self.assertEqual(m_body["data"][0]["x_engine"], "sd.cpp")
+                self.assertEqual(m_body["data"][0]["x_modality"], "image")
+
+                # 4. 生图接口鉴权隔离：无 Key 401，有 Key 200
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request("POST", "/v1/images/generations", body=b'{"prompt":"cat"}', headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                self.assertEqual(r.status, 401)
+
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/v1/images/generations",
+                    body=b'{"model":"minimax_h3_image_pruned_w4a8","prompt":"cat"}',
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {expected_key}"},
+                )
+                r = conn.getresponse()
+                img_body = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(img_body["data"][0]["b64_json"], "AAAA")
+
+                # 5. 反例：sd-server 已监听但未加载模型（/v1/models 返回 200 {"data": []}）时，/health 必须返 503 绝不假报 200
+                model_loaded["ready"] = False
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request("GET", "/health")
+                r = conn.getresponse()
+                empty_h = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 503)
+                self.assertIn("no loaded model", empty_h.get("error", ""))
+                model_loaded["ready"] = True
+
+                # 6. 反例：密钥错配时匿名 /health 必须诚实返 503，严禁假报 200
+                key_file.write_text("wrong-key\n", encoding="utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                conn.request("GET", "/health")
+                r = conn.getresponse()
+                bad_h = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 503)
+                self.assertEqual(bad_h.get("upstream_status"), 401)
             finally:
                 _stop_server(proxy_srv)
                 _stop_server(up_srv)

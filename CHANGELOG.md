@@ -1,5 +1,25 @@
 # 更新日志（Changelog）
 
+## [6.5.3] - 2026-12-30
+
+### 问题修复与架构增强
+
+- **修复 `sd.cpp`（`sd-server`）无 `/health` 接口导致部署卡死 1 小时与公网 `502` 的问题**：
+  - 将 `sd.cpp` 纳入 `compat_proxy.py` 托管（`sd-server` 退居 `18081`，兼容代理监听 `18080`；设 `COLAB_DISABLE_COMPAT_PROXY=1` 可退回直连）。
+  - 匿名 `GET /health` 由代理内部使用 `0600` 密钥实时探测 `sd-server` 的 `/v1/models` 且校验 `data` 非空后才返回 `200`，空壳无模型或鉴权异常一律诚实返回 `503`，彻底打通 `deploy-unified.sh`、`frpc`、`keepalive.sh` 与统一多模态网关四处探活。
+  - `/v1/models`、`/v1/images/*` 等业务路径严守客户端 API Key 鉴权不绕过，并将上游硬编码 `sd-cpp-local` 映射为控制台配置的真实 `model_id`；`sd.cpp` 代理单请求体上限自动对齐 `64 MiB`；`supervise.py` 写 `.sd-api-key` 改为 `O_EXCL` 独占临时文件原子替换并在异常时强制清理。
+- **新增 ComfyUI 多组件生图仓一键自动组装与残缺拆分 DiT 护栏（`app/model_catalog.py` / `render_unified_config.py` / `supervise.py`）**：
+  - 结构化收紧 `_is_standalone_sd_checkpoint`，按 `diffusion_models/`、`unet/`、`transformer/` 及辅助目录（`upscale_models/` 等）拦截残缺主干与非主干权重，杜绝误放行单文件裸跑。
+  - 对含 `diffusion_models/ + text_encoders/ + vae/` 的 ComfyUI 多组件生图仓（如 `Comfy-Org/MiniMax-H3-Image`、`Comfy-Org/Qwen-Image`）自动组装为 `diffusion_model + llm/clip/t5 + vae` 多资产条目（精准避开 `_pe_` 提示词润色器），按 offload 峰值显存分级并在 `build_deploy_spec` 自动补齐 `offload_to_cpu` / `clip_on_cpu` / `vae_tiling` / `diffusion_fa`；`sd-server` 启动参数补齐 `--llm`、`--llm_vision` 与 `--embeddings-connectors`。
+- **部署轮询增加持续 `401/404` 早停与状态码回显（`scripts/ninfer/deploy-unified.sh`）**：
+  - 服务存活无新增重启但本地 `/health` 连续返回 `401/404` 达阈值（默认 6 轮）时立即中止等待并拉取远端诊断日志，避免空等 3600 秒白烧 CU。
+- **合入灵动胶囊开关拖拽与独立槽位计时修复（`app/server.py`、`web/index.html`）**：
+  - 随本版本一并发布主干上已合入的灵动胶囊开关拖拽交互与独立槽位计时显示修复。
+
+### 质量与测试
+
+- 在 `tests/test_context_compat.py`、`tests/test_hf_modality_catalog.py` 与 `scripts/ninfer/tests/test_media_deploy.py` 补齐 `sd-server` 401/404/空 `data` 真实 HTTP 代理、MiniMax-H3-Image 与 Qwen-Image 多组件组装、残缺拆分仓/辅助目录拦截、`--llm` 渲染与 `deploy-unified.sh` 连续 401 早停回归测试。
+
 ## [6.5.2] - 2026-12-30
 
 ### 问题修复

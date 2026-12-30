@@ -192,13 +192,13 @@ private_dir = Path(sys.argv[5]) if (len(sys.argv) > 5 and sys.argv[5].strip()) e
 sys.path.insert(0, str(root / "app"))
 import model_catalog
 
-LLM_ENGINES = {"ninfer", "ninfer-all", "llama.cpp"}
+COMPAT_PROXY_ENGINES = {"ninfer", "ninfer-all", "llama.cpp", "sd.cpp"}
 
 
 def apply_compat_proxy(spec_obj: dict) -> dict:
     engine = str(spec_obj.get("engine") or "").strip()
     disable_proxy = str(os.environ.get("COLAB_DISABLE_COMPAT_PROXY", "")).strip() == "1"
-    if engine in LLM_ENGINES:
+    if engine in COMPAT_PROXY_ENGINES:
         if disable_proxy:
             spec_obj.pop("compat_proxy", None)
             spec_obj.pop("upstream_port", None)
@@ -345,12 +345,16 @@ DEPLOY_POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-30}"
 [[ "$DEPLOY_POLL_INTERVAL" =~ ^[0-9]+$ ]] || DEPLOY_POLL_INTERVAL=30
 DEPLOY_CRASH_STREAK_LIMIT="${DEPLOY_CRASH_STREAK_LIMIT:-6}"
 [[ "$DEPLOY_CRASH_STREAK_LIMIT" =~ ^[1-9][0-9]*$ ]] || DEPLOY_CRASH_STREAK_LIMIT=6
+DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT="${DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT:-6}"
+[[ "$DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT" =~ ^[1-9][0-9]*$ ]] || DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT=6
 deadline=$(( $(date +%s) + ${DEPLOY_TIMEOUT_SECONDS:-3600} ))
 offline_streak=0
 serve_crash_streak=0
+health_http_err_streak=0
+prev_total_restarts=-1
 while [ "$(date +%s)" -lt "$deadline" ]; do
   [ "$DEPLOY_POLL_INTERVAL" -gt 0 ] && sleep "$DEPLOY_POLL_INTERVAL"
-  # 单回合普通 SSH 一次性拿回 state / alive / health / tail，绝不使用 --force 踢断其他会话
+  # 单回合普通 SSH 一次性拿回 state / alive / health / health_code / tail，绝不使用 --force 踢断其他会话
   probe_out=""
   probe_rc=0
   probe_out="$(ssh_exec bash -lc "
@@ -360,20 +364,26 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
       alive=1
     fi
     hlth=0
-    if [ \"\$st\" = 'SUPERVISING:${DEPLOY_ID}' ] && curl -sf -m 5 http://127.0.0.1:18080/health >/dev/null 2>&1; then
-      hlth=1
+    hcode='000'
+    if [ \"\$st\" = 'SUPERVISING:${DEPLOY_ID}' ]; then
+      hcode=\"\$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:18080/health 2>/dev/null || true)\"
+      [ -n \"\$hcode\" ] || hcode='000'
+      case \"\$hcode\" in
+        2[0-9][0-9]) hlth=1 ;;
+      esac
     fi
     restarts=\"\$(cat /content/logs/serve.restarts 2>/dev/null | tr -dc '0-9' || true)\"
     [ -n \"\$restarts\" ] || restarts=0
     proxy_restarts=\"\$(cat /content/logs/compat_proxy.restarts 2>/dev/null | tr -dc '0-9' || true)\"
     [ -n \"\$proxy_restarts\" ] || proxy_restarts=0
-    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__SERVE_RESTARTS__=%s\n__PROXY_RESTARTS__=%s\n__TAIL_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$restarts\" \"\$proxy_restarts\"
+    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__HEALTH_CODE__=%s\n__SERVE_RESTARTS__=%s\n__PROXY_RESTARTS__=%s\n__TAIL_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$hcode\" \"\$restarts\" \"\$proxy_restarts\"
     tail -n 5 /content/logs/deploy-unified.log 2>/dev/null || true
   " 2>/dev/null)" || probe_rc=$?
 
   state_line=""
   remote_alive="1"
   remote_health="0"
+  remote_health_code="000"
   remote_restarts="0"
   remote_proxy_restarts="0"
   tail_out=""
@@ -381,6 +391,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     state_line="$(printf '%s\n' "$probe_out" | sed -n 's/^__STATE__=//p' | head -n 1)"
     remote_alive="$(printf '%s\n' "$probe_out" | sed -n 's/^__ALIVE__=//p' | head -n 1)"
     remote_health="$(printf '%s\n' "$probe_out" | sed -n 's/^__HEALTH__=//p' | head -n 1)"
+    remote_health_code="$(printf '%s\n' "$probe_out" | sed -n 's/^__HEALTH_CODE__=//p' | head -n 1)"
+    [[ "$remote_health_code" =~ ^[0-9]{3}$ ]] || remote_health_code="000"
     remote_restarts="$(printf '%s\n' "$probe_out" | sed -n 's/^__SERVE_RESTARTS__=//p' | head -n 1)"
     [[ "$remote_restarts" =~ ^[0-9]+$ ]] || remote_restarts=0
     remote_proxy_restarts="$(printf '%s\n' "$probe_out" | sed -n 's/^__PROXY_RESTARTS__=//p' | head -n 1)"
@@ -402,7 +414,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     offline_streak=0
   fi
 
-  printf '%s [%s] %s\n' "$(stamp)" "${state_line:-PENDING}" "$(python3 -c 'import re, sys; s = sys.stdin.read().replace("\n"," "); s = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", s); s = re.sub(r"\b(Bearer)\s+[^\s\"\x27,}]+", r"\1 ***", s, flags=re.I); s = re.sub(r"([\"\x27]?(?:api[_-]?key|token|authorization|secret|password)[\"\x27]?(?:\s*[:=]\s*|\s+)[\"\x27]?)[^\s\"\x27,}]+", r"\1***", s, flags=re.I); print(s[:220], end="")' <<<"$tail_out" 2>/dev/null || true)" >>"$LOG"
+  health_tag=""
+  if [ "$state_line" = "SUPERVISING:${DEPLOY_ID}" ] && [ "$remote_health" != "1" ] && [ "$remote_health_code" != "000" ]; then
+    health_tag=" health=${remote_health_code}"
+  fi
+  printf '%s [%s%s] %s\n' "$(stamp)" "${state_line:-PENDING}" "$health_tag" "$(python3 -c 'import re, sys; s = sys.stdin.read().replace("\n"," "); s = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", s); s = re.sub(r"\b(Bearer)\s+[^\s\"\x27,}]+", r"\1 ***", s, flags=re.I); s = re.sub(r"([\"\x27]?(?:api[_-]?key|token|authorization|secret|password)[\"\x27]?(?:\s*[:=]\s*|\s+)[\"\x27]?)[^\s\"\x27,}]+", r"\1***", s, flags=re.I); print(s[:220], end="")' <<<"$tail_out" 2>/dev/null || true)" >>"$LOG"
 
   case "$state_line" in
     "FAILED:${DEPLOY_ID}:"*)
@@ -413,6 +429,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     "SUPERVISING:${DEPLOY_ID}")
       if [ "$remote_health" = "1" ]; then
         serve_crash_streak=0
+        health_http_err_streak=0
+        prev_total_restarts=-1
         if [ "$ACCESS_MODE" = "vps_frp" ]; then
           note "新批次后端已就绪（${DEPLOY_ID}），验证本节点 frpc 与公网健康"
           frpc_ok=0
@@ -473,6 +491,19 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
         else
           serve_crash_streak=0
         fi
+        # 服务稳定存活（本轮未新增重启），但 /health 持续返回 401/404（典型引擎端点/鉴权不兼容），提前止损避免空等 1 小时烧 CU
+        if { [ "$prev_total_restarts" -lt 0 ] || [ "$total_remote_restarts" -eq "$prev_total_restarts" ]; } \
+           && { [ "$remote_health_code" = "401" ] || [ "$remote_health_code" = "404" ]; }; then
+          health_http_err_streak=$((health_http_err_streak + 1))
+          if [ "$health_http_err_streak" -ge "$DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT" ]; then
+            note "检测到服务进程存活但本地 /health 连续 ${health_http_err_streak} 次返回 HTTP ${remote_health_code}（疑似引擎健康检查或鉴权协议不兼容），提前中止本轮等待并拉取远端诊断"
+            dump_remote_diag "本地 /health 持续返回 HTTP ${remote_health_code}（连续 ${health_http_err_streak} 次）"
+            exit 1
+          fi
+        else
+          health_http_err_streak=0
+        fi
+        prev_total_restarts="$total_remote_restarts"
       fi
       ;;
     "STARTING:${DEPLOY_ID}"|"RUNNING:${DEPLOY_ID}")

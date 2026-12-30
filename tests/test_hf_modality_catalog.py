@@ -854,6 +854,194 @@ class TestDualEngineMatchingAndDeploySpecV2(unittest.TestCase):
                 mc.normalize_selected_model(raw_no_flag, strict=True, verify_remote_hf=True, hf_token="")
             self.assertIn("HF_TOKEN", str(ctx.exception))
 
+    def test_comfy_multicomponent_sd_bundling_and_split_dit_guard(self):
+        """验证 ComfyUI 多组件生图仓（如 MiniMax-H3-Image）自动组装 DiT+LLM+VAE，且残缺拆分仓必须被结构化拦截。"""
+        GIB = 1024 ** 3
+        repo = "Comfy-Org/MiniMax-H3-Image"
+        meta = {
+            "id": repo,
+            "pipeline_tag": "text-to-image",
+            "tags": ["comfyui", "diffusion-single-file"],
+            "gated": False,
+            "private": False,
+            "downloads": 50000,
+            "siblings": [
+                {"rfilename": "diffusion_models/minimax_h3_image_pruned_bf16.safetensors"},
+                {"rfilename": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"},
+                {"rfilename": "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors"},
+                {"rfilename": "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors"},
+                {"rfilename": "text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors"},
+                {"rfilename": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"},
+                {"rfilename": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"},
+                {"rfilename": "vae/minimax_h3_image_vae_fp16.safetensors"},
+            ],
+        }
+        tree = [
+            {"type": "file", "path": "diffusion_models/minimax_h3_image_pruned_bf16.safetensors", "size": int(37.5 * GIB)},
+            {"type": "file", "path": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", "size": int(19.5 * GIB)},
+            {"type": "file", "path": "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors", "size": int(11.7 * GIB)},
+            {"type": "file", "path": "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors", "size": int(6.8 * GIB)},
+            {"type": "file", "path": "text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors", "size": int(16.1 * GIB)},
+            {"type": "file", "path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "size": int(25.3 * GIB)},
+            {"type": "file", "path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "size": int(14.6 * GIB)},
+            {"type": "file", "path": "vae/minimax_h3_image_vae_fp16.safetensors", "size": int(1.1 * GIB)},
+        ]
+
+        # 1) 搜索评估识别为可用 sd.cpp 多组件仓库
+        ev = mc._evaluate_hf_search_repo(meta, fmt="all", drive_map={})
+        self.assertTrue(ev["usable"], ev)
+        self.assertEqual(ev["engine"], "sd.cpp")
+        self.assertEqual(ev["modality"], "image")
+
+        # 2) 文件展开自动生成 3 个完整多组件条目（每条包含 diffusion_model + llm + vae），且精准避开 PE 增强器与 gptq
+        with mock.patch.object(mc, "_call_hf_get_json", side_effect=[meta, tree]):
+            res = mc.list_hf_model_files(repo, drive_files_by_name={})
+        self.assertTrue(res["ok"])
+        files = res["files"]
+        self.assertEqual(len(files), 3)
+        by_name = {f["file"]: f for f in files}
+        w4a8 = by_name["minimax_h3_image_pruned_w4a8.safetensors"]
+        int8 = by_name["minimax_h3_image_pruned_int8_convrot.safetensors"]
+        bf16 = by_name["minimax_h3_image_pruned_bf16.safetensors"]
+
+        roles = [a["role"] for a in w4a8["assets"]]
+        self.assertEqual(roles, ["diffusion_model", "llm", "vae"])
+        self.assertEqual(w4a8["assets"][1]["name"], "qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
+        self.assertEqual(w4a8["assets"][2]["name"], "minimax_h3_image_vae_fp16.safetensors")
+        self.assertIn("l4", w4a8["compatible_gpus"])
+        self.assertNotIn("l4", int8["compatible_gpus"])
+        self.assertIn("a100_std", int8["compatible_gpus"])
+        self.assertNotIn("a100_std", bf16["compatible_gpus"])
+        self.assertIn("a100", bf16["compatible_gpus"])
+
+        # 3) build_deploy_spec 对 L4 (24G) 自动补全 offload_to_cpu + clip_on_cpu + vae_tiling + diffusion_fa
+        spec_l4 = mc.build_deploy_spec("l4", {"selectedModel": w4a8})
+        self.assertEqual(spec_l4["schema_version"], 2)
+        self.assertEqual(spec_l4["engine"], "sd.cpp")
+        self.assertTrue(spec_l4["engine_args"].get("offload_to_cpu"))
+        self.assertTrue(spec_l4["engine_args"].get("clip_on_cpu"))
+        self.assertTrue(spec_l4["engine_args"].get("vae_tiling"))
+        self.assertTrue(spec_l4["engine_args"].get("diffusion_fa"))
+
+        # 4) 反例：未知家族的残缺拆分 DiT 仓（仅有 diffusion_models/*.safetensors 缺编码器/VAE）必须被拦截，不得放行
+        incomplete_repo = "Org/BrandNewGen-Image"
+        incomplete_meta = {
+            "id": incomplete_repo,
+            "pipeline_tag": "text-to-image",
+            "tags": ["comfyui"],
+            "gated": False,
+            "private": False,
+            "downloads": 100,
+            "siblings": [
+                {"rfilename": "diffusion_models/brandnew_dit_w4a8.safetensors"},
+                {"rfilename": "vae/brandnew_vae.safetensors"},
+            ],
+        }
+        incomplete_tree = [
+            {"type": "file", "path": "diffusion_models/brandnew_dit_w4a8.safetensors", "size": int(10 * GIB)},
+            {"type": "file", "path": "vae/brandnew_vae.safetensors", "size": int(1 * GIB)},
+        ]
+        self.assertFalse(
+            mc._is_standalone_sd_checkpoint(
+                incomplete_repo,
+                "brandnew_dit_w4a8.safetensors",
+                "image",
+                remote_path="diffusion_models/brandnew_dit_w4a8.safetensors",
+            )
+        )
+        ev_inc = mc._evaluate_hf_search_repo(incomplete_meta, fmt="all", drive_map={})
+        self.assertFalse(ev_inc["usable"])
+        self.assertTrue(ev_inc["blocked"])
+        self.assertEqual(ev_inc["trap_type"], "incomplete_diffusion")
+
+        with mock.patch.object(mc, "_call_hf_get_json", side_effect=[incomplete_meta, incomplete_tree]):
+            res_inc = mc.list_hf_model_files(incomplete_repo, drive_files_by_name={})
+        self.assertTrue(res_inc["ok"])
+        self.assertEqual(len(res_inc["files"]), 1)
+        self.assertFalse(res_inc["files"][0]["usable"])
+        self.assertIn("缺少配套文本编码器/VAE", res_inc["files"][0]["unusable_reason"])
+
+        # 5) 反例：仅有 Prompt Enhancer (_pe_) 与 VAE、没有真正文本编码器的仓同样拦截
+        pe_only_repo = "Org/PeOnly-Image"
+        pe_only_meta = {
+            "id": pe_only_repo,
+            "pipeline_tag": "text-to-image",
+            "gated": False,
+            "private": False,
+            "downloads": 50,
+            "siblings": [
+                {"rfilename": "diffusion_models/foo_w4a8.safetensors"},
+                {"rfilename": "text_encoders/qwen_pe_w4a8.safetensors"},
+                {"rfilename": "vae/foo_vae.safetensors"},
+            ],
+        }
+        ev_pe = mc._evaluate_hf_search_repo(pe_only_meta, fmt="all", drive_map={})
+        self.assertFalse(ev_pe["usable"])
+        self.assertEqual(ev_pe["trap_type"], "incomplete_diffusion")
+
+        # 6) 回归：Qwen-Image 拆分仓（diffusion_models/qwen_image_*.safetensors）不得被文件名里的 qwen 误判成 llm
+        qwen_img_repo = "Comfy-Org/Qwen-Image"
+        qwen_img_meta = {
+            "id": qwen_img_repo,
+            "pipeline_tag": "text-to-image",
+            "tags": ["comfyui"],
+            "gated": False,
+            "private": False,
+            "downloads": 20000,
+            "siblings": [
+                {"rfilename": "diffusion_models/qwen_image_fp8_e4m3fn.safetensors"},
+                {"rfilename": "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors"},
+                {"rfilename": "text_encoders/qwen_pe_helper.gguf"},
+                {"rfilename": "vae/qwen_image_vae.safetensors"},
+                {"rfilename": "upscale_models/4x_ultrasharp.safetensors"},
+            ],
+        }
+        qwen_img_tree = [
+            {"type": "file", "path": "diffusion_models/qwen_image_fp8_e4m3fn.safetensors", "size": int(19.0 * GIB)},
+            {"type": "file", "path": "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "size": int(8.5 * GIB)},
+            {"type": "file", "path": "text_encoders/qwen_pe_helper.gguf", "size": int(4.0 * GIB)},
+            {"type": "file", "path": "vae/qwen_image_vae.safetensors", "size": int(0.3 * GIB)},
+            {"type": "file", "path": "upscale_models/4x_ultrasharp.safetensors", "size": int(0.1 * GIB)},
+        ]
+        ev_qi = mc._evaluate_hf_search_repo(qwen_img_meta, fmt="all", drive_map={})
+        self.assertTrue(ev_qi["usable"], ev_qi)
+        self.assertEqual(ev_qi["engine"], "sd.cpp")
+        with mock.patch.object(mc, "_call_hf_get_json", side_effect=[qwen_img_meta, qwen_img_tree]):
+            res_qi = mc.list_hf_model_files(qwen_img_repo, drive_files_by_name={})
+        self.assertTrue(res_qi["ok"])
+        self.assertEqual(len(res_qi["files"]), 1)
+        qi_entry = res_qi["files"][0]
+        self.assertEqual(qi_entry["file"], "qwen_image_fp8_e4m3fn.safetensors")
+        self.assertEqual([a["role"] for a in qi_entry["assets"]], ["diffusion_model", "llm", "vae"])
+        self.assertEqual(qi_entry["assets"][1]["name"], "qwen_2.5_vl_7b_fp8_scaled.safetensors")
+        self.assertEqual(qi_entry["assets"][2]["name"], "qwen_image_vae.safetensors")
+
+        # 7) 反例：仅含辅助目录（upscale_models/）权重的仓不得误判为独立可部署生图模型
+        self.assertFalse(
+            mc._is_standalone_sd_checkpoint(
+                "Org/UpscaleOnly",
+                "4x_ultrasharp.safetensors",
+                "image",
+                remote_path="upscale_models/4x_ultrasharp.safetensors",
+            )
+        )
+        aux_only_meta = {
+            "id": "Org/UpscaleOnly",
+            "pipeline_tag": "text-to-image",
+            "gated": False,
+            "private": False,
+            "downloads": 10,
+            "siblings": [{"rfilename": "upscale_models/4x_ultrasharp.safetensors"}],
+        }
+        aux_only_tree = [
+            {"type": "file", "path": "upscale_models/4x_ultrasharp.safetensors", "size": int(0.1 * GIB)},
+        ]
+        ev_aux = mc._evaluate_hf_search_repo(aux_only_meta, fmt="all", drive_map={})
+        self.assertFalse(ev_aux["usable"])
+        with mock.patch.object(mc, "_call_hf_get_json", side_effect=[aux_only_meta, aux_only_tree]):
+            res_aux = mc.list_hf_model_files("Org/UpscaleOnly", drive_files_by_name={})
+        self.assertEqual(res_aux["files"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

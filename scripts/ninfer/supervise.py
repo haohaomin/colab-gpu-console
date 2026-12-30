@@ -15,6 +15,7 @@ from pathlib import Path
 FRPC = ["frpc", "-c", "/content/frpc.toml"]
 LOGDIR = "/content/logs"
 LLM_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp"})
+COMPAT_PROXY_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp", "sd.cpp"})
 _BEARER_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
 _HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
 _SECRET_RE = re.compile(
@@ -90,6 +91,12 @@ def resolve_serve_command(content_dir="/content"):
             cmd += ["--clip_g", str(cfg["clip_g_path"])]
         if cfg.get("t5_path"):
             cmd += ["--t5xxl", str(cfg["t5_path"])]
+        if cfg.get("llm_path"):
+            cmd += ["--llm", str(cfg["llm_path"])]
+        if cfg.get("llm_vision_path"):
+            cmd += ["--llm_vision", str(cfg["llm_vision_path"])]
+        if cfg.get("embeddings_connectors_path"):
+            cmd += ["--embeddings-connectors", str(cfg["embeddings_connectors_path"])]
         if cfg.get("vae_path"):
             cmd += ["--vae", str(cfg["vae_path"])]
         cmd += [
@@ -99,14 +106,23 @@ def resolve_serve_command(content_dir="/content"):
         if cfg.get("api_key"):
             secret_key = str(cfg["api_key"])
             env["SD_API_KEY"] = secret_key
-            # 通过 0600 密钥文件传入 --api-key-file，严禁在进程命令行明文暴露 API_TOKEN
+            # 通过 0600 独占临时文件原子替换写入 --api-key-file，防 symlink 跟随且异常时必清理临时文件
             key_file = root / ".sd-api-key"
-            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            tmp_key = root / f".sd-api-key.tmp.{os.getpid()}"
+            tmp_key.unlink(missing_ok=True)
+            fd = os.open(str(tmp_key), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                os.write(fd, (secret_key + "\n").encode("utf-8"))
-            finally:
-                os.close(fd)
-            os.chmod(key_file, 0o600)
+                try:
+                    os.write(fd, (secret_key + "\n").encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.chmod(tmp_key, 0o600)
+                os.replace(tmp_key, key_file)
+                os.chmod(key_file, 0o600)
+            except Exception:
+                tmp_key.unlink(missing_ok=True)
+                raise
             cmd += ["--api-key-file", str(key_file)]
         ea = cfg.get("engine_args") if isinstance(cfg.get("engine_args"), dict) else {}
         if ea.get("vae_tiling"):
@@ -204,7 +220,7 @@ def resolve_serve_command(content_dir="/content"):
 
 
 def resolve_compat_proxy_command(content_dir="/content"):
-    """当 LLM 引擎在 deploy-spec.json 中启用 compat_proxy 且脚本存在时，返回兼容代理启动命令与环境。"""
+    """当推理引擎（LLM 或 sd.cpp）在 deploy-spec.json 中启用 compat_proxy 且脚本存在时，返回兼容代理启动命令与环境。"""
     root = Path(content_dir)
     spec_path = root / "deploy-spec.json"
     proxy_script = root / "compat_proxy.py"
@@ -217,7 +233,7 @@ def resolve_compat_proxy_command(content_dir="/content"):
     if not isinstance(spec, dict):
         return None
     engine = str(spec.get("engine") or "").strip()
-    if engine not in LLM_ENGINES or spec.get("compat_proxy") is not True:
+    if engine not in COMPAT_PROXY_ENGINES or spec.get("compat_proxy") is not True:
         return None
 
     raw_up = spec.get("upstream_port")

@@ -37,6 +37,7 @@ DEFAULT_TIMEOUT_SEC = 600.0
 DEFAULT_CLIENT_READ_TIMEOUT_SEC = 30.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 64
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+DEFAULT_MEDIA_MAX_BODY_BYTES = 64 * 1024 * 1024
 MAX_UPSTREAM_JSON_BYTES = 4 * 1024 * 1024
 MAX_CHUNK_LINE_BYTES = 8192
 MAX_TRAILER_LINES = 64
@@ -118,16 +119,44 @@ def get_timeout_sec(env=None) -> float:
         return DEFAULT_TIMEOUT_SEC
 
 
-def get_max_body_bytes(env=None) -> int:
+def get_max_body_bytes(env=None, spec=None) -> int:
     source = os.environ if env is None else env
     raw = str(source.get("COLAB_COMPAT_PROXY_MAX_BODY_BYTES", "")).strip()
-    if not raw:
-        return DEFAULT_MAX_BODY_BYTES
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    if isinstance(spec, dict) and str(spec.get("engine") or "").strip() == "sd.cpp":
+        return DEFAULT_MEDIA_MAX_BODY_BYTES
+    return DEFAULT_MAX_BODY_BYTES
+
+
+def read_sd_api_key(spec_path: str = DEFAULT_SPEC_PATH) -> str:
+    """读取本机回环 sd-server 的 API Key（仅用于内部 /health 探活，严禁写入日志或外泄）。"""
+    root = Path(spec_path).parent if spec_path else Path("/content")
+    key_file = root / ".sd-api-key"
     try:
-        val = int(raw)
-        return val if val > 0 else DEFAULT_MAX_BODY_BYTES
-    except ValueError:
-        return DEFAULT_MAX_BODY_BYTES
+        if key_file.is_file() and not key_file.is_symlink():
+            for line in key_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                tok = line.strip()
+                if tok and "\r" not in tok and "\n" not in tok and "\x00" not in tok:
+                    return tok
+    except OSError:
+        pass
+    cfg_file = root / "sd-server.json"
+    try:
+        if cfg_file.is_file() and not cfg_file.is_symlink():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                tok = str(cfg.get("api_key") or "").strip()
+                if tok and "\r" not in tok and "\n" not in tok and "\x00" not in tok:
+                    return tok
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        pass
+    return ""
 
 
 def is_fallback_retry_enabled(env=None) -> bool:
@@ -718,6 +747,8 @@ def enrich_models_payload(payload: dict, spec: dict) -> dict:
         return payload
 
     engine = str(spec.get("engine") or "").strip()
+    modality = str(spec.get("modality") or "").strip()
+    spec_model_id = str(spec.get("model_id") or "").strip()
     engine_args = spec.get("engine_args") if isinstance(spec.get("engine_args"), dict) else {}
     max_ctx = get_effective_max_context(spec)
     vision_budget = str(
@@ -731,12 +762,20 @@ def enrich_models_payload(payload: dict, spec: dict) -> dict:
     for entry in payload["data"]:
         if isinstance(entry, dict):
             item = dict(entry)
-            if max_ctx is not None:
+            if engine == "sd.cpp" and spec_model_id:
+                orig_id = str(item.get("id") or "").strip()
+                if not orig_id or orig_id == "sd-cpp-local":
+                    item["id"] = spec_model_id
+                    if orig_id and orig_id != spec_model_id:
+                        item["x_upstream_model_id"] = orig_id
+            if max_ctx is not None and engine != "sd.cpp":
                 item["context_length"] = max_ctx
                 item["max_context"] = max_ctx
                 item["max_model_len"] = max_ctx
             if engine:
                 item["x_engine"] = engine
+            if modality:
+                item["x_modality"] = modality
             if vision_budget:
                 item["x_vision_budget"] = vision_budget
             if aliases:
@@ -865,7 +904,10 @@ class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return float(self.timeout_sec) if self.timeout_sec is not None else get_timeout_sec()
 
     def effective_max_body_bytes(self) -> int:
-        return int(self.max_body_bytes) if self.max_body_bytes is not None else get_max_body_bytes()
+        if self.max_body_bytes is not None:
+            return int(self.max_body_bytes)
+        spec = load_deploy_spec(self.spec_path)
+        return get_max_body_bytes(spec=spec)
 
     def effective_fallback_retry(self) -> bool:
         return bool(self.fallback_retry) if self.fallback_retry is not None else is_fallback_retry_enabled()
@@ -1047,14 +1089,47 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 pass
 
     def _handle_health(self):
+        spec = load_deploy_spec(self.server.spec_path)
+        engine = str(spec.get("engine") or "").strip()
         headers = self._collect_upstream_headers(force_identity=True)
+        probe_path = self.path
+        if engine == "sd.cpp":
+            # sd-server 未实现 /health 且对所有 API 路径强制验 API Key，
+            # 内部使用本机 0600 密钥实时探测 /v1/models，仅返回健康态，绝不泄露凭据或绕过业务鉴权。
+            probe_path = "/v1/models"
+            has_auth = any(
+                k.lower() in ("authorization", "x-api-key") and str(v or "").strip()
+                for k, v in headers.items()
+            )
+            if not has_auth:
+                sd_key = read_sd_api_key(self.server.spec_path)
+                if sd_key:
+                    headers["Authorization"] = f"Bearer {sd_key}"
         conn = None
         try:
-            conn, resp = self._open_upstream("GET", self.path, headers, b"", timeout=3.0)
+            conn, resp = self._open_upstream("GET", probe_path, headers, b"", timeout=3.0)
             body = _read_bounded(resp, 65536)
             status = resp.status
             ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
             if 200 <= status < 300:
+                if engine == "sd.cpp":
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                        parsed = None
+                    models_list = parsed.get("data") if isinstance(parsed, dict) else None
+                    if isinstance(models_list, list) and len(models_list) > 0:
+                        self._send_json(200, {"status": "ok", "engine": "sd.cpp"})
+                        return
+                    self._send_json(
+                        503,
+                        {
+                            "status": "unhealthy",
+                            "error": "sd-server has no loaded model",
+                            "upstream_status": status,
+                        },
+                    )
+                    return
                 self._send_raw(status, ctype, body)
                 return
             self._send_json(

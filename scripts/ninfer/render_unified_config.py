@@ -30,6 +30,7 @@ SAFE_SESSION_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 SAFE_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
 SAFE_FRP_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 LLM_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp"})
+COMPAT_PROXY_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp", "sd.cpp"})
 VALID_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
 VALID_NINFER_ALL_KV_DTYPES = frozenset({"bf16", "int8"})
 NINFER_ALLOWED_ENGINE_ARGS = frozenset({
@@ -48,7 +49,19 @@ LLAMA_ALLOWED_ENGINE_ARGS = frozenset({
     "parallel",
 })
 VALID_MODALITIES = frozenset({"text", "vision", "image", "video", "unknown"})
-SD_ASSET_ROLES = frozenset({"model", "diffusion_model", "clip", "clip_l", "clip_g", "t5", "t5xxl", "vae"})
+SD_ASSET_ROLES = frozenset({
+    "model",
+    "diffusion_model",
+    "clip",
+    "clip_l",
+    "clip_g",
+    "t5",
+    "t5xxl",
+    "llm",
+    "llm_vision",
+    "embeddings_connectors",
+    "vae",
+})
 SD_ALLOWED_ENGINE_ARGS = frozenset({
     "quantization",
     "precision_variant",
@@ -317,7 +330,7 @@ def _resolve_env_concurrency(source_env, default: int = 8) -> int:
 
 
 def _resolve_llm_port(spec: dict, engine: str) -> int:
-    if spec.get("compat_proxy") is True and engine in LLM_ENGINES:
+    if spec.get("compat_proxy") is True and engine in COMPAT_PROXY_ENGINES:
         raw_port = spec.get("upstream_port")
         port_val = 18081 if raw_port is None else raw_port
         return _validate_int(port_val, "upstream_port", 1024, 65535)
@@ -337,6 +350,9 @@ def _render_sd_cpp(spec: dict, out_dir: Path, api_token: str, model_id: str) -> 
     clip_l_path = ""
     clip_g_path = ""
     t5_path = ""
+    llm_path = ""
+    llm_vision_path = ""
+    embeddings_connectors_path = ""
     vae_path = ""
 
     for idx, asset in enumerate(assets):
@@ -362,6 +378,12 @@ def _render_sd_cpp(spec: dict, out_dir: Path, api_token: str, model_id: str) -> 
             clip_g_path = full_path
         elif role in ("t5", "t5xxl"):
             t5_path = full_path
+        elif role == "llm":
+            llm_path = full_path
+        elif role == "llm_vision":
+            llm_vision_path = full_path
+        elif role == "embeddings_connectors":
+            embeddings_connectors_path = full_path
         elif role == "vae":
             vae_path = full_path
 
@@ -375,11 +397,14 @@ def _render_sd_cpp(spec: dict, out_dir: Path, api_token: str, model_id: str) -> 
         "clip_l_path": clip_l_path,
         "clip_g_path": clip_g_path,
         "t5_path": t5_path,
+        "llm_path": llm_path,
+        "llm_vision_path": llm_vision_path,
+        "embeddings_connectors_path": embeddings_connectors_path,
         "vae_path": vae_path,
         "model_id": no_control_chars(model_id, "model_id"),
         "modality": modality,
         "host": "127.0.0.1",
-        "port": 18080,
+        "port": _resolve_llm_port(spec, "sd.cpp"),
         "api_key": api_token,
         "engine_args": engine_args,
     }

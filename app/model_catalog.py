@@ -44,7 +44,21 @@ MODALITY_META = {
 }
 VALID_MODALITIES = ("all", "text", "vision", "image", "video", "unknown")
 VALID_ENGINES = ("ninfer", "ninfer-all", "llama.cpp", "sd.cpp", "vllm-omni")
-VALID_ASSET_ROLES = ("model", "ngram", "diffusion_model", "clip", "t5", "vae", "diffusers_repo")
+VALID_ASSET_ROLES = (
+    "model",
+    "ngram",
+    "diffusion_model",
+    "clip",
+    "clip_l",
+    "clip_g",
+    "t5",
+    "t5xxl",
+    "llm",
+    "llm_vision",
+    "embeddings_connectors",
+    "vae",
+    "diffusers_repo",
+)
 MEDIA_ENGINES = ("sd.cpp", "vllm-omni")
 
 _MODALITY_PIPELINE_TAGS = {
@@ -114,6 +128,7 @@ _IMAGE_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])("
     r"flux(?:[._-]?[12])?|qwen[._-]?image|z[._-]?image|sd[._-]?xl|sd[._-]?3(?:\.?5)?|"
     r"sd[._-]?1\.?5|sd[._-]?2\.?1|stable[._-]?diffusion|hidream|glm[._-]?image|"
+    r"minimax[._-]?h3[._-]?image|p[._-]?h3[._-]?image|ernie[._-]?image|longcat[._-]?image|ovis[._-]?image|"
     r"kolors|pixart|auraflow|sana|lumina|hunyuan[._-]?dit|hunyuan[._-]?image|"
     r"chroma|pony[._-]?diffusion|illustrious|juggernaut|dreamshaper|realvis|"
     r"realistic[._-]?vision|cyberrealistic|majicmix|animagine|counterfeit|"
@@ -151,9 +166,28 @@ _DIFFUSION_SUBCOMPONENT_RE = re.compile(
 _DIT_MULTI_COMPONENT_RE = re.compile(
     r"(?:^|[^a-z0-9])("
     r"flux(?:[._-]?[12])?|sd[._-]?3(?:\.?5)?|qwen[._-]?image|z[._-]?image|"
+    r"minimax[._-]?h3(?:[._-]?image)?|p[._-]?h3[._-]?image|ernie[._-]?image|longcat[._-]?image|ovis[._-]?image|"
     r"hidream|glm[._-]?image|chroma|hunyuan[._-]?dit|hunyuan[._-]?image|"
     r"lumina|auraflow|sana|wan[._-]?2?|ltx[._-]?video|ltx[._-]?2|cogvideox?|dit|transformer"
     r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_SPLIT_COMPONENT_DIR_SEGMENTS = frozenset({
+    "diffusion_models",
+    "diffusion_model",
+    "unet",
+    "transformer",
+    "transformers",
+    "text_encoders",
+    "text_encoder",
+    "clip",
+    "vae",
+    "loras",
+    "lora",
+    "controlnet",
+})
+_PROMPT_ENHANCER_RE = re.compile(
+    r"(?:^|[^a-z0-9])(pe|prompt[._-]?enhancer|enhancer)(?:$|[^a-z0-9])",
     re.I,
 )
 _SD_STANDALONE_CKPT_RE = re.compile(
@@ -692,39 +726,210 @@ def _is_diffusion_subcomponent(filename):
     return bool(_DIFFUSION_SUBCOMPONENT_RE.search(low))
 
 
-def _repo_has_companion_encoders_and_vae(sibling_paths):
-    """检查仓库内是否同时包含文本编码器（CLIP/T5/Qwen）与 VAE 伴生权重文件。"""
-    lows = [str(p or "").lower() for p in (sibling_paths or [])]
-    weight_lows = [p for p in lows if p.endswith((".safetensors", ".gguf", ".bin", ".pt", ".ckpt"))]
-    has_vae = any(
-        re.search(r"(?:^|[^a-z0-9])(vae|ae)(?:$|[^a-z0-9])", Path(p).stem)
-        for p in weight_lows
-    )
-    has_encoder = any(
-        re.search(r"(?:^|[^a-z0-9])(clip|clip[._-]?l|clip[._-]?g|t5|t5xxl|umt5|text[._-]?encoder|qwen[0-9.]*[._-]?vl)", Path(p).stem)
-        for p in weight_lows
-    )
-    return has_vae and has_encoder
+def _path_parent_segments(remote_path):
+    raw = str(remote_path or "").replace("\\", "/").strip("/")
+    if "/" not in raw:
+        return ()
+    return tuple(seg.lower() for seg in raw.split("/")[:-1] if seg)
 
 
-def _is_standalone_sd_checkpoint(repo_id, filename, modality):
+def _is_in_split_component_dir(remote_path):
+    parents = _path_parent_segments(remote_path)
+    return any(seg in _SPLIT_COMPONENT_DIR_SEGMENTS or seg in _AUX_NON_MAIN_DIR_SEGMENTS for seg in parents)
+
+
+def _repo_has_split_component_layout(sibling_paths):
+    """判断仓库文件树是否属于 ComfyUI/拆分多组件目录结构（如 diffusion_models/ + text_encoders/ + vae/）。"""
+    dirs = set()
+    for p in (sibling_paths or ()):
+        dirs.update(_path_parent_segments(p))
+    if dirs & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"}:
+        return True
+    if ("vae" in dirs) and bool(dirs & {"text_encoders", "text_encoder", "clip"}):
+        return True
+    return False
+
+
+_AUX_NON_MAIN_DIR_SEGMENTS = frozenset({
+    "loras",
+    "lora",
+    "controlnet",
+    "upscale_models",
+    "upscalers",
+    "clip_vision",
+    "style_models",
+    "model_patches",
+    "embeddings",
+    "ipadapter",
+    "ip_adapter",
+    "audio_encoders",
+})
+
+
+def _classify_comfy_component_role(remote_path, has_explicit_dit_dir=False):
+    """按权威目录优先、平铺文件名兜底的规则，识别 ComfyUI 多组件仓库中的单文件资产角色。"""
+    rpath = str(remote_path or "").replace("\\", "/").strip("/")
+    fname = Path(rpath).name
+    low_f = fname.lower()
+    stem = Path(fname).stem.lower()
+    parents = set(_path_parent_segments(rpath))
+
+    # 1. 排除明确的非主干辅助目录与常见辅助/LoRA/视觉投影权重
+    if _LORA_TOKEN_RE.search(low_f) or (parents & _AUX_NON_MAIN_DIR_SEGMENTS):
+        return ""
+    if any(k in low_f for k in ("mmproj", "upscaler", "esrgan", "controlnet", "ip_adapter", "ip-adapter")):
+        return ""
+
+    # 2. 权威子目录优先判定（防止 diffusion_models/qwen_image_*.safetensors 被文件名 qwen 误判成 llm）
+    if parents & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"}:
+        return "diffusion_model"
+    if "vae" in parents:
+        if any(bad in low_f for bad in ("audio", "video_vae", "taesd")):
+            return ""
+        return "vae"
+    if parents & {"text_encoders", "text_encoder", "clip"}:
+        if _PROMPT_ENHANCER_RE.search(stem):
+            return ""
+        if re.search(r"(?:^|[^a-z0-9])clip[._-]?g(?:$|[^a-z0-9])", stem):
+            return "clip_g"
+        if re.search(r"(?:^|[^a-z0-9])clip(?:[._-]?l)?(?:$|[^a-z0-9])", stem):
+            return "clip_l"
+        if re.search(r"(?:^|[^a-z0-9])(t5xxl|t5[._-]?xxl|umt5|t5)(?:$|[^a-z0-9])", stem):
+            return "t5xxl"
+        return "llm"
+
+    # 3. 无权威子目录（平铺根目录）的文件名启发式判定
+    if re.search(r"(?:^|[^a-z0-9])(vae|ae)(?:$|[^a-z0-9])", stem):
+        if any(bad in low_f for bad in ("audio", "video_vae", "taesd")):
+            return ""
+        return "vae"
+    if re.search(r"(?:^|[^a-z0-9])clip[._-]?g(?:$|[^a-z0-9])", stem):
+        return "clip_g"
+    if re.search(r"(?:^|[^a-z0-9])clip(?:[._-]?l)?(?:$|[^a-z0-9])", stem):
+        return "clip_l"
+    if re.search(r"(?:^|[^a-z0-9])(t5xxl|t5[._-]?xxl|umt5|t5)(?:$|[^a-z0-9])", stem):
+        return "t5xxl"
+    # 避免把 qwen_image / glm_image 等生图主干名误判为 llm 文本编码器
+    if (
+        not re.search(r"(?:^|[^a-z0-9])(image|img|dit|unet|flux|sdxl|sd3)(?:$|[^a-z0-9])", stem)
+        and re.search(
+            r"(?:^|[^a-z0-9])(text[._-]?encoder|qwen[0-9.]*[._-]?vl|qwen[0-9]+|llama[0-9]*|gemma[0-9]*|mistral)(?:$|[^a-z0-9])",
+            stem,
+        )
+    ):
+        if _PROMPT_ENHANCER_RE.search(stem):
+            return ""
+        return "llm"
+
+    # 若仓库已有显式 diffusion_models/ 等主干目录，其他未识别目录文件不再兜底当主干
+    if has_explicit_dit_dir and parents:
+        return ""
+    return "diffusion_model"
+
+
+def _repo_theme_tokens(repo_id):
+    tail = str(repo_id or "").rsplit("/", 1)[-1].lower()
+    raw_tokens = [t for t in re.split(r"[^a-z0-9]+", tail) if len(t) >= 2]
+    stop = {"comfy", "org", "image", "img", "model", "models", "gguf", "fp8", "bf16", "fp16", "pruned"}
+    return [t for t in raw_tokens if t not in stop]
+
+
+def _score_companion_candidate(repo_id, node_info, drive_map):
+    """给同角色的伴生组件候选打分（主题匹配 > sd.cpp 稳健量化 > Drive 命中 > 轻量优先）。"""
+    fname = node_info["name"]
+    low = fname.lower()
+    tokens = _repo_theme_tokens(repo_id)
+    theme_hits = sum(1 for tok in tokens if tok in low)
+    # 量化格式兼容优先级（sd.cpp 原生支持 gguf / int8_convrot / fp8 / bf16 / fp16，避开 gptq / awq / nvfp4）
+    if low.endswith(".gguf"):
+        fmt_score = 40
+    elif any(k in low for k in ("int8_convrot", "fp8", "fp16", "bf16", "fp32", "int8")):
+        fmt_score = 30
+    elif any(k in low for k in ("gptq", "awq", "nvfp4")):
+        fmt_score = 5
+    else:
+        fmt_score = 20
+    # 常见标准多模态编码器关键词加分（如 qwen3vl_32b / t5xxl / clip_l）
+    vl_bonus = 15 if any(k in low for k in ("vl", "t5xxl", "umt5", "clip_l", "clip_g")) else 0
+    drive_bonus = 8 if fname in (drive_map or {}) else 0
+    size_gb = float(node_info.get("size") or 0) / GIB
+    # 同等主题与格式下，略偏好体积适中的文件（避免 100GB fp32 压过 fp16）
+    return (theme_hits * 100 + fmt_score + vl_bonus + drive_bonus, -size_gb)
+
+
+def _select_comfy_companions(repo_id, encoder_nodes, vae_nodes, drive_map):
+    """从仓库内文本编码器与 VAE 候选中选出与 sd.cpp 最匹配的一套伴生组件。"""
+    if not encoder_nodes or not vae_nodes:
+        return []
+    selected = []
+    by_role = {}
+    for item in encoder_nodes:
+        by_role.setdefault(item["role"], []).append(item)
+
+    if "llm" in by_role and not (by_role.keys() & {"clip_l", "clip_g", "t5xxl"}):
+        best_llm = max(by_role["llm"], key=lambda x: _score_companion_candidate(repo_id, x, drive_map))
+        selected.append(best_llm)
+    else:
+        for role in ("clip_l", "clip_g", "t5xxl", "llm"):
+            cands = by_role.get(role)
+            if not cands:
+                continue
+            best = max(cands, key=lambda x: _score_companion_candidate(repo_id, x, drive_map))
+            selected.append(best)
+
+    best_vae = max(vae_nodes, key=lambda x: _score_companion_candidate(repo_id, x, drive_map))
+    selected.append(best_vae)
+    return selected
+
+
+def _repo_has_comfy_multicomponent_sd(sibling_paths):
+    """判断生图仓库是否同时具备可组装的 DiT 主干 + 文本编码器 + VAE（不要求 model_index.json）。"""
+    has_explicit_dit_dir = any(
+        bool(set(_path_parent_segments(p)) & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"})
+        for p in (sibling_paths or ())
+    )
+    has_dit = False
+    has_enc = False
+    has_vae = False
+    for p in (sibling_paths or ()):
+        fname = Path(str(p or "")).name
+        fmt = detect_model_format(fname)
+        if fmt not in ("safetensors", "gguf"):
+            continue
+        if is_sharded_gguf(fname) or is_sharded_safetensors(fname):
+            continue
+        role = _classify_comfy_component_role(p, has_explicit_dit_dir=has_explicit_dit_dir)
+        if role == "diffusion_model":
+            has_dit = True
+        elif role in ("clip_l", "clip_g", "t5xxl", "llm"):
+            has_enc = True
+        elif role == "vae":
+            has_vae = True
+    return has_dit and has_enc and has_vae
+
+
+def _is_standalone_sd_checkpoint(repo_id, filename, modality, remote_path="", sibling_paths=None):
     """判断单文件 .safetensors / .gguf 是否属于可由 sd.cpp 独立运行的完整生图模型（非残缺 DiT 主干）。"""
     if modality != "image":
         return False
-    fname = Path(str(filename or "")).name
+    rpath = str(remote_path or filename or "")
+    fname = Path(str(filename or rpath)).name
     low_f = fname.lower()
     low_r = str(repo_id or "").lower()
     if _LORA_TOKEN_RE.search(low_f) or _is_diffusion_subcomponent(low_f):
         return False
     if is_sharded_gguf(fname) or is_sharded_safetensors(fname):
         return False
-    # 现代多组件 DiT 架构（FLUX/SD3/Qwen-Image/Z-Image/HiDream 等）单独一个主干文件缺编码器/VAE
+    # 位于 ComfyUI 拆分组件子目录（如 diffusion_models/、unet/、transformer/）或仓内存在拆分目录结构的，绝非单文件完整 Checkpoint
+    if _is_in_split_component_dir(rpath) or _repo_has_split_component_layout(sibling_paths):
+        return False
+    # 现代多组件 DiT 架构（FLUX/SD3/Qwen-Image/Z-Image/MiniMax-H3-Image/HiDream 等）单独一个主干文件缺编码器/VAE
     if _DIT_MULTI_COMPONENT_RE.search(low_f) or _DIT_MULTI_COMPONENT_RE.search(low_r):
         return False
     # 传统 SDXL / SD1.5 / SD2.1 及社区融合 Checkpoint 可由 sd.cpp 单文件独立运行
     if _SD_STANDALONE_CKPT_RE.search(low_f) or _SD_STANDALONE_CKPT_RE.search(low_r):
         return True
-    # 明确为 image 模态且不在多组件 DiT 列表内的单文件 .safetensors 完整权重
+    # 明确为 image 模态且不在多组件 DiT 列表/拆分目录内的单文件 .safetensors 完整权重
     if low_f.endswith(".safetensors"):
         return True
     return False
@@ -897,12 +1102,21 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
         "ninfer": frozenset({"max_concurrency", "kv_dtype", "vision", "vision_memory_budget"}),
         "ninfer-all": frozenset({"max_concurrency", "kv_dtype", "vision"}),
         "llama.cpp": frozenset({"ctx_size", "parallel"}),
-        "sd.cpp": frozenset({"quantization", "precision_variant", "cpu_offload", "vae_tiling"}),
+        "sd.cpp": frozenset({
+            "quantization",
+            "precision_variant",
+            "cpu_offload",
+            "offload_to_cpu",
+            "vae_tiling",
+            "clip_on_cpu",
+            "vae_on_cpu",
+            "diffusion_fa",
+        }),
         "vllm-omni": frozenset({"quantization", "precision_variant", "cpu_offload", "vae_tiling"}),
     }
     engine_allowed = allowed_by_engine.get(eng)
     allowed_media_str_keys = ("quantization", "precision_variant")
-    allowed_media_bool_keys = ("cpu_offload", "vae_tiling")
+    allowed_media_bool_keys = ("cpu_offload", "offload_to_cpu", "vae_tiling", "clip_on_cpu", "vae_on_cpu", "diffusion_fa")
     llm_int_ranges = {
         "max_concurrency": (1, 16),
         "ctx_size": (2048, 262144),
@@ -1018,15 +1232,38 @@ def infer_engine(fmt, filename="", explicit_engine="", modality=""):
     return ""
 
 
-def estimate_min_vram_gb(size_bytes, fmt="gguf", explicit_min=None, modality="text", engine=""):
+def estimate_min_vram_gb(size_bytes, fmt="gguf", explicit_min=None, modality="text", engine="", assets=None):
     if explicit_min is not None and int(explicit_min) > 0:
         return int(explicit_min)
     gb = max(0.5, float(size_bytes or 0) / GIB)
     mod = str(modality or "text").strip().lower()
     eng = str(engine or "").strip().lower()
 
-    # 1. sd.cpp 低显存生图引擎（含单文件 safetensors 或生图 GGUF）
+    # 1. sd.cpp 低显存生图引擎（含单文件 safetensors / GGUF 与多组件 offload 组装）
     if eng == "sd.cpp" or fmt == "safetensors":
+        if isinstance(assets, list) and len(assets) >= 2:
+            roles = {str(a.get("role") or "") for a in assets if isinstance(a, dict)}
+            if "diffusion_model" in roles:
+                # 多组件 sd.cpp 默认配合 --offload-to-cpu（及大编码器 --clip-on-cpu）按阶段驻留 GPU，
+                # 峰值显存由单阶段上卡的 DiT/VAE 最大组件决定
+                gpu_stage_bytes = [
+                    int(a.get("size") or 0)
+                    for a in assets
+                    if isinstance(a, dict) and str(a.get("role") or "") in ("diffusion_model", "model", "vae")
+                ]
+                enc_bytes = sum(
+                    int(a.get("size") or 0)
+                    for a in assets
+                    if isinstance(a, dict) and str(a.get("role") or "") in ("llm", "llm_vision", "t5", "t5xxl", "clip", "clip_l", "clip_g")
+                )
+                peak_gb = max(0.5, float(max(gpu_stage_bytes) if gpu_stage_bytes else size_bytes) / GIB)
+                reserve = 2.5 if peak_gb <= 8.0 else 3.5
+                min_gb = max(8, int(math.ceil(peak_gb * 1.20 + reserve)))
+                # 超大文本编码器（>12 GiB）在低系统内存 T4（约 12.7 GB RAM）上开启 --clip-on-cpu 易触发宿主 RAM OOM，
+                # 至少需要 L4 24G（高 RAM 实例）及以上规格
+                if (float(enc_bytes) / GIB) > 12.0:
+                    min_gb = max(min_gb, 18)
+                return min_gb
         reserve = 2.0 if gb <= 8.0 else 3.5
         return max(6, int(math.ceil(gb * 1.15 + reserve)))
 
@@ -1318,7 +1555,7 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
     if strict and total_size <= 0:
         raise ValueError("模型体积必须大于 0 字节")
 
-    min_vram = estimate_min_vram_gb(total_size, fmt, modality=modality, engine=engine)
+    min_vram = estimate_min_vram_gb(total_size, fmt, modality=modality, engine=engine, assets=clean_assets)
     default_ctx = 32768 if fmt == "gguf" else 262144
     raw_ctx_val = raw.get("max_context")
     if raw_ctx_val is None or raw_ctx_val == "":
@@ -1411,6 +1648,7 @@ def enrich_model_with_drive(model, drive_files_by_name):
         m.get("min_vram_gb") if m.get("builtin") else None,
         modality=m["modality"],
         engine=m.get("engine", ""),
+        assets=m.get("assets"),
     )
     m["compatible_gpus"] = get_compatible_gpus(m["engine"], m["min_vram_gb"])
 
@@ -2218,17 +2456,29 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
             gguf_files.append(rname)
             if not is_sharded_gguf(base_name):
                 single_gguf_files.append(rname)
-                if modality == "image" and _is_standalone_sd_checkpoint(repo_id, base_name, modality):
+                if modality == "image" and _is_standalone_sd_checkpoint(
+                    repo_id, base_name, modality, remote_path=rname, sibling_paths=sibling_paths
+                ):
                     standalone_image_gguf.append(rname)
         elif f_fmt == "ninfer":
             ninfer_files.append(rname)
         elif f_fmt == "safetensors":
             safetensors_files.append(rname)
-            if modality == "image" and _is_standalone_sd_checkpoint(repo_id, base_name, modality):
+            if modality == "image" and _is_standalone_sd_checkpoint(
+                repo_id, base_name, modality, remote_path=rname, sibling_paths=sibling_paths
+            ):
                 standalone_safetensors.append(rname)
 
     has_diffusers = has_model_index and modality in ("image", "video")
-    has_companion = _repo_has_companion_encoders_and_vae(sibling_paths) if modality == "image" else False
+    has_comfy_multicomponent = (
+        (not has_diffusers)
+        and modality == "image"
+        and _repo_has_comfy_multicomponent_sd(sibling_paths)
+    )
+    has_explicit_dit_dir = any(
+        bool(set(_path_parent_segments(p)) & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"})
+        for p in sibling_paths
+    )
 
     # 收集此仓库所有相关候选格式与文件计数（受 fmt 过滤约束）
     detected_formats = set()
@@ -2252,8 +2502,8 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
         detected_formats.add("gguf")
         matched_file_names.extend(gguf_files)
         if modality in ("image", "video"):
-            # 生图 GGUF 需完整单文件或仓内自带伴生组件；视频无 model_index.json 的 GGUF 暂不可一键跑
-            if modality == "image" and (standalone_image_gguf or (single_gguf_files and has_companion)):
+            # 生图 GGUF 需完整单文件或仓内具备完整可组装伴生组件；视频无 model_index.json 的 GGUF 暂不可一键跑
+            if modality == "image" and (standalone_image_gguf or (single_gguf_files and has_comfy_multicomponent)):
                 usable_formats.add("gguf")
                 usable_file_count += len(standalone_image_gguf) if standalone_image_gguf else len(single_gguf_files)
         elif single_gguf_files:
@@ -2266,6 +2516,20 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
             usable_formats.add("safetensors")
             usable_file_count += len(standalone_safetensors)
             matched_file_names.extend(standalone_safetensors)
+        elif has_comfy_multicomponent:
+            dit_st = [
+                p for p in safetensors_files
+                if not is_sharded_safetensors(Path(p).name)
+                and _classify_comfy_component_role(p, has_explicit_dit_dir=has_explicit_dit_dir) == "diffusion_model"
+            ]
+            if dit_st:
+                detected_formats.add("safetensors")
+                usable_formats.add("safetensors")
+                usable_file_count += len(dit_st)
+                matched_file_names.extend(dit_st)
+        elif modality == "image":
+            # 识别出残缺拆分 DiT safetensors（缺配套文本编码器或 VAE），供下方标记 incomplete_diffusion 置灰提示
+            detected_formats.add("safetensors")
 
     # 推荐引擎
     rec_engine = ""
@@ -2297,14 +2561,14 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
         blocked = False
         usable = True
         reason = ""
-    elif modality in ("image", "video") and gguf_files and not has_diffusers and "gguf" not in usable_formats:
+    elif modality in ("image", "video") and (gguf_files or safetensors_files) and not has_diffusers and not (usable_formats & {"gguf", "safetensors"}):
         blocked = True
         usable = False
         trap_type = "incomplete_diffusion"
         if modality == "video":
             reason = "缺少配套文本编码器/VAE 组件（视频模型需官方 Diffusers 仓库以 vLLM-Omni 运行）"
         else:
-            reason = "缺少配套文本编码器/VAE 组件，暂无法单独使用 sd.cpp 一键部署"
+            reason = "属于多组件拆分 DiT 主干且缺少配套文本编码器/VAE，暂无法单独使用 sd.cpp 一键部署"
     elif not detected_formats:
         blocked = True
         usable = False
@@ -2449,6 +2713,160 @@ def search_hf_models(query, fmt="all", limit=15, drive_files_by_name=None, modal
     return {"ok": True, "query": q, "modality": modality_filter, "items": results, "msg": msg}
 
 
+def _build_comfy_multicomponent_sd_entries(repo, meta, tree, modality, drive_map):
+    """将 ComfyUI 拆分多组件生图仓库（diffusion_models/ + text_encoders/ + vae/）自动组装为可一键部署的 sd.cpp 条目。"""
+    if modality != "image":
+        return []
+    is_gated = bool(meta.get("gated"))
+    is_private = bool(meta.get("private"))
+    is_auth_required = bool(is_gated or is_private)
+    mod_meta = get_modality_meta(modality)
+
+    dit_nodes = []
+    encoder_nodes = []
+    vae_nodes = []
+    has_explicit_dit_dir = any(
+        bool(set(_path_parent_segments(node.get("path"))) & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"})
+        for node in tree
+        if isinstance(node, dict) and node.get("type") == "file"
+    )
+
+    for node in tree:
+        if not isinstance(node, dict) or node.get("type") != "file":
+            continue
+        rpath = validate_safe_remote_path(node.get("path"))
+        if not rpath:
+            continue
+        fname = Path(rpath).name
+        fmt = detect_model_format(fname)
+        if fmt not in ("safetensors", "gguf"):
+            continue
+        if is_sharded_gguf(fname) or is_sharded_safetensors(fname):
+            continue
+        lfs = node.get("lfs") if isinstance(node.get("lfs"), dict) else {}
+        size = int(lfs.get("size") or node.get("size") or 0)
+        if size <= 0:
+            continue
+        sha256 = str(lfs.get("oid") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            sha256 = ""
+        role = _classify_comfy_component_role(rpath, has_explicit_dit_dir=has_explicit_dit_dir)
+        if not role:
+            continue
+        info = {
+            "role": role,
+            "name": fname,
+            "remote_path": rpath,
+            "size": size,
+            "sha256": sha256,
+            "repo": repo,
+            "format": fmt,
+        }
+        if role == "diffusion_model":
+            dit_nodes.append(info)
+        elif role in ("clip_l", "clip_g", "t5xxl", "llm"):
+            encoder_nodes.append(info)
+        elif role == "vae":
+            vae_nodes.append(info)
+
+    companions = _select_comfy_companions(repo, encoder_nodes, vae_nodes, drive_map)
+    if not dit_nodes or not companions:
+        return []
+
+    # 缓存全部被组装组件（主干 + 文本编码器 + VAE）的权威 HF 元数据，确保后续 strict 校验无损通过
+    for item in companions:
+        _put_cached_hf_asset_meta(repo, item["remote_path"], item["size"], item["sha256"], requires_hf_token=is_auth_required)
+
+    comp_assets = [
+        {
+            "role": c["role"],
+            "name": c["name"],
+            "remote_path": c["remote_path"],
+            "size": c["size"],
+            "sha256": c["sha256"],
+            "repo": repo,
+        }
+        for c in companions
+    ]
+    comp_desc = " + ".join(f"{c['role']}({c['name']})" for c in companions)
+
+    entries = []
+    for dit in dit_nodes:
+        _put_cached_hf_asset_meta(repo, dit["remote_path"], dit["size"], dit["sha256"], requires_hf_token=is_auth_required)
+        dit_asset = {
+            "role": "diffusion_model",
+            "name": dit["name"],
+            "remote_path": dit["remote_path"],
+            "size": dit["size"],
+            "sha256": dit["sha256"],
+            "repo": repo,
+        }
+        bundle_assets = [dit_asset] + [dict(a) for a in comp_assets]
+        total_size = sum(int(a["size"] or 0) for a in bundle_assets)
+        fmt = dit["format"]
+        engine = "sd.cpp"
+        min_vram = estimate_min_vram_gb(total_size, fmt, modality=modality, engine=engine, assets=bundle_assets)
+        compat = get_compatible_gpus(engine, min_vram)
+
+        statuses = []
+        drive_total = 0
+        for a in bundle_assets:
+            st, dent = check_asset_drive_status(a, drive_map)
+            statuses.append(st)
+            if dent:
+                drive_total += int(dent.get("size") or 0)
+        if all(st == "hit" for st in statuses):
+            d_status = "hit"
+            drive_label = "Drive 全套组件已缓存 · 优先复用"
+        elif any(st == "size_mismatch" for st in statuses):
+            d_status = "size_mismatch"
+            drive_label = "Drive 部分组件大小不一致 · 将重下修复"
+        elif any(st == "hit" for st in statuses):
+            d_status = "partial"
+            drive_label = "Drive 部分缓存 · 缺件从 HF 补齐"
+        else:
+            d_status = "miss"
+            drive_label = "Drive 未缓存 · 首次从 HF 下载全套组件"
+
+        usable = bool(compat)
+        unusable_reason = "" if usable else f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
+        entries.append({
+            "id": f"hf-{slugify_model_id(repo)}-{slugify_model_id(dit['name'])}",
+            "name": f"{repo.split('/')[-1]} / {dit['name']}（全套组件）",
+            "model_id": slugify_model_id(dit["name"]),
+            "source": "hf",
+            "repo": repo,
+            "file": dit["name"],
+            "remote_path": dit["remote_path"],
+            "format": fmt,
+            "engine": engine,
+            "modality": mod_meta["id"],
+            "modality_icon": mod_meta["icon"],
+            "modality_label": mod_meta["label"],
+            "modality_short": mod_meta["short"],
+            "size_bytes": total_size,
+            "size_gb": format_size_gb(total_size),
+            "min_vram_gb": min_vram,
+            "compatible_gpus": compat,
+            "usable": usable,
+            "unusable_reason": unusable_reason,
+            "drive_status": d_status,
+            "drive_label": drive_label,
+            "drive_size": drive_total,
+            "sharded": False,
+            "hf_auth_required": is_auth_required,
+            "engine_args": {
+                "offload_to_cpu": True,
+                "vae_tiling": True,
+                "diffusion_fa": True,
+            },
+            "assets": bundle_assets,
+            "max_context": 32768,
+            "note": f"自动组装 sd.cpp 多组件：DiT + {comp_desc}",
+        })
+    return entries
+
+
 def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
     """展开指定 HF 仓库的可部署权重（支持 LLM GGUF/NInfer、Diffusers 多精度变体聚合与 sd.cpp 单文件）。"""
     repo = (repo_id or "").strip()
@@ -2566,24 +2984,49 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
     if has_model_index and modality in ("image", "video"):
         entries.extend(_build_diffusers_variant_entries(repo, meta, tree, modality, drive_map))
 
+    # 2.5 ComfyUI 拆分多组件生图仓（diffusion_models/ + text_encoders/ + vae/）：自动组装为完整 sd.cpp 多资产条目
+    comfy_bundled_paths = set()
+    if (not has_model_index) and modality == "image" and _repo_has_comfy_multicomponent_sd(tree_paths):
+        comfy_entries = _build_comfy_multicomponent_sd_entries(repo, meta, tree, modality, drive_map)
+        if comfy_entries:
+            entries.extend(comfy_entries)
+            for ce in comfy_entries:
+                for ca in ce.get("assets") or []:
+                    if ca.get("remote_path"):
+                        comfy_bundled_paths.add(ca["remote_path"])
+
     # 3. 保留原有 .gguf / .ninfer 展开逻辑，同时支持无 model_index.json 的单文件生图 .safetensors / sd.cpp .gguf
-    has_companion = _repo_has_companion_encoders_and_vae(tree_paths) if modality == "image" else False
+    has_explicit_dit_dir = any(
+        bool(set(_path_parent_segments(p)) & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"})
+        for p in tree_paths
+    )
     for node in tree:
         if not isinstance(node, dict) or node.get("type") != "file":
             continue
         rpath = validate_safe_remote_path(node.get("path"))
-        if not rpath:
+        if not rpath or rpath in comfy_bundled_paths:
             continue
         fname = Path(rpath).name
         fmt = detect_model_format(fname)
         if not fmt or "mmproj" in fname.lower():
             continue
-        # Diffusers 仓已由变体聚合处理，不重复列出其中零散 safetensors
+        # 跳过非主干辅助目录权重（如 upscale_models/、clip_vision/、loras/ 等）
+        if set(_path_parent_segments(rpath)) & _AUX_NON_MAIN_DIR_SEGMENTS:
+            continue
+        # 多组件拆分仓已成功组装后，同仓内未被选中的伴生 GGUF 编码器/VAE 不再重复展平为残缺主干
+        if comfy_bundled_paths and fmt == "gguf" and modality == "image":
+            if _classify_comfy_component_role(rpath, has_explicit_dit_dir=has_explicit_dit_dir) != "diffusion_model":
+                continue
+        # Diffusers 仓已由变体聚合处理；多组件拆分仓中已被跳过或属于伴生子组件的文件不再误列为单文件
         if fmt == "safetensors":
             if has_model_index or modality != "image":
                 continue
-            if not _is_standalone_sd_checkpoint(repo, fname, modality):
+            if comfy_bundled_paths or _is_diffusion_subcomponent(fname):
                 continue
+            if not _is_standalone_sd_checkpoint(repo, fname, modality, remote_path=rpath, sibling_paths=tree_paths):
+                # 属于残缺拆分 DiT 主干（仓内无完整伴生组件）：显式置灰提示而非静默放行；辅助/伴生目录跳过
+                if _is_in_split_component_dir(rpath) and _classify_comfy_component_role(rpath, has_explicit_dit_dir=has_explicit_dit_dir) != "diffusion_model":
+                    continue
         if fmt == "diffusers":
             continue
 
@@ -2599,11 +3042,12 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
 
         is_sharded = is_sharded_gguf(fname) or is_sharded_safetensors(fname)
         incomplete_diffusion_reason = ""
-        if fmt == "gguf" and modality in ("image", "video") and not has_model_index:
+        if fmt in ("gguf", "safetensors") and modality in ("image", "video") and not has_model_index:
             if modality == "video":
                 incomplete_diffusion_reason = "缺少配套文本编码器/VAE 组件（视频模型需官方 Diffusers 仓库以 vLLM-Omni 运行）"
-            elif not _is_standalone_sd_checkpoint(repo, fname, modality) and not has_companion:
-                incomplete_diffusion_reason = "缺少配套文本编码器/VAE 组件，暂无法单独使用 sd.cpp 一键部署"
+            elif not _is_standalone_sd_checkpoint(repo, fname, modality, remote_path=rpath, sibling_paths=tree_paths):
+                # 未进入 comfy_bundled_paths 且非单文件完整 Checkpoint：统一标为缺伴生组件禁选
+                incomplete_diffusion_reason = "属于多组件拆分 DiT 主干且缺少配套文本编码器/VAE，暂无法单独使用 sd.cpp 一键部署"
 
         engine = infer_engine(fmt, fname, modality=modality)
         min_vram = estimate_min_vram_gb(size, fmt, modality=modality, engine=engine)
@@ -2874,6 +3318,21 @@ def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):
                 engine_args.setdefault("vae_tiling", True)
             elif model.get("modality") == "video":
                 engine_args.setdefault("vae_tiling", True)
+        elif model["engine"] == "sd.cpp":
+            sd_assets = model.get("assets") or []
+            has_split_dit = any(str(a.get("role") or "") == "diffusion_model" for a in sd_assets if isinstance(a, dict))
+            total_gb = float(model.get("size_bytes") or 0) / GIB
+            encoder_gb = sum(
+                float(a.get("size") or 0) / GIB
+                for a in sd_assets
+                if isinstance(a, dict) and str(a.get("role") or "") in ("llm", "llm_vision", "t5", "t5xxl", "clip", "clip_l", "clip_g")
+            )
+            if has_split_dit or total_gb * 1.15 + 3.5 > gpu["vram_gb"]:
+                engine_args.setdefault("offload_to_cpu", True)
+                engine_args.setdefault("vae_tiling", True)
+                engine_args.setdefault("diffusion_fa", True)
+            if encoder_gb > gpu["vram_gb"] * 0.72:
+                engine_args.setdefault("clip_on_cpu", True)
         spec["schema_version"] = 2
         spec["modality"] = model.get("modality") or "image"
         spec["engine_args"] = engine_args

@@ -1190,6 +1190,173 @@ class SuperviseAndDeployScriptTest(unittest.TestCase):
         self.assertIn("vllm==0.34.0", pip_calls)
         self.assertIn("vllm-omni==0.34.0", pip_calls)
 
+    def test_sd_cpp_multicomponent_llm_render_and_supervise_cmd(self):
+        """验证 sd.cpp 多组件（diffusion_model + llm + llm_vision + embeddings_connectors + vae）渲染与 compat_proxy 端口切分。"""
+        out_dir = self.root / "sd_multi"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        spec = {
+            "schema_version": 2,
+            "gpu_id": "l4",
+            "engine": "sd.cpp",
+            "modality": "image",
+            "model_id": "minimax_h3_image_pruned_w4a8",
+            "compat_proxy": True,
+            "upstream_port": 18081,
+            "assets": [
+                {"role": "diffusion_model", "name": "minimax_h3_image_pruned_w4a8.safetensors", "size": 1000},
+                {"role": "llm", "name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "size": 2000},
+                {"role": "llm_vision", "name": "qwen3vl_vision.safetensors", "size": 300},
+                {"role": "embeddings_connectors", "name": "mmh3_connector.safetensors", "size": 100},
+                {"role": "vae", "name": "minimax_h3_image_vae_fp16.safetensors", "size": 500},
+            ],
+            "engine_args": {
+                "offload_to_cpu": True,
+                "clip_on_cpu": True,
+                "vae_tiling": True,
+                "diffusion_fa": True,
+            },
+        }
+        spec_path = out_dir / "deploy-spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(NINFER_DIR / "render_unified_config.py"), str(spec_path), str(out_dir)],
+            env={**os.environ, "API_TOKEN": "tok-sd-123"},
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sd_cfg = json.loads((out_dir / "sd-server.json").read_text(encoding="utf-8"))
+        self.assertEqual(sd_cfg["port"], 18081)
+        self.assertEqual(sd_cfg["diffusion_model_path"], "/content/models/minimax_h3_image_pruned_w4a8.safetensors")
+        self.assertEqual(sd_cfg["llm_path"], "/content/models/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
+        self.assertEqual(sd_cfg["llm_vision_path"], "/content/models/qwen3vl_vision.safetensors")
+        self.assertEqual(sd_cfg["embeddings_connectors_path"], "/content/models/mmh3_connector.safetensors")
+        self.assertEqual(sd_cfg["vae_path"], "/content/models/minimax_h3_image_vae_fp16.safetensors")
+
+        (out_dir / "compat_proxy.py").write_text("# stub\n", encoding="utf-8")
+        import supervise as sup_mod
+
+        cmd, _ = sup_mod.resolve_serve_command(str(out_dir))
+        self.assertIn("--diffusion-model", cmd)
+        self.assertIn("--llm", cmd)
+        self.assertIn("/content/models/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", cmd)
+        self.assertIn("--llm_vision", cmd)
+        self.assertIn("--embeddings-connectors", cmd)
+        self.assertIn("--vae", cmd)
+        self.assertIn("--listen-port", cmd)
+        self.assertIn("18081", cmd)
+        self.assertIn("--offload-to-cpu", cmd)
+        self.assertIn("--clip-on-cpu", cmd)
+        self.assertIn("--vae-tiling", cmd)
+        self.assertIn("--diffusion-fa", cmd)
+
+        proxy_res = sup_mod.resolve_compat_proxy_command(str(out_dir))
+        self.assertIsNotNone(proxy_res)
+        proxy_cmd, _ = proxy_res
+        self.assertIn("--listen-port", proxy_cmd)
+        self.assertIn("18080", proxy_cmd)
+        self.assertIn("--upstream-port", proxy_cmd)
+        self.assertIn("18081", proxy_cmd)
+
+    def test_deploy_unified_early_abort_on_persistent_health_401(self):
+        """验证 deploy-unified.sh 在服务存活（restarts=0）但本地 /health 持续返 401 时快速早停并拉取远端诊断。"""
+        fake_bin = self.root / "fake_bin_401"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        priv_dir = self.root / "priv_401"
+        (priv_dir / "logs").mkdir(parents=True, exist_ok=True)
+        (priv_dir / "credentials").mkdir(parents=True, exist_ok=True)
+        (priv_dir / "credentials" / "ninfer.env").write_text("API_TOKEN=tok-test-401\n", encoding="utf-8")
+
+        spec_file = priv_dir / "slot-spec.json"
+        spec_file.write_text(
+            json.dumps({
+                "schema_version": 2,
+                "gpu_id": "l4",
+                "engine": "sd.cpp",
+                "modality": "image",
+                "model_id": "test-sd",
+                "model_name": "Test SD",
+                "assets": [{"role": "model", "name": "test_sd.safetensors", "size": 100}],
+            }),
+            encoding="utf-8",
+        )
+        deploy_id_file = self.root / "deploy_id.txt"
+
+        fake_colab = fake_bin / "colab"
+        fake_colab.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                sub="${{1:-}}"
+                shift || true
+                case "$sub" in
+                  sessions)
+                    echo "[l4-ninfer] m-s-fake | Hardware: L4"
+                    exit 0
+                    ;;
+                  upload)
+                    echo "[colab] uploaded $*"
+                    exit 0
+                    ;;
+                  ssh)
+                    cmd="$*"
+                    if [[ "$cmd" == *"pgrep -f '[p]ython3 /content/supervise"* ]]; then
+                      exit 1
+                    fi
+                    if [[ "$cmd" == *"started deploy-"* ]]; then
+                      did="$(printf '%s' "$cmd" | sed -n "s/.*started \\(deploy-[0-9-]*\\).*/\\1/p" | head -n 1)"
+                      printf '%s' "$did" > {str(deploy_id_file)!r}
+                      echo "started $did"
+                      exit 0
+                    fi
+                    if [[ "$cmd" == *"__HEALTH_CODE__"* ]]; then
+                      did="$(cat {str(deploy_id_file)!r} 2>/dev/null || echo deploy-0-0)"
+                      printf '__STATE__=SUPERVISING:%s\\n__ALIVE__=1\\n__HEALTH__=0\\n__HEALTH_CODE__=401\\n__SERVE_RESTARTS__=0\\n__PROXY_RESTARTS__=0\\n__TAIL_START__\\n03:00:00 serve True frpc True restarts=0\\n' "$did"
+                      exit 0
+                    fi
+                    if [[ "$cmd" == *"REMOTE /content/logs/serve.log"* ]]; then
+                      echo "=== REMOTE /content/logs/serve.log ==="
+                      echo "mock sd-server 401 diag"
+                      exit 0
+                    fi
+                    exit 0
+                    ;;
+                  *)
+                    exit 0
+                    ;;
+                esac
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+
+        log_file = priv_dir / "logs" / "deploy-401.log"
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["COLAB_PRIVATE_DIR"] = str(priv_dir)
+        env["NINFER_SESSION"] = "l4-ninfer"
+        env["NINFER_GPU_ID"] = "l4"
+        env["NINFER_DEPLOY_SPEC"] = str(spec_file)
+        env["NINFER_DEPLOY_LOG"] = str(log_file)
+        env["DEPLOY_POLL_INTERVAL"] = "0"
+        env["DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT"] = "2"
+        env["DEPLOY_TIMEOUT_SECONDS"] = "60"
+        env["COLAB_DISABLE_COMPAT_PROXY"] = "1"
+
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        log_txt = log_file.read_text(encoding="utf-8") if log_file.is_file() else ""
+        self.assertNotEqual(proc.returncode, 0, log_txt)
+        self.assertIn("连续 2 次返回 HTTP 401", log_txt)
+        self.assertIn("mock sd-server 401 diag", log_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
