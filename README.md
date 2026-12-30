@@ -39,17 +39,17 @@
 
 ## 界面预览
 
-> 以下截图均由本地全脱敏演示环境生成（示例节点 ID `m-s-demo00000001`、示例余额与公开模型名称，不含任何真实账号、域名、IP 或密钥）。
+> 以下截图均由本地全脱敏演示环境基于 `v6.6.0` 实时采集（示例节点 ID `m-s-demo00000001` / `m-s-demo00000002`、示例邮箱与余额、公开模型名称，不含任何真实账号、域名、IP 或密钥）。
 
 <div align="center">
-  <img src="docs/images/dashboard-dark-island.png" alt="主控驾驶舱与展开灵动状态岛" width="92%" /><br />
-  <sub><b>运行态主驾驶舱 + 悬浮灵动状态岛</b>：云端实例纳管、实时计时、CU 消耗、双保险保活心跳与一键复制入口</sub>
+  <img src="docs/images/dashboard-dark-island.png" alt="主控驾驶舱（深色主题）与展开灵动状态岛" width="92%" /><br />
+  <sub><b>运行态主驾驶舱（深色）+ 展开悬浮灵动状态岛</b>：集群指挥条、双账号独立算力红线、实时计时、CU 消耗、双保险保活心跳与统一路由快捷复制</sub>
 </div>
 
 <br />
 
 <details>
-<summary>点击展开查看更多界面截图（浅色模式 / 模型显存匹配 / CU 止损设置 / 在线热更新 / 手机端适配）</summary>
+<summary>点击展开查看更多界面截图（浅色模式 / 抢占耗时历史 / 显存严格匹配 / 按账号 CU 止损 / 在线热更新 / 手机端 Apple HIG 适配）</summary>
 
 <br />
 
@@ -57,27 +57,31 @@
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/dashboard-light.png" alt="主控驾驶舱（浅色主题）" /><br />
-      <sub><b>主控驾驶舱（浅色）</b>：云端实例接管、多机任务编排与底部悬浮胶囊</sub>
+      <sub><b>主控驾驶舱（浅色）</b>：集群指挥条、按账号算力与策略卡、共享资源与多机任务编排</sub>
     </td>
+    <td align="center" width="50%">
+      <img src="docs/images/timing-history-modal.png" alt="抢占耗时历史与 5 步部署子阶段甘特明细" /><br />
+      <sub><b>抢占耗时历史（v6.6）</b>：SQLite WAL 持久化、按机型均值与上线率对比、5 步部署子阶段甘特明细</sub>
+    </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <img src="docs/images/config-drawer.png" alt="模型与显卡显存严格匹配抽屉" /><br />
-      <sub><b>模型与显卡配置抽屉</b>：6 机型显存水位核算与免排队复用部署</sub>
+      <sub><b>模型与显卡配置抽屉</b>：6 机型显存水位严格核算、自动禁选显存不足机型与错峰轮转提示</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-cu-guard.png" alt="高级设置与按账号 CU 算力自动止损保护" /><br />
+      <sub><b>设置中心 · 按账号 CU 止损</b>：多账号独立最低剩余保底、本轮限耗上限与每日定时自动开抢</sub>
     </td>
   </tr>
   <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/settings-cu-guard.png" alt="设置中心与 CU 算力自动止损保护" /><br />
-      <sub><b>设置中心 · CU 算力止损</b>：最大消耗上限、最低剩余保底与定时停止策略</sub>
-    </td>
     <td align="center" width="50%">
       <img src="docs/images/update-modal.png" alt="在线版本检测与安全远程热更新弹窗" /><br />
-      <sub><b>在线版本检查与热更新</b>：格式化发布说明与不释放 GPU 的原地热重启</sub>
+      <sub><b>在线版本检查与热更新</b>：格式化发布说明与不释放运行中 GPU 的原地热重启</sub>
     </td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2">
-      <img src="docs/images/mobile-dashboard.png" alt="手机端原生 4-Tab 自适应" width="260" /><br />
-      <sub><b>手机端（390px）原生适配</b>：底部 4-Tab 导航与零横向溢出卡片</sub>
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-dashboard.png" alt="手机端 Apple HIG 原生 4-Tab 自适应" width="230" /><br />
+      <sub><b>手机端（390px）Apple HIG 适配</b>：底部 4-Tab 悬浮毛玻璃导航、灵动胶囊与零横向溢出卡片</sub>
     </td>
   </tr>
 </table>
