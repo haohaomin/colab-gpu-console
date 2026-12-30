@@ -1,5 +1,18 @@
 # 更新日志（Changelog）
 
+## [6.8.0] - 2026-12-30
+
+### 新功能与体验增强
+
+- **开源项目极简无弹窗 Star 入口（实时 Star 计数胶囊 + 本机凭据一键静默点亮 + 零拦截直跳仓库）**：
+  - 新增纯 Python 标准库模块 `app/github_star.py`：通过 `GET /repos/{owner}/{repo}` + `ETag` 零配额缓存实时展示公开 Star 总数；后台轻量探测本机 `GITHUB_TOKEN` 或已登录 `gh` CLI（`gh auth status`）。
+  - **极简零打扰交互（`web/index.html`）**：桌面顶栏新增双段紧凑胶囊（`☆ Star | 数量`），更多菜单与移动端偏好区同步提供入口，全程**无验证码、无繁琐授权弹窗**——本机已有 GitHub 凭据时点击 1 下直接后台静默调用 `PUT /user/starred/{owner}/{repo}`（带 `Content-Length: 0`）点亮金色 `★ 已赞`；无本机凭据时直接在同步点击栈打开 GitHub 仓库页，点完切回页面自动刷新最新 Star 总数。
+  - **安全与零令牌落盘（`app/server.py`）**：接入受控制台鉴权与同源 CSRF 保护的 `GET /api/github/star/status` 与 `POST /api/github/star/instant`，`redact_secrets` 扩展覆盖 `ghp_`/`ghu_`/`gho_`/`github_pat_` 脱敏；本地 `github-star.json` 仅按 `0600` 原子写入非敏感状态，绝不保存任何 Token。
+
+### 质量与测试
+
+- 新增 `tests/test_github_star.py`（10 项离线隔离单测，覆盖 `ETag` 304 缓存与短冷却重试、`0600` 零令牌落盘、`GITHUB_TOKEN` 与 `gh` CLI 极速直赞、只读令牌 403 自动降级、HTTP 错误句柄关闭、鉴权/CSRF 与 Node 前端沙盒无弹窗及拦截兜底验证），并将 `app/github_star.py` 纳入 `tests/test_dev_contracts.py` 纯标准库与 `COLAB_PRIVATE_DIR` 机器契约守卫。
+
 ## [6.7.0] - 2026-12-30
 
 ### 新功能与架构升级

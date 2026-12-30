@@ -42,13 +42,14 @@ if _APP_DIR not in sys.path:
 
 import account_pool  # noqa: E402
 import gateway  # noqa: E402
+import github_star  # noqa: E402
 import model_catalog  # noqa: E402
 import timing_history  # noqa: E402
 import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.7.0"
+APP_VERSION = "6.8.0"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -94,6 +95,7 @@ SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 ENDPOINT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{3,120}$")
 _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
 _HF_TOKEN_SECRET_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
+_GH_TOKEN_SECRET_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})\b")
 _GOOGLE_OAUTH_SECRET_RE = re.compile(r"ya29\.[A-Za-z0-9._-]{8,}")
 _KV_SECRET_RE = re.compile(
     r"([\"']?(?:api[_-]?key|token|authorization|secret|password)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}]+",
@@ -107,6 +109,7 @@ def redact_secrets(text):
         return ""
     s = _BEARER_SECRET_RE.sub(r"\1 ***", str(text))
     s = _HF_TOKEN_SECRET_RE.sub("hf_***", s)
+    s = _GH_TOKEN_SECRET_RE.sub("gh_***", s)
     s = _GOOGLE_OAUTH_SECRET_RE.sub("ya29.***", s)
     return _KV_SECRET_RE.sub(r"\1***", s)
 
@@ -6745,6 +6748,9 @@ _SERVER_REEXEC_REQUESTED = threading.Event()
 _UPDATE_MANAGER_LOCK = threading.Lock()
 _UPDATE_MANAGER = None
 _UPDATE_MANAGER_KEY = None
+_GITHUB_STAR_MANAGER_LOCK = threading.Lock()
+_GITHUB_STAR_MANAGER = None
+_GITHUB_STAR_MANAGER_KEY = None
 
 
 def _is_auto_update_enabled(cfg=None):
@@ -6837,6 +6843,17 @@ def get_update_manager():
             )
             _UPDATE_MANAGER_KEY = key
         return _UPDATE_MANAGER
+
+
+def get_github_star_manager():
+    """获取或按当前 PRIVATE_DIR 重建线程安全的 GitHub 点赞管理器。"""
+    global _GITHUB_STAR_MANAGER, _GITHUB_STAR_MANAGER_KEY
+    key = str(PRIVATE_DIR)
+    with _GITHUB_STAR_MANAGER_LOCK:
+        if _GITHUB_STAR_MANAGER is None or _GITHUB_STAR_MANAGER_KEY != key:
+            _GITHUB_STAR_MANAGER = github_star.GitHubStarManager(private_dir=PRIVATE_DIR)
+            _GITHUB_STAR_MANAGER_KEY = key
+        return _GITHUB_STAR_MANAGER
 
 
 def _get_update_check_interval_sec(cfg=None):
@@ -10652,6 +10669,13 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"ok": True, "update": snap})
             return
 
+        if path == "/api/github/star/status":
+            qs = urllib.parse.parse_qs(url.query)
+            force = str((qs.get("force") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            snap = get_github_star_manager().get_status(force=force)
+            self.send_json({"ok": True, "star": snap})
+            return
+
         # 严格 404，绝不回落到静态目录读取 private/credentials/* 等敏感文件
         self.send_json({"ok": False, "msg": "Not Found"}, status=404)
 
@@ -11017,6 +11041,13 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 auto_update_enabled=_is_auto_update_enabled(),
             )
             self.send_json({"ok": ok, "msg": msg, "update": snap}, status=st_code)
+            return
+
+        if url.path in ("/api/github/star/instant", "/api/github/star/start"):
+            res = get_github_star_manager().instant_star()
+            if res.get("msg"):
+                res["msg"] = redact_secrets(res["msg"])
+            self.send_json(res, status=200)
             return
 
         if url.path == "/api/action":

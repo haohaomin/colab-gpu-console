@@ -4274,7 +4274,7 @@ body.config-drawer-open {
 
 /* 极窄屏（<= 440px，独立顶层媒体查询，兼容全部 iOS Safari / 移动端 WebView） */
 @media (max-width: 440px) {
-  #mobTopBalancePill, #btnTopGithubRepo {
+  #mobTopBalancePill, #btnTopGithubRepo, #githubStarSplit {
     display: none !important;
   }
   .orb-backdrop:not(.open) .island-compact-meta {
@@ -4790,15 +4790,63 @@ body.config-drawer-open {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 9px;
 }
+.github-star-split {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--radius-sm);
+}
+.github-star-split .btn-github-star {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: none;
+  padding: 4px 9px;
+  gap: 5px;
+  font-weight: 650;
+}
+.github-star-split .btn-github-star .star-svg {
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  stroke-width: 2;
+  fill: none;
+  flex-shrink: 0;
+  transition: transform 0.18s ease, fill 0.18s ease;
+}
+.github-star-split .btn-github-star:hover .star-svg {
+  transform: scale(1.12);
+}
+.github-star-split .btn-github-star.is-starred {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+.github-star-split .btn-github-star.is-starred .star-svg {
+  fill: var(--warn);
+  stroke: var(--warn);
+}
 .btn-github-link {
   text-decoration: none;
   padding: 4px 8px;
+  gap: 5px;
+}
+.github-star-split .btn-github-link {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
 }
 .btn-github-link svg {
   width: 15px;
   height: 15px;
   fill: currentColor;
   flex-shrink: 0;
+}
+.github-star-count {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--muted);
+  display: none;
+}
+.github-star-count.show {
+  display: inline;
 }
 @media (max-width: 640px) {
   #settingsTitle .pill {
@@ -7636,7 +7684,7 @@ main.container {
     flex-wrap: nowrap;
     gap: 8px;
   }
-  #btnTopGithubRepo {
+  #btnTopGithubRepo, #githubStarSplit {
     display: none !important;
   }
   #mobTopBalancePill {
@@ -8936,7 +8984,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.7.0</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.8.0</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -8974,9 +9022,16 @@ main.container {
           <span class="dirty-dot" id="settingsDirtyDot"></span>
         </button>
 
-        <a class="btn btn-sm btn-github-link" id="btnTopGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" title="打开 GitHub 开源仓库（查看源码、文档或点 Star）" aria-label="GitHub 开源仓库">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.18-.02-2.14-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11.04 11.04 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
-        </a>
+        <div class="github-star-split" id="githubStarSplit">
+          <button type="button" class="btn btn-sm btn-github-star" id="btnTopGithubStar" title="给开源项目点 Star（支持本机 GitHub 凭据一键直赞，否则直达仓库页）" aria-label="给开源项目点赞 Star">
+            <svg class="star-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            <span id="topGithubStarLabel">Star</span>
+          </button>
+          <a class="btn btn-sm btn-github-link" id="btnTopGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" title="打开 GitHub 开源仓库（查看源码、文档与发布记录）" aria-label="GitHub 开源仓库">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.18-.02-2.14-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11.04 11.04 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+            <span class="github-star-count mono" id="topGithubStarCount"></span>
+          </a>
+        </div>
 
         <!-- 更多菜单：收纳主题、提示音、连通自检、远端日志，保持顶栏极简不折行 -->
         <div class="top-more-wrap" id="topMoreWrap">
@@ -9003,7 +9058,8 @@ main.container {
             <button type="button" class="btn btn-sm" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">📟 远端日志</button>
             <button type="button" class="btn btn-sm" id="btnMobileMenuHistory" title="查看每台机器历史抢占与部署各阶段耗时统计及保留策略">⏱ 抢占耗时历史</button>
             <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" style="display:none;" title="检查 GitHub 远程最新版本或一键在线热更新">🔄 检查更新</button>
-            <a class="btn btn-sm" id="btnMenuGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">⭐ GitHub 开源仓库 ↗</a>
+            <button type="button" class="btn btn-sm" id="btnMenuGithubStar" title="一键为开源项目自动点 Star">⭐ 点赞支持项目（Star）</button>
+            <a class="btn btn-sm" id="btnMenuGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📦 GitHub 开源仓库 ↗</a>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuOrb">🏝️ 展开/收起灵动岛</button>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSettings">⚙️ 高级设置</button>
           </div>
@@ -9240,7 +9296,14 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.7.0 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.8.0 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefGithubStar">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">⭐ 为开源项目点 Star</span>
+                <span class="ios-mob-row-sub">一键支持开源项目 · 无弹窗不打扰</span>
+              </div>
+              <span class="ios-mob-row-trail mono" id="iosMobStarVal">Star ›</span>
             </button>
             <a class="ios-mob-row" id="btnIosPrefGithub" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer">
               <div class="ios-mob-row-body">
@@ -10935,7 +10998,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.7.0",
+  version: "6.8.0",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -22821,6 +22884,162 @@ document.addEventListener("DOMContentLoaded", () => {
       renderUpdateUI();
     }
   });
+
+  /* ===== GitHub 开源项目极简无弹窗 Star（有本机凭据 1 下直赞，否则零拦截直跳仓库页） ===== */
+  const GithubStarState = {
+    info: null,
+    loading: false,
+    busy: false,
+    pendingVisibilityRefresh: false,
+  };
+
+  function resolveGithubStarRepoUrl() {
+    const rawRepo = String(GithubStarState.info?.repo || "");
+    const repo = /^[A-Za-z0-9._-]{1,80}\/[A-Za-z0-9._-]{1,100}$/.test(rawRepo)
+      ? rawRepo
+      : "panda-z519/colab-gpu-console";
+    return { repo, repoUrl: `https://github.com/${repo}` };
+  }
+
+  function formatStarCountShort(cnt) {
+    if (cnt === null || cnt === undefined || cnt === "") return "";
+    const n = Number(cnt);
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n >= 10000) return `${(n / 1000).toFixed(1)}k`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+    return String(Math.round(n));
+  }
+
+  function renderGithubStarUI() {
+    const info = GithubStarState.info || {};
+    const { repo, repoUrl } = resolveGithubStarRepoUrl();
+    const starred = Boolean(info.starred);
+    const hasCount = typeof info.stargazers_count === "number" && Number.isFinite(info.stargazers_count) && info.stargazers_count >= 0;
+    const countShort = hasCount ? formatStarCountShort(info.stargazers_count) : "";
+
+    ["btnTopGithubRepo", "btnMenuGithubRepo", "btnIosPrefGithub"].forEach(id => {
+      const a = document.getElementById(id);
+      if (a && a.tagName === "A") a.href = repoUrl;
+    });
+
+    const topBtn = document.getElementById("btnTopGithubStar");
+    const topLabel = document.getElementById("topGithubStarLabel");
+    const topCnt = document.getElementById("topGithubStarCount");
+    if (topBtn) {
+      topBtn.classList.toggle("is-starred", starred);
+      topBtn.disabled = Boolean(GithubStarState.busy);
+      topBtn.title = starred
+        ? `已为 ${repo} 点赞 Star（点击打开仓库页）`
+        : (info.can_instant_star
+          ? `点击直接为 ${repo} 自动点 Star`
+          : `打开 ${repo} GitHub 仓库页点 Star`);
+    }
+    if (topLabel) topLabel.textContent = GithubStarState.busy ? "点赞中…" : (starred ? "已赞" : "Star");
+    if (topCnt) {
+      topCnt.textContent = countShort;
+      topCnt.classList.toggle("show", Boolean(countShort));
+    }
+
+    const menuBtn = document.getElementById("btnMenuGithubStar");
+    if (menuBtn) {
+      menuBtn.disabled = Boolean(GithubStarState.busy);
+      menuBtn.textContent = starred
+        ? `★ 已点赞支持${countShort ? ` (${countShort})` : ""}`
+        : `⭐ 点赞支持项目${countShort ? ` (${countShort})` : ""}`;
+    }
+
+    const mobVal = document.getElementById("iosMobStarVal");
+    if (mobVal) {
+      mobVal.textContent = starred
+        ? `已赞${countShort ? ` · ★ ${countShort}` : ""} ›`
+        : `${countShort ? `★ ${countShort}` : "Star"} ›`;
+    }
+  }
+
+  async function fetchGithubStarStatus(force = false) {
+    if (GithubStarState.loading && !force) return GithubStarState.info;
+    GithubStarState.loading = true;
+    try {
+      const res = await apiRequest(`/api/github/star/status${force ? "?force=1" : ""}`);
+      if (res && res.star) {
+        GithubStarState.info = res.star;
+      }
+      return GithubStarState.info;
+    } catch (_) {
+      return GithubStarState.info;
+    } finally {
+      GithubStarState.loading = false;
+      renderGithubStarUI();
+    }
+  }
+
+  function openGithubRepoTab(url, okToast) {
+    const win = window.open(url, "_blank", "noopener,noreferrer");
+    if (win) {
+      GithubStarState.pendingVisibilityRefresh = true;
+      showToast(okToast);
+      return true;
+    }
+    showToast("浏览器拦截了新标签页，请点击右侧 GitHub 图标前往仓库页点 Star");
+    return false;
+  }
+
+  function handleGithubStarClick() {
+    if (GithubStarState.busy) return;
+    const info = GithubStarState.info || {};
+    const { repoUrl } = resolveGithubStarRepoUrl();
+
+    // 1) 无本机凭据（绝大多数浏览器/Docker 用户）或已点过赞：直接在同步点击栈打开 GitHub 仓库页，绝不被浏览器拦截弹窗
+    if (!info.can_instant_star || info.starred) {
+      openGithubRepoTab(
+        repoUrl,
+        info.starred ? "感谢支持！已打开 GitHub 开源仓库 ↗" : "已打开 GitHub 仓库页，欢迎顺手点个 Star ⭐"
+      );
+      return;
+    }
+
+    // 2) 本机已登录 gh CLI 或配置了 GITHUB_TOKEN：1 下无感后台静默点 Star
+    GithubStarState.busy = true;
+    renderGithubStarUI();
+    apiRequest("/api/github/star/instant", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }).then(res => {
+      if (res && res.star) GithubStarState.info = res.star;
+      if (res?.status === "starred") {
+        showToast(res.msg || "感谢支持！已自动点亮 Star ⭐");
+        return;
+      }
+      // 兜底：若本机凭据恰好失效/缺权限，回落打开仓库页（并检测浏览器弹窗拦截）
+      const targetUrl = /^https:\/\/github\.com\//i.test(String(res?.repo_url || "")) ? String(res.repo_url) : repoUrl;
+      openGithubRepoTab(targetUrl, res?.msg || "已打开 GitHub 仓库页，欢迎顺手点个 Star ⭐");
+    }).catch(() => {
+      openGithubRepoTab(repoUrl, "已打开 GitHub 仓库页，欢迎顺手点个 Star ⭐");
+    }).finally(() => {
+      GithubStarState.busy = false;
+      renderGithubStarUI();
+    });
+  }
+
+  document.getElementById("btnTopGithubStar")?.addEventListener("click", () => {
+    handleGithubStarClick();
+  });
+  document.getElementById("btnMenuGithubStar")?.addEventListener("click", () => {
+    document.getElementById("topMoreMenu")?.classList.remove("open");
+    handleGithubStarClick();
+  });
+  document.getElementById("btnIosPrefGithubStar")?.addEventListener("click", () => {
+    handleGithubStarClick();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && GithubStarState.pendingVisibilityRefresh) {
+      GithubStarState.pendingVisibilityRefresh = false;
+      fetchGithubStarStatus(true).catch(() => {});
+    }
+  });
+
+  // 页面加载后立即异步获取一次公开 Star 总数与本机直通能力（不阻塞首屏）
+  fetchGithubStarStatus(false).catch(() => {});
 });
 </script>
 </body>

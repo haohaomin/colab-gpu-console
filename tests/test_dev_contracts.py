@@ -30,6 +30,7 @@ APPROVED_EXTERNAL_IMPORTS = {
 STRICT_STDLIB_ONLY_FILES = (
     "app/engine_capabilities.py",
     "app/gateway.py",
+    "app/github_star.py",
     "app/model_catalog.py",
     "app/timing_history.py",
     "app/updater.py",
@@ -39,6 +40,7 @@ STRICT_STDLIB_ONLY_FILES = (
 PRIVATE_DIR_AWARE_FILES = (
     "app/server.py",
     "app/account_pool.py",
+    "app/github_star.py",
     "app/timing_history.py",
     "scripts/dev-local.sh",
     "scripts/ninfer/daily-window.sh",

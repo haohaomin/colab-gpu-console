@@ -236,6 +236,7 @@
 | `tests/test_timing_history.py` | SQLite WAL 阶段耗时持久化、多进程并发写、跨轮日志防串读、僵尸封口、TTL/条数清理与活跃保护、`/api/history/*` 鉴权/CSRF 与前端沙盒 |
 | `tests/test_local_isolation.py` | `scripts/dev-local.sh` 端口/目录/哨兵/进程护栏、`COLAB_DEV_TEST_MODE=1` 禁热更新 |
 | `tests/test_updater.py` | GitHub Releases 检查、ETag、白名单解压、依赖变更检测、回滚与热重启 |
+| `tests/test_github_star.py` | 开源项目极简无弹窗 Star（ETag 计数缓存、`0600` 零令牌落盘、本机 `GITHUB_TOKEN`/`gh` CLI 无感直赞、无凭据直跳、鉴权/CSRF 与 Node 前端沙盒） |
 | `scripts/ninfer/tests/test_cache.py` | Drive 原生缓存恢复、磁盘水位与回传逻辑 |
 | `scripts/ninfer/tests/test_management.py` | `colab_state.py` 只读探针、`OCCUPIED`/`UNKNOWN` 判定、调度与保活脚本管理 |
 | `scripts/ninfer/tests/test_media_deploy.py` | `sd.cpp` / `vLLM-Omni` 配置渲染、独立 venv 创建回退与远端部署脚本 |
