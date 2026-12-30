@@ -2841,6 +2841,13 @@ main.container > .log-card { order: 4; scroll-margin-top: 76px; }
   min-width: 0;
   overflow: hidden;
 }
+.top-status-pills > *,
+.top-status-pills > .save-state-badge {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .top-pill {
   display: inline-flex;
   align-items: center;
@@ -2855,6 +2862,9 @@ main.container > .log-card { order: 4; scroll-margin-top: 76px; }
   color: var(--muted);
   cursor: pointer;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: inherit;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
@@ -2863,11 +2873,61 @@ main.container > .log-card { order: 4; scroll-margin-top: 76px; }
 .top-pill.warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-border); }
 .top-pill.err { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
 .top-pill.accent { background: var(--accent-bg); color: var(--accent-text); border-color: var(--accent-border); }
+/* 桌面顶栏按异常驱动去重：常态健康 Drive、路由药丸（下方概览/共享资源/灵动岛已有 3 处复制入口）与静态已同步徽章不占顶栏 */
+#topPillDrive:not(.warn):not(.err),
+#topPillGateway,
+#globalSaveBadge:not(.is-saving):not(.is-dirty):not(.is-error) {
+  display: none;
+}
+#topPillColab::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
 
 .top-controls {
   flex-wrap: nowrap;
   gap: 6px;
   flex-shrink: 0;
+}
+.top-ctrl-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+.top-icon-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  position: relative;
+}
+.top-icon-btn .top-icon-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+#btnTopStatusOrb.has-activity::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .top-more-wrap {
   position: relative;
@@ -3182,9 +3242,38 @@ body.config-drawer-open {
   display: none;
 }
 
-/* 桌面端较窄宽度（769px~1080px）精简状态药丸防挤压 */
-@media (max-width: 1080px) {
-  .top-pill-route { display: none; }
+/* 仅限桌面端（>= 769px）统一顶栏右侧按钮 30px 跨平台齐平，避免高特异性泄漏到 <= 768px 手机端 */
+@media (min-width: 769px) {
+  header.topbar .top-controls > .btn-sm,
+  header.topbar #githubStarSplit .btn-sm,
+  header.topbar #btnTopMore {
+    height: 30px;
+    box-sizing: border-box;
+  }
+}
+
+/* 桌面端分屏窄宽度（769px~960px）收敛次要状态胶囊与 Star 胶囊（更多菜单内常驻等价入口），确保 769px 极限叠加态零溢出且与 <=768px 手机端零串扰 */
+@media (min-width: 769px) and (max-width: 960px) {
+  header.topbar {
+    padding: 8px 14px;
+    gap: 8px;
+  }
+  #topPillDrive,
+  #globalSaveBadge:not(.is-error),
+  .top-ctrl-divider,
+  #githubStarSplit {
+    display: none;
+  }
+  header.topbar .brand-title .dev-test-pill.is-dev-mode {
+    font-size: 0;
+    padding: 2px 6px;
+    gap: 4px;
+  }
+  header.topbar .brand-title .dev-test-pill.is-dev-mode::after {
+    content: "测试";
+    font-size: 10.5px;
+    line-height: 1.2;
+  }
 }
 
 /* ===== 手机端全面适配（<= 768px，重点打磨 375px / 390px，彻底消除嵌套 @media 兼容性问题） ===== */
@@ -3510,7 +3599,7 @@ body.config-drawer-open {
   .top-status-pills {
     display: none;
   }
-  #btnOpenSetup, #btnOpenSettings, #btnTopStatusOrb {
+  #btnOpenSetup, #btnOpenSettings, #btnTopStatusOrb, .top-ctrl-divider {
     display: none;
   }
   .mobile-only-inline {
@@ -4832,12 +4921,17 @@ body.config-drawer-open {
 .github-star-split .btn-github-link {
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
+  background: var(--surface-subtle);
+  padding: 4px 7px;
 }
 .btn-github-link svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   fill: currentColor;
   flex-shrink: 0;
+}
+.btn-github-link.has-count svg {
+  display: none;
 }
 .github-star-count {
   font-size: 11.5px;
@@ -8984,7 +9078,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.8.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.8.2</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -9007,10 +9101,10 @@ main.container {
         <button type="button" class="top-pill mobile-only-inline mono" id="mobTopBalancePill" title="查看账号与算力余额">CU --</button>
         <button type="button" class="btn btn-primary btn-sm mobile-only-inline" id="btnMobileAddMachine">＋ 加机器</button>
 
-        <button type="button" class="btn btn-sm btn-orb-top" id="btnTopStatusOrb" title="随时展开或收起底部悬浮灵动状态岛（有机器/任务时也会自动浮现）"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg><span>灵动岛</span></button>
-        <button type="button" class="btn btn-sm" id="btnOpenTimingHistory" title="查看每台机器历史抢占与部署各阶段耗时统计及保留期设置">
+        <button type="button" class="btn btn-sm btn-orb-top top-icon-btn" id="btnTopStatusOrb" title="展开或收起底部悬浮灵动状态岛"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg><span class="top-icon-label">灵动岛</span></button>
+        <button type="button" class="btn btn-sm top-icon-btn" id="btnOpenTimingHistory" title="抢占耗时历史：查看各阶段耗时统计与保留策略" aria-label="抢占耗时历史">
           <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
-          历史
+          <span class="top-icon-label">历史</span>
         </button>
         <button type="button" class="btn btn-sm" id="btnOpenSetup" title="在网页中直接配置 Colab 登录授权、Google Drive 云盘与访问入口">
           账号与云盘
@@ -9021,6 +9115,8 @@ main.container {
           设置
           <span class="dirty-dot" id="settingsDirtyDot"></span>
         </button>
+
+        <span class="top-ctrl-divider" aria-hidden="true"></span>
 
         <div class="github-star-split" id="githubStarSplit">
           <button type="button" class="btn btn-sm btn-github-star" id="btnTopGithubStar" title="给开源项目点 Star（支持本机 GitHub 凭据一键直赞，否则直达仓库页）" aria-label="给开源项目点赞 Star">
@@ -9296,7 +9392,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.8.1 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.8.2 ›</span>
             </button>
             <button type="button" class="ios-mob-row" id="btnIosPrefGithubStar">
               <div class="ios-mob-row-body">
@@ -10998,7 +11094,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.8.1",
+  version: "6.8.2",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -12034,12 +12130,17 @@ function syncOrbTriggerButtons() {
   const canShow = canShowStatusOrb();
   const topOrbBtn = document.getElementById("btnTopStatusOrb");
   if (topOrbBtn) {
+    const orbActivity = hasAutoOrbActivity();
     topOrbBtn.classList.toggle("is-active", Boolean(App.orbOpen || canShow));
+    topOrbBtn.classList.toggle("has-activity", Boolean(orbActivity));
     topOrbBtn.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
     const topOrbLabel = topOrbBtn.querySelector("span");
-    const orbTxt = App.orbOpen ? "收起灵动岛" : (hasAutoOrbActivity() ? "灵动岛 ●" : "灵动岛");
+    const orbTxt = App.orbOpen ? "收起灵动岛" : (orbActivity ? "灵动岛 ●" : "灵动岛");
     if (topOrbLabel) setTextIfChanged(topOrbLabel, orbTxt);
     else setTextIfChanged(topOrbBtn, orbTxt);
+    topOrbBtn.title = App.orbOpen
+      ? "收起底部悬浮灵动状态岛"
+      : (orbActivity ? "灵动岛有活跃运行状态，点击展开" : "展开底部悬浮灵动状态岛");
   }
   const mobMenuOrbBtn = document.getElementById("btnMobileMenuOrb");
   if (mobMenuOrbBtn) {
@@ -14987,14 +15088,15 @@ function syncTopStatusPills() {
   const mobKa = document.getElementById("mobPillKeepalive");
   const mobAccDot = document.getElementById("mobAccountNeedDot");
 
-  // 1. Colab 状态（多账号聚合展示，单账号简洁展示）
+  // 1. Colab 状态（桌面顶栏精简为紧凑单枚余额胶囊，避免与下方卡片重复挤压）
   const acctsPool = getAccountsPool();
   const isMultiAccts = acctsPool.length > 1;
   let colabCls = "top-pill";
   let colabTxt = "Colab: 检测中";
+  let topColabTxt = "检测中";
   let balShort = "CU --";
   if (!App.online) {
-    colabCls = "top-pill err"; colabTxt = "后端离线"; balShort = "离线";
+    colabCls = "top-pill err"; colabTxt = "后端离线"; topColabTxt = "后端离线"; balShort = "离线";
   } else if (isMultiAccts) {
     const readyCnt = acctsPool.filter(a => {
       const rd = getAccountReadiness(a);
@@ -15004,16 +15106,22 @@ function syncTopStatusPills() {
     const cuStr = formatRoundedCu(totBal);
     colabCls = pf.colabOk ? "top-pill ok" : (readyCnt > 0 ? "top-pill warn" : "top-pill err");
     colabTxt = `账号 ${readyCnt}/${acctsPool.length} · ${cuStr} CU`;
+    topColabTxt = `${readyCnt}/${acctsPool.length} · ${cuStr} CU`;
     balShort = `${cuStr} CU`;
   } else if (App.authHealth && !App.authHealth.ok) {
-    colabCls = "top-pill err"; colabTxt = "Colab: 需登录"; balShort = "需登录";
+    colabCls = "top-pill err"; colabTxt = "Colab: 需登录"; topColabTxt = "需登录"; balShort = "需登录";
   } else if (App.usage?.known) {
     const cu = formatRoundedCu(App.usage.balance);
     colabCls = pf.colabOk ? "top-pill ok" : "top-pill warn";
     colabTxt = `Colab: ${cu} CU`;
+    topColabTxt = `${cu} CU`;
     balShort = `${cu} CU`;
   }
-  if (topColab) { setClassIfChanged(topColab, colabCls); setTextIfChanged(topColab, colabTxt); }
+  if (topColab) {
+    setClassIfChanged(topColab, `${colabCls} mono`);
+    setTextIfChanged(topColab, topColabTxt);
+    topColab.title = `${colabTxt}（点击打开账号池与准入体检）`;
+  }
   if (mobColab) { setClassIfChanged(mobColab, colabCls); setTextIfChanged(mobColab, colabTxt); }
   if (mobBal) { setClassIfChanged(mobBal, `${colabCls} mobile-only-inline mono`); setTextIfChanged(mobBal, balShort); }
 
@@ -22171,8 +22279,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (pillBtn) {
       pillBtn.classList.toggle("has-update", hasUpdate);
       if (hasUpdate) {
-        pillBtn.innerHTML = `<span class="upd-dot" aria-hidden="true"></span>v${escapeHtml(curVer)} → v${escapeHtml(latestVer)}`;
-        pillBtn.title = `发现新版本 v${latestVer}，点击查看更新说明并一键在线升级`;
+        pillBtn.innerHTML = `<span class="upd-dot" aria-hidden="true"></span>新 v${escapeHtml(latestVer)}`;
+        pillBtn.title = `发现新版本 v${latestVer}（当前 v${curVer}），点击查看更新说明并一键在线升级`;
       } else {
         pillBtn.textContent = `v${curVer}`;
         pillBtn.title = `当前版本 v${curVer}，点击检查远程更新`;
@@ -22925,6 +23033,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const topBtn = document.getElementById("btnTopGithubStar");
     const topLabel = document.getElementById("topGithubStarLabel");
     const topCnt = document.getElementById("topGithubStarCount");
+    const topRepo = document.getElementById("btnTopGithubRepo");
     if (topBtn) {
       topBtn.classList.toggle("is-starred", starred);
       topBtn.disabled = Boolean(GithubStarState.busy);
@@ -22938,6 +23047,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (topCnt) {
       topCnt.textContent = countShort;
       topCnt.classList.toggle("show", Boolean(countShort));
+    }
+    if (topRepo) {
+      topRepo.classList.toggle("has-count", Boolean(countShort));
     }
 
     const menuBtn = document.getElementById("btnMenuGithubStar");
