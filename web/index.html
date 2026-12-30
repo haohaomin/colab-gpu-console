@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Colab 算力驾驶舱 · 智能模型与多机型自动调度</title>
 <script>
 // 首屏零闪烁主题初始化：默认跟随系统，记住用户手动选择
@@ -6870,6 +6870,1393 @@ main.container {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ===== 移动端 iOS 原生风格重设计（仅 <= 768px 生效，桌面端 > 768px 零改动） ===== */
+.ios-mob-only {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  :root,
+  [data-theme="light"] {
+    --ios-bg: #f2f2f7;
+    --ios-cell: #ffffff;
+    --ios-tile-bg: #f2f2f7;
+    --ios-elevated: #ffffff;
+    --ios-label: #000000;
+    --ios-label-2: rgba(60, 60, 67, 0.78);
+    --ios-label-3: rgba(60, 60, 67, 0.36);
+    --ios-grabber: rgba(60, 60, 67, 0.24);
+    --ios-sep: rgba(60, 60, 67, 0.22);
+    --ios-fill: rgba(120, 120, 128, 0.18);
+    --ios-fill-2: rgba(120, 120, 128, 0.12);
+    --ios-seg-track: rgba(118, 118, 128, 0.12);
+    --ios-seg-sel: #ffffff;
+    --ios-switch-off: #e5e5ea;
+    --ios-accent: #007aff;
+    --ios-accent-fill: #0071ec;
+    --ios-accent-text: #0058bd;
+    --ios-accent-tint: rgba(0, 122, 255, 0.12);
+    --ios-green: #34c759;
+    --ios-green-text: #006e24;
+    --ios-green-tint: rgba(52, 199, 89, 0.14);
+    --ios-orange: #ff9500;
+    --ios-orange-text: #964b00;
+    --ios-orange-tint: rgba(255, 149, 0, 0.14);
+    --ios-red: #ff3b30;
+    --ios-red-fill: #de332a;
+    --ios-red-text: #b81d15;
+    --ios-red-tint: rgba(255, 59, 48, 0.13);
+    --ios-glass-bg: rgba(255, 255, 255, 0.94);
+    --ios-glass-border: rgba(255, 255, 255, 0.86);
+    --ios-glass-outer: rgba(0, 0, 0, 0.09);
+    --ios-glass-shadow: 0 10px 30px -6px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.08);
+  }
+
+  [data-theme="dark"] {
+    --ios-bg: #000000;
+    --ios-cell: #1c1c1e;
+    --ios-tile-bg: #26262a;
+    --ios-elevated: #2c2c2e;
+    --ios-label: #ffffff;
+    --ios-label-2: rgba(235, 235, 245, 0.72);
+    --ios-label-3: rgba(235, 235, 245, 0.36);
+    --ios-grabber: rgba(235, 235, 245, 0.28);
+    --ios-sep: rgba(84, 84, 88, 0.58);
+    --ios-fill: rgba(120, 120, 128, 0.34);
+    --ios-fill-2: rgba(120, 120, 128, 0.24);
+    --ios-seg-track: rgba(118, 118, 128, 0.24);
+    --ios-seg-sel: #636366;
+    --ios-switch-off: #39393d;
+    --ios-accent: #0a84ff;
+    --ios-accent-fill: #0974df;
+    --ios-accent-text: #4da6ff;
+    --ios-accent-tint: rgba(10, 132, 255, 0.18);
+    --ios-green: #30d158;
+    --ios-green-text: #4ce072;
+    --ios-green-tint: rgba(48, 209, 88, 0.18);
+    --ios-orange: #ff9f0a;
+    --ios-orange-text: #ffb340;
+    --ios-orange-tint: rgba(255, 159, 10, 0.18);
+    --ios-red: #ff453a;
+    --ios-red-fill: #d83b31;
+    --ios-red-text: #ff6961;
+    --ios-red-tint: rgba(255, 69, 58, 0.18);
+    --ios-glass-bg: rgba(28, 28, 32, 0.93);
+    --ios-glass-border: rgba(255, 255, 255, 0.16);
+    --ios-glass-outer: rgba(255, 255, 255, 0.10);
+    --ios-glass-shadow: 0 12px 34px -4px rgba(0, 0, 0, 0.68);
+  }
+
+  html,
+  body {
+    background: var(--ios-bg);
+    color: var(--ios-label);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* 底部安全渐隐幕：彻底封死悬浮 4-Tab 底栏与活动条之间的狭缝，杜绝底层文字穿帮 */
+  body::after {
+    content: "";
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(92px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(to top, var(--ios-bg) 68%, transparent);
+    pointer-events: none;
+    z-index: 48;
+  }
+  body.island-mounted::after {
+    height: calc(144px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(to top, var(--ios-bg) 78%, transparent);
+  }
+
+  /* 1. 顶部 iOS 导航栏（默认通透融入背景，滚动后呈现毛玻璃与左对齐紧凑标题） */
+  .sticky-dock {
+    background: transparent;
+    border-bottom: 0.5px solid transparent;
+    box-shadow: none;
+    padding-top: env(safe-area-inset-top, 0px);
+    transition: background-color 200ms cubic-bezier(0.32, 0.72, 0, 1), border-color 200ms ease;
+  }
+  body.ios-nav-scrolled .sticky-dock {
+    background: var(--ios-glass-bg);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    border-bottom-color: var(--ios-sep);
+  }
+  header.topbar {
+    min-height: 50px;
+    padding: 4px 16px;
+    position: relative;
+    gap: 8px;
+  }
+  header.topbar .brand-mark,
+  header.topbar .brand-sub {
+    display: none;
+  }
+  header.topbar .brand {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    gap: 6px;
+  }
+  header.topbar .brand > div {
+    min-width: 0;
+    overflow: hidden;
+  }
+  header.topbar .brand-title {
+    font-size: 0;
+    gap: 6px;
+    min-width: 0;
+  }
+  header.topbar .brand-title .dev-test-pill.is-dev-mode {
+    display: inline-flex !important;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--ios-orange-tint);
+    color: var(--ios-orange-text);
+    border: none;
+  }
+  .ios-nav-inline-title {
+    display: block;
+    position: absolute;
+    left: 16px;
+    top: 50%;
+    transform: translateY(calc(-50% + 4px));
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--ios-label);
+    opacity: 0;
+    pointer-events: none;
+    white-space: nowrap;
+    transition: opacity 180ms ease, transform 180ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  body.ios-nav-scrolled .ios-nav-inline-title {
+    opacity: 1;
+    transform: translateY(-50%);
+  }
+  body.ios-nav-scrolled header.topbar .brand {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .top-controls {
+    margin-left: auto;
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  #btnTopGithubRepo {
+    display: none !important;
+  }
+  #mobTopBalancePill {
+    display: inline-flex !important;
+    min-height: 36px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: none;
+    background: var(--ios-accent-tint);
+    color: var(--ios-accent-text);
+    font-size: 12.5px;
+    font-weight: 650;
+    position: relative;
+  }
+  #mobTopBalancePill.ok {
+    background: var(--ios-green-tint);
+    color: var(--ios-green-text);
+  }
+  #mobTopBalancePill.warn {
+    background: var(--ios-orange-tint);
+    color: var(--ios-orange-text);
+  }
+  #mobTopBalancePill.err {
+    background: var(--ios-red-tint);
+    color: var(--ios-red-text);
+  }
+  #btnMobileAddMachine {
+    min-height: 36px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: none;
+    background: var(--ios-accent-fill);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    position: relative;
+  }
+  #btnMobileAddMachine::after,
+  #btnTopMore::after,
+  #mobTopBalancePill::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  #btnTopMore {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: none;
+    background: var(--ios-fill-2);
+    color: var(--ios-accent-text);
+    font-size: 16px;
+    font-weight: 700;
+    position: relative;
+  }
+  #btnTopCheckUpdate {
+    display: inline-flex !important;
+  }
+  .top-more-menu {
+    background: var(--ios-elevated);
+    border: 0.5px solid var(--ios-sep);
+    border-radius: 18px;
+    box-shadow: var(--ios-glass-shadow);
+    padding: 10px;
+    min-width: 244px;
+  }
+  .top-more-menu .btn {
+    min-height: 44px;
+    border-radius: 11px;
+    font-size: 14px;
+    color: var(--ios-label);
+  }
+  .mobile-status-ribbon {
+    display: none;
+  }
+
+  /* 2. 主容器安全留白（覆盖双悬浮栏与底部安全区，彻底防遮挡） */
+  main.container {
+    padding: 4px 16px calc(118px + env(safe-area-inset-bottom, 0px));
+    gap: 14px;
+    max-width: 100%;
+  }
+  body.island-mounted main.container {
+    padding-bottom: calc(196px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 3. 分舱 Large Title 头部与手机专属卡片 */
+  .ios-mob-header {
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 2px 2px 2px;
+  }
+  .ios-mob-large-title {
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    color: var(--ios-label);
+  }
+  .ios-mob-large-sub {
+    font-size: 13px;
+    color: var(--ios-label-2);
+    margin-top: 2px;
+  }
+  .ios-mob-head-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--ios-fill-2);
+    color: var(--ios-label-2);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .ios-mob-head-badge.ok {
+    background: var(--ios-green-tint);
+    color: var(--ios-green-text);
+  }
+  .ios-mob-head-badge.accent {
+    background: var(--ios-accent-tint);
+    color: var(--ios-accent-text);
+  }
+  .ios-mob-head-badge.warn {
+    background: var(--ios-orange-tint);
+    color: var(--ios-orange-text);
+  }
+  .ios-mob-head-badge.err {
+    background: var(--ios-red-tint);
+    color: var(--ios-red-text);
+  }
+
+  /* 4. 零 DOM 搬家：基于 body[data-mobile-tab] 的 4-Tab 独立分舱显隐 */
+  body[data-mobile-tab="machines"] #iosMobHeadMachines,
+  body:not([data-mobile-tab]) #iosMobHeadMachines {
+    display: flex;
+  }
+  body[data-mobile-tab="machines"] #accountQuotaSection,
+  body[data-mobile-tab="machines"] #sharedResourcesCard,
+  body[data-mobile-tab="machines"] #progressCard,
+  body:not([data-mobile-tab]) #accountQuotaSection,
+  body:not([data-mobile-tab]) #sharedResourcesCard,
+  body:not([data-mobile-tab]) #progressCard {
+    display: none;
+  }
+
+  body[data-mobile-tab="logs"] #iosMobHeadLogs {
+    display: flex;
+  }
+  body[data-mobile-tab="logs"] #clusterCommandBar,
+  body[data-mobile-tab="logs"] #accountQuotaSection,
+  body[data-mobile-tab="logs"] #sharedResourcesCard,
+  body[data-mobile-tab="logs"] #machineFleetCard,
+  body[data-mobile-tab="logs"] #cloudInstancesCard {
+    display: none !important;
+  }
+  body[data-mobile-tab="logs"] #sysOverviewWrap:not(:has(> .show)) {
+    display: none;
+  }
+  body[data-mobile-tab="logs"] #progressCard {
+    display: block;
+  }
+  body[data-mobile-tab="logs"] #btnExpandLog,
+  body[data-mobile-tab="logs"] #logExpandedChip,
+  body[data-mobile-tab="logs"] #btnToggleLogDrawer {
+    display: none !important;
+  }
+
+  body[data-mobile-tab="gateway"] #iosMobHeadGateway {
+    display: flex;
+  }
+  body[data-mobile-tab="gateway"] #iosMobGatewayHero {
+    display: flex;
+  }
+  body[data-mobile-tab="gateway"] #clusterCommandBar,
+  body[data-mobile-tab="gateway"] #accountQuotaSection,
+  body[data-mobile-tab="gateway"] #machineFleetCard,
+  body[data-mobile-tab="gateway"] #progressCard,
+  body[data-mobile-tab="gateway"] #cloudInstancesCard {
+    display: none !important;
+  }
+  body[data-mobile-tab="gateway"] #sharedResourcesCard {
+    display: block;
+  }
+
+  body[data-mobile-tab="account"] #iosMobHeadAccount {
+    display: flex;
+  }
+  body[data-mobile-tab="account"] #iosMobAccountPrefs {
+    display: flex;
+  }
+  body[data-mobile-tab="account"] #clusterCommandBar,
+  body[data-mobile-tab="account"] #sharedResourcesCard,
+  body[data-mobile-tab="account"] #machineFleetCard,
+  body[data-mobile-tab="account"] #progressCard,
+  body[data-mobile-tab="account"] #cloudInstancesCard {
+    display: none !important;
+  }
+  body[data-mobile-tab="account"] #accountQuotaSection {
+    display: block;
+  }
+
+  /* 5. Apple HIG 分组卡片与 iOS 按钮规范（内容层绝不用毛玻璃） */
+  .card,
+  .fleet-card,
+  .instances-card,
+  .log-card,
+  .ios-mob-card {
+    background: var(--ios-cell);
+    border: none;
+    border-radius: 20px;
+    box-shadow: none;
+    padding: 16px;
+  }
+  .btn {
+    border-radius: 14px;
+    min-height: 44px;
+    font-size: 14.5px;
+    font-weight: 600;
+    transition: transform 130ms ease, opacity 130ms ease, background-color 140ms ease;
+  }
+  .btn:active:not(:disabled) {
+    transform: scale(0.97);
+    opacity: 0.85;
+  }
+  .btn-primary {
+    background: var(--ios-accent-fill);
+    border-color: transparent;
+    color: #ffffff;
+  }
+  .btn-danger,
+  .btn-danger-solid {
+    background: var(--ios-red-fill);
+    border-color: transparent;
+    color: #ffffff;
+  }
+  .btn-ok {
+    background: var(--ios-green-tint);
+    border-color: transparent;
+    color: var(--ios-green-text);
+  }
+  .btn-warn,
+  .btn-fix {
+    background: var(--ios-orange-tint);
+    border-color: transparent;
+    color: var(--ios-orange-text);
+  }
+  .btn-ghost {
+    background: var(--ios-fill-2);
+    border-color: transparent;
+    color: var(--ios-label);
+  }
+  .btn-sm {
+    min-height: 40px;
+    border-radius: 12px;
+    font-size: 13.5px;
+    padding: 0 12px;
+  }
+
+  /* 输入框防 iOS Safari 自动缩放（>= 16px） */
+  .form-control,
+  .form-select,
+  .setup-textarea,
+  input[type="text"],
+  input[type="number"],
+  input[type="password"],
+  input[type="url"],
+  input[type="search"],
+  select {
+    font-size: 16px;
+    min-height: 44px;
+    border-radius: 12px;
+    background: var(--ios-fill-2);
+    border: 1px solid transparent;
+    color: var(--ios-label);
+  }
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--ios-accent);
+    outline-offset: 1px;
+  }
+
+  /* 复合数字输入框（CU 止损等）一体化圆角壳体，消除弯月白缝 */
+  .input-unit-wrap {
+    display: flex;
+    align-items: stretch;
+    border-radius: 12px;
+    background: var(--ios-fill-2);
+    border: 1px solid transparent;
+    overflow: hidden;
+    min-height: 44px;
+  }
+  .input-unit-wrap:focus-within {
+    border-color: var(--ios-accent);
+  }
+  .input-unit-wrap input {
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    min-height: 42px;
+    outline: none !important;
+  }
+  .input-unit-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 12px;
+    border-left: 0.5px solid var(--ios-sep);
+    background: transparent;
+    color: var(--ios-label-2);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  /* 6. 告警横幅：iOS 左侧内嵌色条卡片（全分舱置顶） */
+  .milestone-banner,
+  .alert-banner,
+  .update-banner {
+    background: var(--ios-cell);
+    border: none;
+    border-radius: 18px;
+    padding: 13px 14px;
+    position: relative;
+    overflow: hidden;
+    gap: 10px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .alert-banner.warn,
+  .alert-banner.danger,
+  .milestone-banner,
+  .update-banner {
+    padding-left: 18px;
+  }
+  .alert-banner.warn::before,
+  .alert-banner.danger::before,
+  .milestone-banner::before,
+  .update-banner::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 10px;
+    bottom: 10px;
+    width: 4px;
+    border-radius: 999px;
+    background: var(--ios-accent);
+  }
+  .alert-banner.warn::before {
+    background: var(--ios-orange);
+  }
+  .alert-banner.danger::before {
+    background: var(--ios-red);
+  }
+  .milestone-banner::before,
+  .update-banner::before {
+    background: var(--ios-green);
+  }
+  .milestone-actions,
+  .alert-banner > div:last-child,
+  .update-banner > div:last-child {
+    width: 100%;
+  }
+
+  /* 7. Tab 1 算力：集群指挥条（4 格均衡计数）+ 云端实例 + 多机编排卡 */
+  .cmd {
+    padding: 16px;
+    gap: 13px;
+  }
+  .cmd-headline {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--ios-label);
+  }
+  .cmd-sub {
+    font-size: 13px;
+    color: var(--ios-label-2);
+  }
+  .cmd-actions-row {
+    gap: 9px;
+  }
+  .cmd-actions-row .btn {
+    min-height: 44px;
+    font-size: 15px;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .stats .stat {
+    flex-direction: column-reverse;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 10px 4px;
+    min-height: 58px;
+    border: none;
+    border-radius: 13px;
+    background: var(--ios-tile-bg);
+  }
+  .stats .stat strong {
+    font-size: 18px;
+    line-height: 1.2;
+    color: var(--ios-label);
+  }
+  .stats .stat span {
+    font-size: 11px;
+    color: var(--ios-label-2);
+  }
+  .stats .stat[data-filter="cloud"]:last-child {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    min-height: 44px;
+  }
+  .stats .stat[data-filter="cloud"].is-zero {
+    display: none;
+  }
+  .policy-row {
+    border-top: 0.5px solid var(--ios-sep);
+    padding-top: 11px;
+    gap: 6px;
+  }
+  .policy-row .lbl {
+    display: none;
+  }
+  .policy-row .pill-btn {
+    min-height: 34px;
+    border-radius: 999px;
+    border: none;
+    background: var(--ios-fill-2);
+    color: var(--ios-label);
+    font-size: 12px;
+    padding: 0 11px;
+  }
+  #btnManageAcctPolicies {
+    width: 100%;
+    margin-left: 0 !important;
+    background: var(--ios-accent-tint);
+    border-color: transparent;
+    color: var(--ios-accent-text);
+  }
+
+  /* 多机任务编排卡片 */
+  .fleet {
+    background: transparent;
+    padding: 0;
+    gap: 12px;
+  }
+  .fleet > .sec-head {
+    padding: 0 4px;
+  }
+  .fleet > .sec-head .sec-sub {
+    display: none;
+  }
+  .mc-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .mc {
+    background: var(--ios-cell);
+    border: none;
+    border-radius: 20px;
+    padding: 15px 16px;
+    gap: 11px;
+    box-shadow: none;
+  }
+  .mc.st-ready,
+  .mc.st-online,
+  .mc.st-pending,
+  .mc.st-acquiring {
+    border: none;
+  }
+  .mc.is-editing {
+    box-shadow: 0 0 0 2px var(--ios-accent);
+  }
+  .mc-head {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .mc-name {
+    font-size: 17px;
+    font-weight: 650;
+    color: var(--ios-label);
+  }
+  .mc-acct {
+    order: 3;
+    flex: 1 0 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+    border: none;
+    background: var(--ios-fill-2);
+    padding: 4px 10px;
+    min-height: 32px;
+  }
+  .mc-cfg {
+    background: var(--ios-bg);
+    border-radius: 13px;
+    padding: 10px 12px;
+  }
+  .mc-cfg .model {
+    font-size: 14px;
+    width: 100%;
+  }
+  .gpu {
+    border: none;
+    background: var(--ios-cell);
+    color: var(--ios-label);
+    padding: 3px 8px;
+    border-radius: 7px;
+  }
+  .checks {
+    border: none;
+    border-radius: 13px;
+    background: var(--ios-bg);
+  }
+  .checks-head {
+    min-height: 44px;
+    padding: 10px 12px;
+    background: transparent;
+    font-size: 13px;
+  }
+  .chk {
+    border-top: 0.5px solid var(--ios-sep);
+    min-height: 44px;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  .mc-foot {
+    gap: 8px;
+  }
+  .mc-foot .btn {
+    min-height: 44px;
+    font-size: 14px;
+  }
+  .mc-foot [data-fleet-config] {
+    background: var(--ios-accent-tint);
+    border-color: transparent;
+    color: var(--ios-accent-text);
+  }
+  .inst-actions .btn {
+    min-height: 44px;
+    font-size: 13.5px;
+  }
+
+  /* 8. Tab 2 日志：全高圆角终端与 iOS 筛选胶囊 */
+  #progressCard {
+    padding: 14px;
+  }
+  .log-summary-row {
+    gap: 10px;
+  }
+  .log-summary-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .log-summary-actions .btn {
+    min-height: 44px;
+    font-size: 14px;
+    background: var(--ios-accent-tint);
+    border-color: transparent;
+    color: var(--ios-accent-text);
+  }
+  .filter-pills {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
+  }
+  .filter-pill {
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: none;
+    background: var(--ios-tile-bg);
+    color: var(--ios-label-2);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .filter-pill.active {
+    background: var(--ios-accent-fill);
+    color: #ffffff;
+  }
+  #logSearchInput {
+    height: 42px !important;
+    min-height: 42px;
+    font-size: 16px !important;
+    border-radius: 12px;
+    background: var(--ios-fill-2);
+    border: none;
+    padding: 0 12px;
+  }
+  .log-limit-select {
+    min-height: 42px;
+    height: 42px;
+    font-size: 14px;
+    border-radius: 12px;
+    background: var(--ios-fill-2);
+    border: none;
+    color: var(--ios-label);
+    padding: 0 28px 0 12px;
+  }
+  .log-controls-wrap .btn-ghost {
+    min-height: 38px;
+    border-radius: 10px;
+    border: none;
+    background: var(--ios-fill-2);
+    color: var(--ios-label);
+    font-size: 13px;
+    padding: 0 12px;
+  }
+  #btnClearLogs {
+    background: var(--ios-red-tint);
+    color: var(--ios-red-text);
+    border: none;
+  }
+  .terminal-body {
+    border-radius: 16px;
+    max-height: 52vh;
+    max-height: 52dvh;
+    min-height: 240px;
+    padding: 12px 13px 16px;
+    color: #e2e8f0;
+  }
+  .terminal-body .log-empty,
+  .terminal-body:empty {
+    color: #cbd5e1;
+  }
+
+  /* 9. Tab 3 网关：统一入口快捷卡 + iOS Inset Grouped List 共享资源 */
+  .ios-mob-card {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ios-mob-gw-url-box {
+    background: var(--ios-bg);
+    border-radius: 13px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ios-mob-gw-url {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ios-label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .ios-mob-gw-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 9px;
+  }
+  .ios-mob-curl-pre {
+    background: var(--term-bg);
+    color: var(--term-fg);
+    border-radius: 13px;
+    padding: 11px 12px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-all;
+    display: none;
+  }
+  .ios-mob-curl-pre.open {
+    display: block;
+  }
+  #sharedResourcesCard {
+    background: transparent;
+    padding: 0;
+  }
+  #sharedResourcesCard > .sec-head {
+    padding: 0 8px 8px;
+  }
+  #sharedResourcesCard > .sec-head .sec-title {
+    font-size: 13px;
+    color: var(--ios-label-2);
+  }
+  #sharedResourcesCard > .sec-head .sec-sub {
+    display: none;
+  }
+  #sharedResourcesCard .sec-actions .btn,
+  .acct-quota-sec .sec-actions .btn,
+  .acct-q-actions .btn {
+    background: var(--ios-fill-2);
+    border-color: transparent;
+    color: var(--ios-label);
+    min-height: 38px;
+  }
+  .shared-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    background: var(--ios-cell);
+    border-radius: 20px;
+    overflow: hidden;
+  }
+  .shared-grid .res {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 14px 16px;
+    min-height: 68px;
+    position: relative;
+  }
+  .shared-grid .res + .res::before {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--ios-sep);
+  }
+
+  /* 10. Tab 4 账号：算力总览 + iOS Inset Grouped List 策略与系统偏好 */
+  .acct-quota-sec {
+    padding: 16px;
+  }
+  .acct-quota-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .acct-quota-card {
+    background: var(--ios-tile-bg);
+    border: none;
+    border-radius: 16px;
+    padding: 13px 14px;
+  }
+  /* 账号卡片头部两行排布：账号名永不截断 + 超长邮箱独占第二行优雅省略 */
+  .acct-q-top {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+  .acct-q-id {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .acct-q-name {
+    flex: 0 0 auto;
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: nowrap;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ios-label);
+  }
+  .acct-q-email {
+    flex: 1 0 100%;
+    order: 3;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--ios-label-2);
+  }
+  .config-drawer-body .preset-inline {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
+    padding-bottom: 4px;
+  }
+  .ios-mob-prefs-wrap {
+    flex-direction: column;
+    gap: 14px;
+  }
+  .ios-mob-sec-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ios-label-2);
+    padding: 0 12px 6px;
+  }
+  .ios-mob-grouped {
+    background: var(--ios-cell);
+    border-radius: 20px;
+    overflow: hidden;
+  }
+  .ios-mob-row {
+    width: 100%;
+    min-height: 52px;
+    padding: 12px 16px;
+    background: transparent;
+    border: none;
+    color: var(--ios-label);
+    font: inherit;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: relative;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .ios-mob-row:active {
+    background: var(--ios-fill-2);
+  }
+  .ios-mob-row + .ios-mob-row::before {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--ios-sep);
+  }
+  .ios-mob-row-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ios-mob-row-title {
+    font-size: 15.5px;
+    font-weight: 500;
+    color: var(--ios-label);
+  }
+  .ios-mob-row-sub {
+    font-size: 12.5px;
+    color: var(--ios-label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ios-mob-row-trail {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13.5px;
+    color: var(--ios-label-2);
+  }
+  .ios-mob-seg {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    background: var(--ios-seg-track);
+    border-radius: 10px;
+    padding: 2px;
+    gap: 2px;
+    width: 156px;
+    flex-shrink: 0;
+  }
+  .ios-mob-seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--ios-label);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    min-height: 32px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .ios-mob-seg-btn.active {
+    background: var(--ios-seg-sel);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  }
+  .ios-mob-switch {
+    width: 51px;
+    height: 31px;
+    border-radius: 999px;
+    background: var(--ios-switch-off);
+    border: none;
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 220ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .ios-mob-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 27px;
+    height: 27px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+    transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .ios-mob-switch.on {
+    background: var(--ios-green);
+  }
+  .ios-mob-switch.on::after {
+    transform: translateX(20px);
+  }
+
+  /* 11. 底部悬浮圆角毛玻璃 4-Tab 栏（方案 1A，Liquid Glass 仅用于浮动导航层） */
+  .mobile-bottom-nav {
+    left: 14px;
+    right: 14px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 5px;
+    gap: 4px;
+    border-radius: 28px;
+    background: var(--ios-glass-bg);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    border: 0.5px solid var(--ios-glass-border);
+    box-shadow: var(--ios-glass-shadow), 0 0 0 0.5px var(--ios-glass-outer);
+  }
+  .mob-tab-btn {
+    min-height: 48px;
+    border-radius: 22px;
+    color: var(--ios-label-2);
+    font-size: 11px;
+    font-weight: 600;
+    gap: 3px;
+    transition: background-color 180ms ease, color 180ms ease, transform 120ms ease;
+  }
+  .mob-tab-btn:active {
+    transform: scale(0.94);
+  }
+  .mob-tab-btn svg.icon {
+    width: 19px;
+    height: 19px;
+  }
+  .mob-tab-btn.active {
+    background: var(--ios-accent-tint);
+    color: var(--ios-accent-text);
+  }
+  .mob-tab-dot {
+    top: 7px;
+    right: calc(50% - 14px);
+    width: 8px;
+    height: 8px;
+    background: var(--ios-red);
+    border: 1.5px solid var(--ios-cell);
+  }
+
+  /* 12. Live Activity 实时活动条（紧贴悬浮 4-Tab 栏上方，展开为圆角详情卡；兼容拖拽与危险态） */
+  .orb-backdrop:not(.open):not(.is-dragged) {
+    left: 14px !important;
+    right: 14px !important;
+    bottom: calc(78px + env(safe-area-inset-bottom, 0px)) !important;
+    padding: 0 !important;
+    justify-content: center;
+  }
+  .orb-backdrop:not(.open) .status-orb {
+    width: 100%;
+    max-width: 100%;
+    border-radius: 18px;
+    background: var(--ios-glass-bg);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    border: 0.5px solid var(--ios-glass-border);
+    box-shadow: var(--ios-glass-shadow), 0 0 0 0.5px var(--ios-glass-outer);
+    color: var(--ios-label);
+  }
+  .orb-backdrop.is-dragged:not(.open) .status-orb {
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+  }
+  .orb-backdrop:not(.open) .island-bar {
+    padding: 8px 10px 8px 13px;
+    min-height: 48px;
+    justify-content: space-between;
+  }
+  .orb-backdrop:not(.open) .orb-main-title {
+    color: var(--ios-label);
+    font-weight: 650;
+  }
+  .orb-backdrop:not(.open) .island-compact-meta {
+    color: var(--ios-label-2);
+  }
+  .orb-backdrop:not(.open) .island-btn {
+    min-height: 34px;
+    border-radius: 10px;
+    border: none;
+    background: var(--ios-accent-tint);
+    color: var(--ios-accent-text);
+    font-weight: 600;
+  }
+  .orb-backdrop:not(.open) .island-btn.is-primary {
+    background: var(--ios-accent-fill);
+    color: #ffffff;
+  }
+  .orb-backdrop:not(.open) .status-orb.is-danger .island-btn.is-primary {
+    background: var(--ios-red-fill);
+    color: #ffffff;
+  }
+  .orb-backdrop.open {
+    bottom: calc(78px + env(safe-area-inset-bottom, 0px)) !important;
+    padding: 0 12px !important;
+  }
+  .orb-backdrop.open .status-orb {
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 156px);
+    max-height: calc(100dvh - 156px);
+    border-radius: 24px;
+    overscroll-behavior: contain;
+  }
+
+  /* 13. 全部 9 个弹窗与配置抽屉统一 iOS Bottom Sheet / Action Sheet */
+  .config-drawer-panel {
+    background: var(--ios-bg);
+    border-top: none;
+    border-radius: 26px 26px 0 0;
+    height: 90vh;
+    height: 90dvh;
+    max-height: 90dvh;
+    overscroll-behavior: contain;
+  }
+  .config-drawer-handle {
+    width: 36px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--ios-grabber);
+    margin: 8px auto 4px;
+  }
+  .config-drawer-head,
+  .config-drawer-foot {
+    background: var(--ios-cell);
+    border-color: var(--ios-sep);
+  }
+  .config-drawer-actions .btn {
+    min-height: 44px;
+    font-size: 14.5px;
+  }
+  .modal-backdrop .modal-dialog,
+  .modal-dialog,
+  .modal-dialog.wide,
+  #stopConfirmModal .modal-dialog,
+  #healthHubModal .modal-dialog,
+  #settingsModal .modal-dialog,
+  #setupModal .modal-dialog,
+  #updateModal .modal-dialog,
+  #credClearConfirmModal .modal-dialog {
+    background: var(--ios-bg);
+    border-radius: 26px 26px 0 0;
+    max-height: 90vh;
+    max-height: 90dvh;
+    padding-bottom: 0;
+    overscroll-behavior: contain;
+    position: relative;
+  }
+  .modal-dialog::before {
+    content: "";
+    display: block;
+    width: 36px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--ios-grabber);
+    margin: 8px auto 2px;
+    flex-shrink: 0;
+  }
+  .modal-header {
+    background: var(--ios-bg);
+    border-bottom: 0.5px solid var(--ios-sep);
+    padding: 8px 16px 12px;
+  }
+  .modal-title {
+    font-size: 17px;
+    font-weight: 650;
+    color: var(--ios-label);
+  }
+  .modal-body {
+    padding: 14px 16px;
+  }
+  .modal-footer {
+    background: var(--ios-cell);
+    border-top: 0.5px solid var(--ios-sep);
+    padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .modal-footer .btn,
+  #settingsModal .modal-footer .btn {
+    min-height: 44px;
+  }
+  .settings-group-card,
+  .setup-step-box,
+  .fact-box,
+  .update-meta-card,
+  .update-auto-row {
+    background: var(--ios-cell);
+    border: none;
+    border-radius: 16px;
+  }
+
+  /* 破坏性确认弹窗：iOS Action Sheet 分区质感 */
+  #stopConfirmModal .modal-dialog,
+  #credClearConfirmModal .modal-dialog {
+    margin: 0 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    width: calc(100% - 20px);
+    max-width: calc(100% - 20px);
+    border-radius: 22px;
+    padding-bottom: 0;
+    overflow: hidden;
+  }
+  #stopConfirmModal .modal-footer,
+  #credClearConfirmModal .modal-footer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px 14px 14px;
+  }
+  #stopConfirmModal .modal-footer .btn,
+  #credClearConfirmModal .modal-footer .btn {
+    width: 100%;
+    min-height: 48px;
+    font-size: 16px;
+  }
+
+  /* 14. Toast 顶部安全区居中悬浮（高于 Bottom Sheet） */
+  .toast,
+  body.island-mounted .toast {
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    background: var(--ios-elevated);
+    color: var(--ios-label);
+    border: 0.5px solid var(--ios-sep);
+    border-radius: 999px;
+    box-shadow: var(--ios-glass-shadow);
+    padding: 9px 16px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+}
+
+@media (max-width: 440px) {
+  #mobTopBalancePill {
+    display: inline-flex !important;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .ios-mob-large-title {
+    font-size: 29px;
+  }
+}
+
+@media (max-width: 380px) {
+  header.topbar {
+    padding: 4px 10px;
+    gap: 5px;
+  }
+  .top-controls {
+    gap: 5px;
+  }
+  header.topbar .brand-title .dev-test-pill.is-dev-mode {
+    font-size: 0;
+    padding: 3px 8px;
+    gap: 4px;
+  }
+  header.topbar .brand-title .dev-test-pill.is-dev-mode::after {
+    content: "测试版";
+    font-size: 10.5px;
+    line-height: 1.2;
+  }
+  .ios-nav-inline-title {
+    left: 10px;
+  }
+  #mobTopBalancePill {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  #btnMobileAddMachine {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  #btnMobileAddMachine::after,
+  #btnTopMore::after,
+  #mobTopBalancePill::after {
+    inset: -4px -2px;
+  }
+  .mobile-bottom-nav {
+    left: 10px;
+    right: 10px;
+    padding: 4px;
+  }
+  .mob-tab-btn {
+    font-size: 10.5px;
+    min-height: 46px;
+  }
+  .ios-mob-seg {
+    width: 136px;
+  }
+  .ios-mob-seg-btn {
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 768px) and (prefers-reduced-transparency: reduce) {
+  body.ios-nav-scrolled .sticky-dock,
+  .mobile-bottom-nav,
+  .orb-backdrop:not(.open) .status-orb {
+    background: var(--ios-elevated);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
 </style>
 </head>
 <body>
@@ -6884,12 +8271,15 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.4.4</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.5.0</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
         </div>
       </div>
+
+      <!-- 手机端滚动收敛后显示的左对齐紧凑标题（桌面端 display: none） -->
+      <span class="ios-mob-only ios-nav-inline-title" id="iosNavInlineTitle" aria-hidden="true">算力</span>
 
       <!-- 桌面端紧凑实时状态药丸（一眼看余额/云盘/统一入口/保存状态，点击直达对应操作） -->
       <div class="top-status-pills" id="topStatusPills" aria-label="实时状态摘要">
@@ -6962,6 +8352,36 @@ main.container {
   </div>
 
   <main class="container">
+    <!-- 手机端 4 个独立分舱的 iOS Large Title 头部（桌面端默认 display: none 零影响） -->
+    <header class="ios-mob-only ios-mob-header" id="iosMobHeadMachines">
+      <div>
+        <div class="ios-mob-large-title">算力</div>
+        <div class="ios-mob-large-sub">Colab 算力驾驶舱 · 多机并行调度</div>
+      </div>
+      <span class="ios-mob-head-badge" id="iosMobMachinesBadge">连接中</span>
+    </header>
+    <header class="ios-mob-only ios-mob-header" id="iosMobHeadLogs">
+      <div>
+        <div class="ios-mob-large-title">日志</div>
+        <div class="ios-mob-large-sub">实时抢卡、部署与双保险保活流水</div>
+      </div>
+      <button type="button" class="btn btn-sm btn-ghost" id="btnIosMobLogsRemote">远端日志</button>
+    </header>
+    <header class="ios-mob-only ios-mob-header" id="iosMobHeadGateway">
+      <div>
+        <div class="ios-mob-large-title">网关</div>
+        <div class="ios-mob-large-sub">OpenAI 兼容多模态路由与共享资源</div>
+      </div>
+      <span class="ios-mob-head-badge" id="iosMobGwBadge">待命</span>
+    </header>
+    <header class="ios-mob-only ios-mob-header" id="iosMobHeadAccount">
+      <div>
+        <div class="ios-mob-large-title">账号</div>
+        <div class="ios-mob-large-sub">多账号池、算力止损与系统偏好</div>
+      </div>
+      <button type="button" class="btn btn-sm btn-primary" id="btnIosMobAddAccount">＋ 新增账号</button>
+    </header>
+
     <!-- 2. 集群指挥条 + 共享资源（按机器自检：只汇总各台状态，不再整页锁定；唯一全局置灰是本地服务离线） -->
     <section class="sys-overview-wrap" id="sysOverviewWrap" aria-label="集群指挥条与共享资源">
       <!-- 抢到显卡 / 模型上线 强感知横幅（仅关键里程碑出现，始终置顶可见） -->
@@ -7081,6 +8501,103 @@ main.container {
           </div>
         </div>
         <div class="acct-quota-grid" id="sharedAcctRow" aria-label="账号算力卡片列表"></div>
+      </section>
+
+      <!-- 手机端账号分舱专属：自动化策略与系统偏好 iOS 分组列表（桌面端 display: none） -->
+      <section class="ios-mob-only ios-mob-prefs-wrap" id="iosMobAccountPrefs" aria-label="移动端策略与系统偏好">
+        <div>
+          <div class="ios-mob-sec-label">自动化与安全策略</div>
+          <div class="ios-mob-grouped">
+            <button type="button" class="ios-mob-row" id="btnIosPrefPolicies">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">算力止损、定时启停与保活设置</span>
+                <span class="ios-mob-row-sub">按账号 CU 止损 · 每日定时 · 双保险保活与灵动岛</span>
+              </div>
+              <span class="ios-mob-row-trail">设置 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefSetupColab">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">Colab 多账号池与 OAuth 授权</span>
+                <span class="ios-mob-row-sub">1 账号 1 台机器 · 绑定、换号或清除本地登录态</span>
+              </div>
+              <span class="ios-mob-row-trail">管理 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefSetupDrive">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">Google Drive 模型缓存接入</span>
+                <span class="ios-mob-row-sub">一键授权复用私有模型与环境缓存</span>
+              </div>
+              <span class="ios-mob-row-trail">配置 ›</span>
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="ios-mob-sec-label">系统与偏好</div>
+          <div class="ios-mob-grouped">
+            <div class="ios-mob-row">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">外观模式</span>
+              </div>
+              <div class="ios-mob-seg" id="iosMobThemeSeg" role="group" aria-label="手机端外观切换">
+                <button type="button" class="ios-mob-seg-btn" data-ios-theme-pref="light">浅色</button>
+                <button type="button" class="ios-mob-seg-btn" data-ios-theme-pref="dark">深色</button>
+                <button type="button" class="ios-mob-seg-btn" data-ios-theme-pref="auto">自动</button>
+              </div>
+            </div>
+            <div class="ios-mob-row">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">关键里程碑提示音</span>
+                <span class="ios-mob-row-sub">抢到显卡、模型上线或熔断时提醒</span>
+              </div>
+              <button type="button" class="ios-mob-switch on" id="iosMobSoundSwitch" role="switch" aria-checked="true" aria-label="切换提示音"></button>
+            </div>
+            <button type="button" class="ios-mob-row" id="btnIosPrefDiag">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">Colab 通道连通性自检</span>
+                <span class="ios-mob-row-sub">CPU 零扣费 / T4 / G4 秒停测试</span>
+              </div>
+              <span class="ios-mob-row-trail">检测 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefOrb">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">实时活动条（灵动岛）</span>
+                <span class="ios-mob-row-sub">手动展开或收起底部实时状态胶囊</span>
+              </div>
+              <span class="ios-mob-row-trail">切换 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefUpdate">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">版本检查与在线热更新</span>
+                <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
+              </div>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.5.0 ›</span>
+            </button>
+            <a class="ios-mob-row" id="btnIosPrefGithub" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">GitHub 开源仓库</span>
+                <span class="ios-mob-row-sub">查看文档、更新日志与源码</span>
+              </div>
+              <span class="ios-mob-row-trail">↗</span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- 手机端网关分舱专属：统一入口直达卡（桌面端 display: none） -->
+      <section class="ios-mob-only ios-mob-card" id="iosMobGatewayHero" aria-label="统一推理入口快捷卡">
+        <div>
+          <div class="ios-mob-row-title">统一推理入口（OpenAI Base URL）</div>
+          <div class="ios-mob-row-sub">自动按 model 字段分发至在线机器，密钥永不下发浏览器</div>
+        </div>
+        <div class="ios-mob-gw-url-box">
+          <span class="ios-mob-gw-url mono" id="iosMobGwUrl">http://127.0.0.1:18080/v1</span>
+          <button type="button" class="btn btn-sm btn-ok" id="btnIosMobCopyGw">复制</button>
+        </div>
+        <div class="ios-mob-gw-actions">
+          <button type="button" class="btn btn-primary" id="btnIosMobTestChat">发起实测对话</button>
+          <button type="button" class="btn btn-ghost" id="btnIosMobToggleCurl">curl 示例</button>
+        </div>
+        <pre class="ios-mob-curl-pre mono" id="iosMobCurlPre">curl http://127.0.0.1:18080/v1/models -H "Authorization: Bearer $API_TOKEN"</pre>
       </section>
 
       <!-- B. 共享资源：只保留真正全局共用的 3 项，每项写清影响哪几台 -->
@@ -8535,9 +10052,9 @@ main.container {
 
   <!-- 手机端底部原生 4-Tab 导航栏（仅 <= 768px 展示，自动适配刘海/安全区） -->
   <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端主导航">
-    <button type="button" class="mob-tab-btn active" data-mob-tab="machines" id="mobTabMachines">
+    <button type="button" class="mob-tab-btn active" data-mob-tab="machines" id="mobTabMachines" aria-current="page">
       <svg class="icon" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
-      <span>机器</span>
+      <span>算力</span>
     </button>
     <button type="button" class="mob-tab-btn" data-mob-tab="logs" id="mobTabLogs">
       <svg class="icon" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
@@ -8627,7 +10144,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.4.4",
+  version: "6.5.0",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -8841,10 +10358,16 @@ function playAlertTone(kind = "acquired", force = false) {
 }
 function syncSoundToggleUi() {
   const btn = document.getElementById("btnSoundToggle");
-  if (!btn) return;
-  btn.textContent = App.soundEnabled ? "🔔 提示音: 开" : "🔕 提示音: 关";
-  btn.classList.toggle("btn-ok", App.soundEnabled);
-  btn.setAttribute("aria-pressed", String(App.soundEnabled));
+  if (btn) {
+    btn.textContent = App.soundEnabled ? "🔔 提示音: 开" : "🔕 提示音: 关";
+    btn.classList.toggle("btn-ok", App.soundEnabled);
+    btn.setAttribute("aria-pressed", String(App.soundEnabled));
+  }
+  const mobSw = document.getElementById("iosMobSoundSwitch");
+  if (mobSw) {
+    mobSw.classList.toggle("on", Boolean(App.soundEnabled));
+    mobSw.setAttribute("aria-checked", String(Boolean(App.soundEnabled)));
+  }
 }
 function setTitleAlert(prefix) {
   App.titleAlertPrefix = prefix || "";
@@ -9572,7 +11095,7 @@ function getOrbViewportPadding() {
     left: 10,
     right: 10,
     top: isMobile ? 54 : 58,
-    bottom: isMobile ? 68 : 12,
+    bottom: isMobile ? 82 : 12,
   };
 }
 
@@ -10088,6 +11611,11 @@ function applyTheme(pref, persist = true) {
   }
   document.querySelectorAll("#themeSwitcher [data-theme-pref]").forEach(btn => {
     const active = btn.dataset.themePref === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  document.querySelectorAll("#iosMobThemeSeg [data-ios-theme-pref]").forEach(btn => {
+    const active = btn.dataset.iosThemePref === mode;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-pressed", String(active));
   });
@@ -11129,7 +12657,7 @@ function renderDriveModels() {
           </div>
           <div class="setup-empty-actions">
             <button type="button" class="btn btn-sm" id="btnEmptyConfigDrive">立即网页配置云盘</button>
-            <button type="button" class="btn btn-sm" id="btnEmptyGotoHf">搜 <span style="white-space:nowrap;">Hugging Face</span>（免云盘）</button>
+            <button type="button" class="btn btn-sm" id="btnEmptyGotoHf">搜 Hugging Face（免云盘）</button>
             <button type="button" class="btn btn-sm btn-ghost" id="btnEmptyRefreshDrive">刷新状态</button>
           </div>
         </div>`;
@@ -12260,49 +13788,111 @@ function syncTopStatusPills() {
     const needSetup = Boolean((App.authHealth && !App.authHealth.ok) || (pf.needDrive && dd && !dd.available));
     mobAccDot.classList.toggle("show", needSetup);
   }
+  // 同步手机端分舱头徽章与网关直达卡
+  const iosMobGwUrl = document.getElementById("iosMobGwUrl");
+  if (iosMobGwUrl) setTextIfChanged(iosMobGwUrl, routeInfo.baseUrlV1);
+  const iosMobCurlPre = document.getElementById("iosMobCurlPre");
+  if (iosMobCurlPre) {
+    setTextIfChanged(iosMobCurlPre, `curl ${routeInfo.baseUrlV1}/models \\\n  -H "Authorization: Bearer $API_TOKEN"`);
+  }
+  const iosMobGwBadge = document.getElementById("iosMobGwBadge");
+  if (iosMobGwBadge) {
+    setClassIfChanged(iosMobGwBadge, `ios-mob-head-badge ${gwOk ? "ok" : ""}`);
+    setTextIfChanged(iosMobGwBadge, gwOk ? "路由就绪" : "待命");
+  }
+  const iosMobMachinesBadge = document.getElementById("iosMobMachinesBadge");
+  if (iosMobMachinesBadge) {
+    const mCls = !App.online ? "err" : (App.running ? "ok" : (App.acquiring ? "accent" : (pf.colabOk ? "ok" : "warn")));
+    const mTxt = !App.online ? "后端离线" : (App.running ? "运行中" : (App.acquiring ? "调度中" : (pf.colabOk ? "已就绪" : "待配置")));
+    setClassIfChanged(iosMobMachinesBadge, `ios-mob-head-badge ${mCls}`);
+    setTextIfChanged(iosMobMachinesBadge, mTxt);
+  }
   updateConfigDrawerSummary();
 }
 
+const MOBILE_TABS_VALID = new Set(["machines", "logs", "gateway", "account"]);
+const MOBILE_TAB_TITLES = { machines: "算力", logs: "日志", gateway: "网关", account: "账号" };
+
+function normalizeMobileTab(tab) {
+  const key = String(tab || "").trim().toLowerCase();
+  return MOBILE_TABS_VALID.has(key) ? key : "machines";
+}
+
 function syncMobileBottomTabHighlight(tab) {
-  App.mobileTab = tab;
+  const normalized = normalizeMobileTab(tab);
+  App.mobileTab = normalized;
+  if (document.body && document.body.dataset) {
+    document.body.dataset.mobileTab = normalized;
+  }
   document.querySelectorAll("#mobileBottomNav .mob-tab-btn").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.mobTab === tab);
+    const isAct = btn.dataset.mobTab === normalized;
+    btn.classList.toggle("active", isAct);
+    if (isAct) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
+  const navTitle = document.getElementById("iosNavInlineTitle");
+  if (navTitle) navTitle.textContent = MOBILE_TAB_TITLES[normalized] || "算力";
+}
+
+function syncMobileNavScrollState() {
+  if (!document.body || !document.body.classList) return;
+  if (window.innerWidth > 768) {
+    document.body.classList.remove("ios-nav-scrolled");
+    return;
+  }
+  const y = Number(window.scrollY || window.pageYOffset || 0);
+  const wasScrolled = document.body.classList.contains("ios-nav-scrolled");
+  if (!wasScrolled && y > 36) {
+    document.body.classList.add("ios-nav-scrolled");
+  } else if (wasScrolled && y < 16) {
+    document.body.classList.remove("ios-nav-scrolled");
+  }
+}
+
+function syncMobileViewportState() {
+  if (!document.body) return;
+  if (window.innerWidth > 768) {
+    document.body.classList.remove("ios-nav-scrolled");
+  } else {
+    if (App.logExpanded && typeof setLogExpanded === "function") {
+      setLogExpanded(false);
+    }
+    syncMobileBottomTabHighlight(App.mobileTab || "machines");
+    syncMobileNavScrollState();
+  }
 }
 
 function syncMobileTabByScroll() {
-  if (window.innerWidth > 768) return;
-  if (document.querySelector(".modal-backdrop.open") || App.configDrawerOpen) return;
-  const logCard = document.getElementById("progressCard");
-  if (!logCard) return;
-  const rect = logCard.getBoundingClientRect();
-  const inLogs = rect.top <= window.innerHeight * 0.42 && rect.bottom > 80;
-  syncMobileBottomTabHighlight(inLogs ? "logs" : "machines");
+  // 4-Tab 独立分舱后不再由滚动篡改当前 Tab，仅维护顶部毛玻璃导航收敛态
+  syncMobileNavScrollState();
 }
 
-function setMobileTab(tab) {
-  syncMobileBottomTabHighlight(tab);
-  if (tab === "machines") {
-    closeConfigDrawer();
-    document.querySelectorAll(".modal-backdrop.open").forEach(m => closeModal(m.id));
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  } else if (tab === "logs") {
-    closeConfigDrawer();
-    document.querySelectorAll(".modal-backdrop.open").forEach(m => closeModal(m.id));
-    const drawer = document.getElementById("logDrawer");
-    if (drawer && !drawer.classList.contains("open")) {
-      document.getElementById("btnToggleLogDrawer")?.click();
+function setMobileTab(tab, opts = {}) {
+  const normalized = normalizeMobileTab(tab);
+  if (!opts.keepOverlays) {
+    document.querySelectorAll(".modal-backdrop.open").forEach(m => closeModal(m.id, Boolean(opts.forceCloseModals)));
+    if (document.querySelector(".modal-backdrop.open")) return false;
+    if (App.configDrawerOpen) closeConfigDrawer();
+  }
+  syncMobileBottomTabHighlight(normalized);
+  if (normalized === "logs") {
+    if (typeof toggleLogDrawer === "function" && !App.logDrawerOpen) {
+      toggleLogDrawer(true, { preserveFilter: Boolean(opts.preserveFilter) });
     } else {
       fetchLogs().catch(() => {});
     }
-    requestAnimationFrame(() => document.getElementById("progressCard")?.scrollIntoView({ behavior: "smooth", block: "start" }));
-  } else if (tab === "gateway") {
-    closeConfigDrawer();
-    openModal("selftestModal");
-  } else if (tab === "account") {
-    closeConfigDrawer();
-    openSetupModal();
+  } else if (normalized === "gateway") {
+    if (typeof syncTopStatusPills === "function") syncTopStatusPills();
+  } else if (normalized === "account") {
+    if (typeof syncSoundToggleUi === "function") syncSoundToggleUi();
   }
+  if (!opts.silentScroll) {
+    try { window.scrollTo({ top: 0, behavior: "auto" }); } catch (_) {}
+    document.body?.classList?.remove("ios-nav-scrolled");
+  } else {
+    requestAnimationFrame(() => syncMobileNavScrollState());
+  }
+  return true;
 }
 
 function switchActiveMachine(idx) {
@@ -12347,6 +13937,9 @@ function formatAccountIdentityText(acct, fallbackId) {
 }
 
 function jumpToCloudInstances(accountId = "") {
+  if (window.innerWidth <= 768 && App.mobileTab !== "machines") {
+    setMobileTab("machines", { silentScroll: true });
+  }
   const defBtn = document.getElementById("btnToggleDeferredOrphans");
   if (defBtn && getComputedStyle(defBtn).display !== "none" && !App.showDeferredOrphans) {
     App.showDeferredOrphans = true;
@@ -12797,6 +14390,9 @@ function formatRetryCountdown(untilSec) {
 
 // 定位并高亮机器卡（指挥条「去处理机器 #N」与计数格共用）
 function focusMachineCard(slotId, expandChecks = true) {
+  if (window.innerWidth <= 768 && App.mobileTab !== "machines") {
+    setMobileTab("machines", { silentScroll: true });
+  }
   const el = document.getElementById(`mc-${slotId}`);
   if (!el) return false;
   if (expandChecks) {
@@ -12815,6 +14411,9 @@ function focusMachineCard(slotId, expandChecks = true) {
 }
 
 function flashMachinesByState(stateKey) {
+  if (window.innerWidth <= 768 && App.mobileTab !== "machines") {
+    setMobileTab("machines", { silentScroll: true });
+  }
   const els = [...document.querySelectorAll(`#machineFleetGrid .mc[data-st="${stateKey}"]`)];
   if (!els.length) {
     showToast("当前没有该状态的机器");
@@ -14256,6 +15855,9 @@ function renderCloudInstances() {
       if (jumpBtn) {
         jumpBtn.onclick = () => {
           if (App.configDrawerOpen) closeConfigDrawer();
+          if (window.innerWidth <= 768 && App.mobileTab !== "machines") {
+            setMobileTab("machines", { silentScroll: true });
+          }
           requestAnimationFrame(() => card.scrollIntoView({ behavior: "smooth", block: "center" }));
         };
       }
@@ -15132,6 +16734,11 @@ function toggleLogDrawer(forceOpen, opts = {}) {
 }
 
 function openLogsWithFilter(source = "all", level = "all", opts = {}) {
+  if (window.innerWidth <= 768) {
+    setActiveLogFilter(source, level);
+    setMobileTab("logs", { preserveFilter: true });
+    return;
+  }
   setActiveLogFilter(source, level);
   if (opts.expand) {
     setLogExpanded(true, { preserveFilter: true });
@@ -16198,9 +17805,6 @@ function closeModal(id, forceClose = false) {
   if (id === "credClearConfirmModal") App.pendingCredClear = null;
   if (id === "remoteLogModal") App.remoteSession = "";
   if (id === "setupModal") stopDriveQuickPoll();
-  if ((id === "setupModal" || id === "selftestModal") && !document.querySelector(".modal-backdrop.open")) {
-    syncMobileTabByScroll();
-  }
 }
 
 function stopDriveQuickPoll() {
@@ -17742,14 +19346,59 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("#mobileBottomNav .mob-tab-btn").forEach(btn => {
     btn.addEventListener("click", () => setMobileTab(btn.dataset.mobTab));
   });
+  // 初始化手机分舱状态与视口切换还原监听
+  syncMobileBottomTabHighlight(App.mobileTab || "machines");
   let _mobScrollRaf = 0;
   window.addEventListener("scroll", () => {
     if (window.innerWidth > 768 || _mobScrollRaf) return;
     _mobScrollRaf = requestAnimationFrame(() => {
       _mobScrollRaf = 0;
-      syncMobileTabByScroll();
+      syncMobileNavScrollState();
     });
   }, { passive: true });
+  window.addEventListener("resize", () => {
+    syncMobileViewportState();
+  });
+
+  // 手机端分舱专属按钮联动（复用桌面既有入口，零逻辑分叉）
+  document.getElementById("btnIosMobLogsRemote")?.addEventListener("click", () => {
+    openModal("remoteLogModal");
+    loadRemoteLogs(App.remoteKind || "deploy");
+  });
+  document.getElementById("btnIosMobAddAccount")?.addEventListener("click", () => {
+    openSetupModal("setupPaneColab");
+  });
+  document.getElementById("btnIosMobCopyGw")?.addEventListener("click", () => copyEndpointBaseUrl());
+  document.getElementById("btnIosMobTestChat")?.addEventListener("click", () => openModal("selftestModal"));
+  document.getElementById("btnIosMobToggleCurl")?.addEventListener("click", ev => {
+    const pre = document.getElementById("iosMobCurlPre");
+    if (!pre) return;
+    const next = !pre.classList.contains("open");
+    pre.classList.toggle("open", next);
+    ev.currentTarget.textContent = next ? "收起示例" : "curl 示例";
+  });
+  document.getElementById("btnIosPrefPolicies")?.addEventListener("click", () => openStopSettingsTab(""));
+  document.getElementById("btnIosPrefSetupColab")?.addEventListener("click", () => openSetupModal("setupPaneColab"));
+  document.getElementById("btnIosPrefSetupDrive")?.addEventListener("click", () => openSetupModal("setupPaneDrive"));
+  document.querySelectorAll("#iosMobThemeSeg [data-ios-theme-pref]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      applyTheme(btn.dataset.iosThemePref, true);
+      showToast(`已切换为「${btn.textContent.trim()}」`);
+    });
+  });
+  document.getElementById("iosMobSoundSwitch")?.addEventListener("click", () => {
+    document.getElementById("btnSoundToggle")?.click();
+  });
+  document.getElementById("btnIosPrefDiag")?.addEventListener("click", () => openModal("diagModal"));
+  document.getElementById("btnIosPrefOrb")?.addEventListener("click", () => {
+    document.getElementById("btnTopStatusOrb")?.click();
+  });
+  document.getElementById("btnIosPrefUpdate")?.addEventListener("click", () => openUpdateModal(true));
+  const initVerText = (document.getElementById("btnVersionUpdate")?.textContent || "").trim();
+  const initMobVerEl = document.getElementById("iosMobVersionVal");
+  if (initMobVerEl && initVerText) {
+    initMobVerEl.textContent = `${initVerText} ›`;
+  }
 
   // 底部悬浮灵动状态岛交互：自由拖动 + 点击胶囊原地展开/缩回 + 准确倒计时展开
   initOrbDragHandlers();
@@ -17889,6 +19538,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("btnOrbGotoOrphan").onclick = () => {
     closeStatusOrb(true);
+    if (window.innerWidth <= 768 && App.mobileTab !== "machines") {
+      setMobileTab("machines", { silentScroll: true });
+    }
     const cloudCard = document.getElementById("cloudInstancesCard");
     if (cloudCard && getComputedStyle(cloudCard).display !== "none") {
       cloudCard.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -19046,6 +20698,10 @@ document.addEventListener("DOMContentLoaded", () => {
         pillBtn.title = `当前版本 v${curVer}，点击检查远程更新`;
       }
     }
+    const mobVerEl = document.getElementById("iosMobVersionVal");
+    if (mobVerEl) {
+      mobVerEl.textContent = hasUpdate ? `v${curVer} → v${latestVer} ›` : `v${curVer} ›`;
+    }
 
     const banner = document.getElementById("updateBanner");
     if (banner) {
@@ -19106,7 +20762,7 @@ document.addEventListener("DOMContentLoaded", () => {
       ? String(info.repo)
       : "panda-z519/colab-gpu-console";
     const repoUrl = `https://github.com/${repoSafe}`;
-    ["btnTopGithubRepo", "btnMenuGithubRepo", "updateRepoLink"].forEach(id => {
+    ["btnTopGithubRepo", "btnMenuGithubRepo", "updateRepoLink", "btnIosPrefGithub"].forEach(id => {
       const a = document.getElementById(id);
       if (a) a.href = repoUrl;
     });
