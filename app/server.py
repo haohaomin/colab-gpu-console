@@ -43,11 +43,12 @@ if _APP_DIR not in sys.path:
 import account_pool  # noqa: E402
 import gateway  # noqa: E402
 import model_catalog  # noqa: E402
+import timing_history  # noqa: E402
 import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.5.3"
+APP_VERSION = "6.6.0"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -619,6 +620,11 @@ DEFAULT_CONFIG = {
     "maxConsumedCu": 0.0,
     "minRemainingCu": 0.0,
     "accountPolicies": {},
+    "historyRetention": {
+        "retentionDays": timing_history.DEFAULT_RETENTION_DAYS,
+        "maxRecords": timing_history.DEFAULT_MAX_RECORDS,
+        "autoPrune": True,
+    },
     "browserNotify": False,
     "webhookUrl": "",
     "autoUpdate": False,
@@ -838,6 +844,7 @@ def normalize_config(raw):
         "maxConsumedCu": clamp_float(src.get("maxConsumedCu", 0.0), 0.0, 10000.0, 0.0),
         "minRemainingCu": clamp_float(src.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0),
         "accountPolicies": acct_policies,
+        "historyRetention": timing_history.normalize_retention_config(src.get("historyRetention")),
         "browserNotify": bool(src.get("browserNotify", False)),
         "webhookUrl": webhook,
         "autoUpdate": bool(src.get("autoUpdate", False)),
@@ -7975,11 +7982,83 @@ def stop_orphan_session(endpoint, account_id="default"):
     return {"ok": False, "msg": f"释放指令已发送但复查仍未确认（{out[:120] or '请刷新检查'}）"}
 
 
+_HISTORY_HOUSEKEEP_LOCK = threading.Lock()
+_HISTORY_HOUSEKEEP_STATE = {"last_stale_ts": 0.0, "last_prune_ts": 0.0}
+
+
+def _enrich_slot_stage_timings(item):
+    """为槽位状态对象增量补全 run_id 与两级 stage_timings（兼容老状态文件与实时部署子阶段解析）。"""
+    if not isinstance(item, dict):
+        return item
+    now_ts = int(time.time())
+    st = str(item.get("state") or "").strip().lower()
+    existing = item.get("stage_timings") if isinstance(item.get("stage_timings"), dict) else {}
+    acq_start = int(item.get("acquire_started_at") or (existing.get("acquire") or {}).get("started_at") or 0)
+    acq_at = int(item.get("acquired_at") or (existing.get("acquire") or {}).get("ended_at") or 0)
+    dep_start = int(item.get("deploy_started_at") or (existing.get("deploy") or {}).get("started_at") or acq_at or 0)
+    on_since = int(item.get("online_since") or (existing.get("online") or {}).get("started_at") or 0)
+    paused_s = int(item.get("paused_seconds") or (existing.get("acquire") or {}).get("paused_seconds") or 0)
+    dep_retries = int(item.get("deploy_retries") or (existing.get("deploy") or {}).get("retries") or 0)
+    dlog = str(item.get("deploy_log") or "").strip()
+    if not dlog:
+        sid = int(item.get("slot_id") or 1)
+        cand = LOG_DIR / f"deploy-slot-{sid}.log"
+        if cand.is_file():
+            dlog = str(cand)
+        elif (LOG_DIR / "deploy-unified.log").is_file():
+            dlog = str(LOG_DIR / "deploy-unified.log")
+    if acq_start > 0 or acq_at > 0 or on_since > 0 or existing:
+        item["stage_timings"] = timing_history.build_stage_timings(
+            state=st or "stopped",
+            acquire_started_at=acq_start,
+            acquired_at=acq_at,
+            deploy_started_at=dep_start,
+            online_since=on_since,
+            paused_seconds=paused_s,
+            keepalive_only=bool(item.get("keepalive_only")),
+            attempts_round=int(item.get("attempts_round") or 0),
+            deploy_retries=dep_retries,
+            deploy_log_path=dlog or None,
+            now_ts=now_ts,
+        )
+    else:
+        item.setdefault("stage_timings", {})
+    item.setdefault("run_id", "")
+    item.setdefault("paused_seconds", paused_s)
+    item.setdefault("deploy_retries", dep_retries)
+    return item
+
+
+def _maybe_housekeep_timing_history(active_slot_run_ids, cfg, force=False):
+    """低频执行僵尸活跃记录封口与基于 TTL/条数上限的自动清理。"""
+    now_mono = time.monotonic()
+    do_stale = False
+    do_prune = False
+    with _HISTORY_HOUSEKEEP_LOCK:
+        if force or (now_mono - _HISTORY_HOUSEKEEP_STATE["last_stale_ts"] >= 60.0):
+            _HISTORY_HOUSEKEEP_STATE["last_stale_ts"] = now_mono
+            do_stale = True
+        if force or (now_mono - _HISTORY_HOUSEKEEP_STATE["last_prune_ts"] >= 3600.0):
+            _HISTORY_HOUSEKEEP_STATE["last_prune_ts"] = now_mono
+            do_prune = True
+    db_path = timing_history.get_db_path(PRIVATE_DIR)
+    if do_stale:
+        timing_history.close_stale_active_runs(active_slot_run_ids=active_slot_run_ids, db_path=db_path)
+    if do_prune:
+        ret = timing_history.normalize_retention_config((cfg or {}).get("historyRetention"))
+        if ret.get("autoPrune"):
+            try:
+                timing_history.prune_history(mode="expired", retention_cfg=ret, dry_run=False, db_path=db_path)
+            except Exception as exc:
+                sys.stderr.write(f"[timing_history] 自动清理降级跳过（{redact_secrets(str(exc))[:140]}）\n")
+
+
 def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, keepalive_info, phase_raw="", pos=0, deploy_substage=""):
     """构建统一的多机集群槽位视图（优先聚合独立单槽 slot-*.status.json，其次兼容 cluster-slots.json 与单机视图）。"""
     active_workers = list_active_slot_workers()
     configured_ids = _configured_slot_ids(cfg)
     indep_slots = []
+    active_slot_run_ids = {}
     has_indep_files = False
     for sid in range(1, MAX_MACHINES + 1):
         st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
@@ -8002,6 +8081,8 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
             item["pid"] = wpid or 0
             item["paused"] = (PRIVATE_DIR / f"slot-{sid}.paused").is_file()
             item["config_dirty"] = is_slot_config_dirty(sid, cfg) if wpid else False
+            if wpid:
+                active_slot_run_ids[sid] = str(item.get("run_id") or "")
             if not wpid and item.get("state") in ("online", "acquiring", "deploying", "paused"):
                 item["state"] = "stopped"
                 item["session"] = ""
@@ -8020,9 +8101,11 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                     )
             else:
                 item["keepalive"] = None
+            _enrich_slot_stage_timings(item)
             indep_slots.append(item)
 
     if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused", "quota_cap", "circuit_open", "blocked") for x in indep_slots)):
+        _maybe_housekeep_timing_history(active_slot_run_ids, cfg)
         total_ids = configured_ids | {x["slot_id"] for x in indep_slots}
         total_n = max(1, min(MAX_MACHINES, len(total_ids)))
         return {
@@ -8051,6 +8134,8 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                 slots = []
                 for s in raw["slots"]:
                     item = dict(s)
+                    if pid and item.get("state") in ("acquiring", "deploying", "online", "paused"):
+                        active_slot_run_ids[int(item.get("slot_id") or 1)] = str(item.get("run_id") or "")
                     sn = str(item.get("session") or "")
                     if sn and sn != "?":
                         item["keepalive"] = parse_keepalive_info(sn, pid, cfg)
@@ -8064,7 +8149,9 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                             )
                     else:
                         item["keepalive"] = None
+                    _enrich_slot_stage_timings(item)
                     slots.append(item)
+                _maybe_housekeep_timing_history(active_slot_run_ids, cfg)
                 return {
                     "target_machines": int(raw.get("target_machines") or target_n),
                     "online_count": sum(1 for x in slots if x.get("state") == "online"),
@@ -8075,6 +8162,9 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                 }
         except Exception:
             pass
+
+    if not pid:
+        _maybe_housekeep_timing_history(active_slot_run_ids, cfg)
 
     # 单机模式或未落盘 cluster-slots.json 时合成统一槽位对象
     non_orphan = [m for m in (machine_items or []) if not m.get("orphaned")]
@@ -8119,6 +8209,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
         "quota_cap": False,
         "last_error": "",
     }
+    _enrich_slot_stage_timings(slot_one)
     return {
         "target_machines": target_n,
         "online_count": 1 if st == "online" else 0,
@@ -10528,6 +10619,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_remote_logs(url.query)
             return
 
+        if path == "/api/history/runs":
+            self.handle_api_history_runs(url.query)
+            return
+
+        if path == "/api/history/export":
+            self.handle_api_history_export(url.query)
+            return
+
         if path == "/api/update/status":
             if is_dev_test_mode():
                 self.send_json({
@@ -10589,6 +10688,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("body must be JSON object")
         except Exception:
             self.send_json({"ok": False, "msg": "请求体不是合法 JSON 对象"}, status=400)
+            return
+
+        if url.path == "/api/history/retention":
+            self.handle_api_history_retention(data)
+            return
+
+        if url.path == "/api/history/prune":
+            self.handle_api_history_prune(data)
             return
 
         if url.path == "/api/config":
@@ -12005,6 +12112,183 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "recommended_models": recommended_models,
         })
 
+    def _parse_history_query_filters(self, query):
+        parsed = urllib.parse.parse_qs(query or "")
+        slot_raw = str((parsed.get("slot_id") or [""])[0] or "").strip()
+        if slot_raw and slot_raw.lower() != "all":
+            if not re.match(r"^\d+$", slot_raw) or not (1 <= int(slot_raw) <= MAX_MACHINES):
+                return None, f"无效的机器槽位编号：{slot_raw}"
+        gpu_raw = str((parsed.get("gpu") or [""])[0] or "").strip().lower()
+        if gpu_raw and gpu_raw != "all" and not re.match(r"^[a-z0-9_-]{1,24}$", gpu_raw):
+            return None, f"无效的机型筛选参数：{gpu_raw}"
+        status_raw = str((parsed.get("status") or [""])[0] or "").strip().lower()
+        if status_raw and status_raw != "all" and status_raw not in timing_history.ALL_STATUSES:
+            return None, f"无效的状态筛选参数：{status_raw}"
+        model_raw = str((parsed.get("model") or [""])[0] or "").strip()[:120]
+        days_raw = str((parsed.get("days") or [""])[0] or "").strip()
+        limit_raw = str((parsed.get("limit") or ["50"])[0] or "50").strip()
+        offset_raw = str((parsed.get("offset") or ["0"])[0] or "0").strip()
+        return {
+            "slot_id": slot_raw or "all",
+            "gpu": gpu_raw or "all",
+            "status": status_raw or "all",
+            "model": model_raw,
+            "days": days_raw,
+            "limit": clamp_int(limit_raw, 1, 200, 50),
+            "offset": clamp_int(offset_raw, 0, 100000, 0),
+        }, ""
+
+    def handle_api_history_runs(self, query):
+        filters, err = self._parse_history_query_filters(query)
+        if err:
+            self.send_json({"ok": False, "msg": err}, status=400)
+            return
+        cfg = load_config()
+        ret_cfg = timing_history.normalize_retention_config(cfg.get("historyRetention"))
+        try:
+            data = timing_history.query_history_runs(
+                filters,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+                retention_cfg=ret_cfg,
+            )
+            self.send_json({"ok": True, **data})
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"历史存储读取失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+
+    def handle_api_history_export(self, query):
+        filters, err = self._parse_history_query_filters(query)
+        if err:
+            self.send_json({"ok": False, "msg": err}, status=400)
+            return
+        cfg = load_config()
+        ret_cfg = timing_history.normalize_retention_config(cfg.get("historyRetention"))
+        try:
+            payload = timing_history.export_history_runs(
+                filters,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+                retention_cfg=ret_cfg,
+            )
+            raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_security_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="colab-acquire-history.json"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"导出失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+
+    @staticmethod
+    def _parse_strict_bool(val, default=False):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)) and val in (0, 1):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off", ""):
+                return False
+        return bool(default)
+
+    def handle_api_history_retention(self, data):
+        raw_days = data.get("retentionDays", data.get("retention_days"))
+        raw_max = data.get("maxRecords", data.get("max_records"))
+        raw_auto = data.get("autoPrune", data.get("auto_prune", True))
+        try:
+            if raw_days is not None:
+                if isinstance(raw_days, bool):
+                    raise ValueError("bool not allowed")
+                d_val = int(raw_days)
+                if not (timing_history.MIN_RETENTION_DAYS <= d_val <= timing_history.MAX_RETENTION_DAYS):
+                    self.send_json(
+                        {"ok": False, "msg": f"保留天数须在 {timing_history.MIN_RETENTION_DAYS}..{timing_history.MAX_RETENTION_DAYS} 之间"},
+                        status=400,
+                    )
+                    return
+            if raw_max is not None:
+                if isinstance(raw_max, bool):
+                    raise ValueError("bool not allowed")
+                m_val = int(raw_max)
+                if not (timing_history.MIN_MAX_RECORDS <= m_val <= timing_history.MAX_MAX_RECORDS):
+                    self.send_json(
+                        {"ok": False, "msg": f"最大条数须在 {timing_history.MIN_MAX_RECORDS}..{timing_history.MAX_MAX_RECORDS} 之间"},
+                        status=400,
+                    )
+                    return
+        except (TypeError, ValueError):
+            self.send_json({"ok": False, "msg": "保留天数与最大条数必须为整数"}, status=400)
+            return
+
+        cfg = load_config()
+        cur = timing_history.normalize_retention_config(cfg.get("historyRetention"))
+        merged = timing_history.normalize_retention_config({
+            "retentionDays": cur["retentionDays"] if raw_days is None else int(raw_days),
+            "maxRecords": cur["maxRecords"] if raw_max is None else int(raw_max),
+            "autoPrune": self._parse_strict_bool(raw_auto, default=True),
+        })
+        cfg["historyRetention"] = merged
+        saved = save_config(cfg)
+        prune_res = None
+        if merged["autoPrune"]:
+            try:
+                prune_res = timing_history.prune_history(
+                    mode="expired",
+                    retention_cfg=merged,
+                    dry_run=False,
+                    db_path=timing_history.get_db_path(PRIVATE_DIR),
+                )
+            except Exception as exc:
+                self.send_json({
+                    "ok": True,
+                    "retention": saved["historyRetention"],
+                    "prune": None,
+                    "msg": f"保留策略已保存（即时清理暂被跳过：{redact_secrets(str(exc))[:120]}）",
+                })
+                return
+        self.send_json({
+            "ok": True,
+            "retention": saved["historyRetention"],
+            "prune": prune_res,
+            "msg": "历史保留策略已保存",
+        })
+
+    def handle_api_history_prune(self, data):
+        mode = str(data.get("mode") or "expired").strip().lower()
+        run_id = str(data.get("run_id") or "").strip()
+        if run_id and not data.get("mode"):
+            mode = "single"
+        if mode not in ("expired", "all", "single"):
+            self.send_json({"ok": False, "msg": f"不支持的清理模式：{mode}"}, status=400)
+            return
+        if mode == "single" and not re.match(r"^[A-Za-z0-9_.:-]{3,96}$", run_id):
+            self.send_json({"ok": False, "msg": "缺少或无效的 run_id"}, status=400)
+            return
+        dry_run = self._parse_strict_bool(data.get("dry_run", False), default=False)
+        cfg = load_config()
+        ret_cfg = timing_history.normalize_retention_config(cfg.get("historyRetention"))
+        try:
+            res = timing_history.prune_history(
+                mode=mode,
+                retention_cfg=ret_cfg,
+                run_id=run_id,
+                dry_run=dry_run,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"清理历史失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+            return
+        if res.get("protected_active"):
+            self.send_json({**res, "ok": False, "msg": "该记录正在运行或在线中，受保护不可删除"}, status=409)
+            return
+        self.send_json({
+            **res,
+            "msg": (f"预演完成：预计清理 {res['matched']} 条终态记录" if dry_run else f"清理完成：已删除 {res['deleted']} 条终态记录"),
+        })
+
     def handle_api_remote_logs(self, query):
         parsed = urllib.parse.parse_qs(query)
         kind = (parsed.get("kind", ["deploy"])[0] or "deploy").lower()
@@ -12969,6 +13253,36 @@ def ensure_ssh_keypair():
         pass
 
 
+def _startup_history_housekeep():
+    try:
+        active_workers = list_active_slot_workers()
+        active_map = {}
+        for sid in active_workers:
+            st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+            rid = ""
+            if st_path.is_file():
+                try:
+                    rid = str(json.loads(st_path.read_text(encoding="utf-8")).get("run_id") or "")
+                except Exception:
+                    rid = ""
+            active_map[sid] = rid
+        # 兼容热重启期间仍在运行的旧版多机编排器（cluster-slots.json），防止误封活槽位
+        legacy_pid, _ = get_running_process()
+        slots_file = PRIVATE_DIR / "cluster-slots.json"
+        if legacy_pid and slots_file.is_file():
+            try:
+                raw_slots = json.loads(slots_file.read_text(encoding="utf-8")).get("slots") or []
+                for item in raw_slots:
+                    if isinstance(item, dict) and item.get("state") in ("acquiring", "deploying", "online", "paused"):
+                        sid = int(item.get("slot_id") or 1)
+                        active_map.setdefault(sid, str(item.get("run_id") or ""))
+            except Exception:
+                pass
+        _maybe_housekeep_timing_history(active_map, load_config(), force=True)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     ensure_ssh_keypair()
     with ReusableThreadingTCPServer((HOST, PORT), ConsoleHandler) as httpd:
@@ -12985,6 +13299,7 @@ if __name__ == "__main__":
         signal.signal(signal.SIGTERM, _on_sigterm)
         threading.Thread(target=ensure_unified_gateway, daemon=True).start()
         threading.Thread(target=_auto_resume_after_restart, daemon=True).start()
+        threading.Thread(target=_startup_history_housekeep, daemon=True).start()
         threading.Thread(target=fetch_status_probes, daemon=True).start()
         threading.Thread(target=model_catalog.scan_drive_files, args=(PRIVATE_DIR, True), daemon=True).start()
         threading.Thread(target=_auto_start_daemon, daemon=True).start()

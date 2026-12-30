@@ -25,6 +25,12 @@ mkdir -p "$PRIVATE_DIR/logs"
 
 stamp() { date '+%F %T'; }
 note() { printf '%s %s\n' "$(stamp)" "$*" | tee -a "$LOG"; }
+stage_mark() {
+  local key="$1" st="$2"
+  shift 2 || true
+  local extra="$*"
+  printf '%s STAGE_MARK key=%s state=%s ts=%s%s\n' "$(stamp)" "$key" "$st" "$(date +%s)" "${extra:+ $extra}" >>"$LOG"
+}
 
 # 默认使用普通 colab ssh，避免 --force 粗暴杀掉页面「远端日志」或本机转发隧道；
 # 仅在确实命中旧 SSH 僵尸连接（HTTP 429 / Too Many / stale）时降级 --force 清理 1 次重试
@@ -234,8 +240,10 @@ out_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="ut
 print(f"已生成 deploy-spec.json：gpu={gpu_id} engine={spec['engine']} model={spec['model_name']}")
 PY
 
+stage_mark upload_config start "detail=渲染部署清单并上传脚本与短效凭据"
 note "渲染并上传配置（会话 ${SESSION} · 机型 ${GPU_ID}）"
 NINFER_SESSION="$SESSION" python3 "$ROOT/scripts/ninfer/render_unified_config.py" "$SPEC_JSON" "$TMPD" >>"$LOG" 2>&1 || {
+  stage_mark upload_config fail "detail=统一配置渲染失败"
   note "统一配置渲染失败"; exit 1; }
 
 colab upload -s "$SESSION" "$SPEC_JSON" /content/deploy-spec.json >>"$LOG" 2>&1
@@ -311,9 +319,10 @@ else
   ssh_exec 'rm -f /content/.hf-token /root/.config/colab-hf/token' >>"$LOG" 2>&1 || true
 fi
 
+stage_mark upload_config done "detail=配置脚本与短效凭据上传完成"
 note "启动远程部署（后台，批次 ${DEPLOY_ID}）"
 ssh_exec bash -lc "
-  rm -f /content/.rclone.conf /root/.config/rclone/rclone.conf 2>/dev/null || true
+  rm -f /content/.rclone.conf /root/.config/rclone/rclone.conf /content/logs/deploy-stages.log 2>/dev/null || true
   chmod 600 /content/frpc.toml /content/ninfer.local.toml /content/ninfer-a100.ini /content/llama-server.json /content/sd-server.json /content/vllm-omni.json /content/.drive-api.json /content/.hf-token 2>/dev/null || true
   chmod +x /content/deploy-unified-remote.sh
   mkdir -p /content/logs
@@ -376,7 +385,9 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     [ -n \"\$restarts\" ] || restarts=0
     proxy_restarts=\"\$(cat /content/logs/compat_proxy.restarts 2>/dev/null | tr -dc '0-9' || true)\"
     [ -n \"\$proxy_restarts\" ] || proxy_restarts=0
-    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__HEALTH_CODE__=%s\n__SERVE_RESTARTS__=%s\n__PROXY_RESTARTS__=%s\n__TAIL_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$hcode\" \"\$restarts\" \"\$proxy_restarts\"
+    printf '__STATE__=%s\n__ALIVE__=%s\n__HEALTH__=%s\n__HEALTH_CODE__=%s\n__SERVE_RESTARTS__=%s\n__PROXY_RESTARTS__=%s\n__STAGES_START__\n' \"\$st\" \"\$alive\" \"\$hlth\" \"\$hcode\" \"\$restarts\" \"\$proxy_restarts\"
+    cat /content/logs/deploy-stages.log 2>/dev/null || true
+    printf '__TAIL_START__\n'
     tail -n 5 /content/logs/deploy-unified.log 2>/dev/null || true
   " 2>/dev/null)" || probe_rc=$?
 
@@ -397,6 +408,13 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     [[ "$remote_restarts" =~ ^[0-9]+$ ]] || remote_restarts=0
     remote_proxy_restarts="$(printf '%s\n' "$probe_out" | sed -n 's/^__PROXY_RESTARTS__=//p' | head -n 1)"
     [[ "$remote_proxy_restarts" =~ ^[0-9]+$ ]] || remote_proxy_restarts=0
+    remote_stages_out="$(printf '%s\n' "$probe_out" | sed -n '/^__STAGES_START__$/,/^__TAIL_START__$/p' | sed '1d;$d')"
+    if [ -n "$remote_stages_out" ]; then
+      while IFS= read -r st_ln; do
+        [ -n "$st_ln" ] || continue
+        grep -Fqx "$st_ln" "$LOG" 2>/dev/null || printf '%s\n' "$st_ln" >>"$LOG"
+      done <<< "$remote_stages_out"
+    fi
     tail_out="$(printf '%s\n' "$probe_out" | sed -n '/^__TAIL_START__$/,$p' | tail -n +2)"
     offline_streak=0
   else
@@ -438,6 +456,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
             frpc_ok=1
           fi
           if [ "$frpc_ok" -eq 1 ] && curl -sf -m 20 "https://${LLM_SUBDOMAIN}/health" >/dev/null 2>&1; then
+            stage_mark service_ready done "detail=公网健康检查 200 通过"
             note "统一部署完成，公网健康检查通过（会话 $SESSION · ${DEPLOY_ID}）"
             exit 0
           fi
@@ -464,6 +483,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
               break
             fi
             if curl -sf -m 3 "http://127.0.0.1:${LOCAL_FORWARD_PORT}/health" >/dev/null 2>&1; then
+              stage_mark service_ready done "detail=本机转发健康检查 200 通过"
               note "统一部署完成，本机直连转发健康检查通过（http://127.0.0.1:${LOCAL_FORWARD_PORT}/v1 · ${DEPLOY_ID}）"
               exit 0
             fi
@@ -480,12 +500,14 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
             note "检测到推理服务累计崩溃重启 ${remote_restarts} 次（阈值 ${DEPLOY_CRASH_STREAK_LIMIT}）且仍未就绪，提前中止本轮等待并拉取远端报错日志"
             dump_remote_diag "serve 累计崩溃重启 ${remote_restarts} 次"
           fi
+          stage_mark service_ready fail "detail=推理服务或代理累计崩溃重启 ${total_remote_restarts} 次"
           exit 1
         elif printf '%s' "$tail_out" | grep -qE 'serve False|serve exited rc=|compat_proxy False|compat_proxy exited rc='; then
           serve_crash_streak=$((serve_crash_streak + 1))
           if [ "$serve_crash_streak" -ge "$DEPLOY_CRASH_STREAK_LIMIT" ]; then
             note "检测到推理服务或兼容代理持续崩溃重启（连续 ${serve_crash_streak} 次轮询异常），提前中止本轮等待并拉取远端报错日志"
             dump_remote_diag "服务或代理连续崩溃（${serve_crash_streak} 次）"
+            stage_mark service_ready fail "detail=服务持续崩溃重启（连续 ${serve_crash_streak} 次）"
             exit 1
           fi
         else
@@ -498,6 +520,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
           if [ "$health_http_err_streak" -ge "$DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT" ]; then
             note "检测到服务进程存活但本地 /health 连续 ${health_http_err_streak} 次返回 HTTP ${remote_health_code}（疑似引擎健康检查或鉴权协议不兼容），提前中止本轮等待并拉取远端诊断"
             dump_remote_diag "本地 /health 持续返回 HTTP ${remote_health_code}（连续 ${health_http_err_streak} 次）"
+            stage_mark service_ready fail "detail=本地 /health 连续返回 HTTP ${remote_health_code}"
             exit 1
           fi
         else
@@ -520,6 +543,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   esac
 done
 
+stage_mark service_ready fail "detail=等待服务健康探活超时"
 note "等待服务超时，检查 $LOG 与 /content/logs/deploy-unified.log"
 dump_remote_diag "等待服务超时"
 exit 1

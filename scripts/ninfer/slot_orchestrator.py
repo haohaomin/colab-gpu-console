@@ -26,6 +26,10 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+if str(ROOT / "app") not in sys.path:
+    sys.path.insert(0, str(ROOT / "app"))
+import timing_history  # noqa: E402
+
 PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
 LOG_DIR = PRIVATE_DIR / "logs"
 WINDOW_LOG = LOG_DIR / "daily-window.log"
@@ -239,6 +243,7 @@ class ClusterOrchestrator:
             }
             pref_slug = s_pool[0] if m_cfg else s_pool[(sid - 1) % len(s_pool)]
             self.slots[sid] = {
+                "run_id": timing_history.generate_run_id(sid, ts=now),
                 "slot_id": sid,
                 "label": s_label,
                 "state": "acquiring",
@@ -255,13 +260,17 @@ class ClusterOrchestrator:
                 "round": 1,
                 "acquire_started_at": now,
                 "acquired_at": 0,
+                "deploy_started_at": 0,
                 "online_since": 0,
+                "paused_seconds": 0,
+                "deploy_retries": 0,
                 "attempts_round": 0,
                 "fail_streak": 0,
                 "next_retry_at": 0,
                 "last_error": "",
                 "quota_cap": False,
                 "deploy_log": str(LOG_DIR / f"deploy-slot-{sid}.log"),
+                "stage_timings": {},
                 "updated_at": stamp(),
             }
         if self.resume_existing:
@@ -296,7 +305,10 @@ class ClusterOrchestrator:
                     s["round"] = max(1, int(item.get("round") or 1))
                     s["acquire_started_at"] = int(item.get("acquire_started_at") or s["acquire_started_at"])
                     s["acquired_at"] = int(item.get("acquired_at") or 0)
+                    s["deploy_started_at"] = int(item.get("deploy_started_at") or s["acquired_at"] or 0)
                     s["online_since"] = int(item.get("online_since") or 0)
+                    if item.get("run_id"):
+                        s["run_id"] = str(item["run_id"])
                     self.known_sessions.add(prev_sess)
                     self._resumed_slots[sid] = {
                         "session": prev_sess,
@@ -343,9 +355,100 @@ class ClusterOrchestrator:
             return False
         return True
 
+    def _sync_slot_history(self, slot_snapshot, status_override=None, end_reason="", ended_at=0):
+        s = dict(slot_snapshot or {})
+        run_id = str(s.get("run_id") or "").strip()
+        if not run_id:
+            return
+        now = int(time.time())
+        st_raw = str(status_override or s.get("state") or "running").strip().lower()
+        if st_raw in ("acquiring", "paused", "deploying"):
+            hist_status = "running"
+        elif st_raw in timing_history.ALL_STATUSES:
+            hist_status = st_raw
+        else:
+            hist_status = "running"
+        is_terminal = hist_status in timing_history.TERMINAL_STATUSES
+        end_ts = int(ended_at or (now if is_terminal else 0))
+        stages = timing_history.build_stage_timings(
+            state=s.get("state") or "acquiring",
+            acquire_started_at=int(s.get("acquire_started_at") or 0),
+            acquired_at=int(s.get("acquired_at") or 0),
+            deploy_started_at=int(s.get("deploy_started_at") or 0),
+            online_since=int(s.get("online_since") or 0),
+            ended_at=end_ts,
+            paused_seconds=int(s.get("paused_seconds") or 0),
+            keepalive_only=bool(s.get("keepalive_only")),
+            attempts_round=int(s.get("attempts_round") or 0),
+            deploy_retries=int(s.get("deploy_retries") or 0),
+            deploy_log_path=s.get("deploy_log") or "",
+            now_ts=now,
+        )
+        retention_cfg = None
+        if is_terminal:
+            cfg_file = PRIVATE_DIR / "console_config.json"
+            if cfg_file.is_file():
+                try:
+                    retention_cfg = timing_history.normalize_retention_config(
+                        json.loads(cfg_file.read_text(encoding="utf-8")).get("historyRetention")
+                    )
+                except Exception:
+                    retention_cfg = timing_history.normalize_retention_config({})
+        timing_history.upsert_run(
+            {
+                "run_id": run_id,
+                "slot_id": int(s.get("slot_id") or 1),
+                "slot_label": str(s.get("label") or f"机器 #{s.get('slot_id', 1)}"),
+                "account_id": "default",
+                "gpu_pool": list(s.get("gpu_pool") or []),
+                "acquired_gpu": str(s.get("gpu") or ""),
+                "session_name": str(s.get("session") or ""),
+                "model_id": str(s.get("model_id") or ""),
+                "model_name": str(s.get("model_name") or ""),
+                "engine": str(s.get("engine") or ""),
+                "modality": str(s.get("modality") or ""),
+                "keepalive_only": bool(s.get("keepalive_only")),
+                "cache_source": str(stages.get("cache_source") or "none"),
+                "round_num": int(s.get("round") or 1),
+                "attempts_count": int(s.get("attempts_round") or 0),
+                "deploy_retries": int(s.get("deploy_retries") or 0),
+                "paused_seconds": int(s.get("paused_seconds") or 0),
+                "started_at": int(s.get("acquire_started_at") or now),
+                "acquired_at": int(s.get("acquired_at") or 0),
+                "online_at": int(s.get("online_since") or 0),
+                "ended_at": end_ts,
+                "acquire_duration_s": int((stages.get("acquire") or {}).get("duration_s") or 0),
+                "deploy_duration_s": int((stages.get("deploy") or {}).get("duration_s") or 0),
+                "cold_start_duration_s": int(stages.get("cold_start_duration_s") or 0),
+                "online_duration_s": int((stages.get("online") or {}).get("duration_s") or 0),
+                "stage_timings": stages,
+                "status": hist_status,
+                "end_reason": str(end_reason or s.get("last_error") or ""),
+                "updated_at": now,
+            },
+            db_path=timing_history.get_db_path(PRIVATE_DIR),
+            retention_cfg=retention_cfg,
+        )
+
     def write_snapshot(self, stopped_at=0):
+        now = int(time.time())
         with self.io_lock:
             with self.lock:
+                for s in self.slots.values():
+                    s["stage_timings"] = timing_history.build_stage_timings(
+                        state=s.get("state") or "acquiring",
+                        acquire_started_at=int(s.get("acquire_started_at") or 0),
+                        acquired_at=int(s.get("acquired_at") or 0),
+                        deploy_started_at=int(s.get("deploy_started_at") or 0),
+                        online_since=int(s.get("online_since") or 0),
+                        ended_at=int(stopped_at or 0),
+                        paused_seconds=int(s.get("paused_seconds") or 0),
+                        keepalive_only=bool(s.get("keepalive_only")),
+                        attempts_round=int(s.get("attempts_round") or 0),
+                        deploy_retries=int(s.get("deploy_retries") or 0),
+                        deploy_log_path=s.get("deploy_log") or "",
+                        now_ts=now,
+                    )
                 slots_list = [dict(self.slots[k]) for k in sorted(self.slots)]
                 online_slots = [s for s in slots_list if s["state"] == "online"]
                 deploy_slots = [s for s in slots_list if s["state"] == "deploying"]
@@ -629,24 +732,32 @@ class ClusterOrchestrator:
         except Exception:
             return 0
 
-    def reset_slot_for_reacquire(self, slot_id, inc_round=False):
+    def reset_slot_for_reacquire(self, slot_id, inc_round=False, prev_status="recycled", prev_reason="槽位下线，自动重抢"):
         now = int(time.time())
         with self.lock:
+            prev_snap = dict(self.slots[slot_id])
             s = self.slots[slot_id]
             if inc_round:
                 s["round"] = int(s["round"]) + 1
+            s["run_id"] = timing_history.generate_run_id(slot_id, ts=now)
             s["state"] = "acquiring"
             s["session"] = ""
             s["gpu"] = ""
             s["acquire_started_at"] = now
             s["acquired_at"] = 0
+            s["deploy_started_at"] = 0
             s["online_since"] = 0
+            s["paused_seconds"] = 0
+            s["deploy_retries"] = 0
             s["attempts_round"] = 0
             s["fail_streak"] = 0
             s["next_retry_at"] = 0
             s["last_error"] = ""
             s["quota_cap"] = False
             s["updated_at"] = stamp()
+            new_snap = dict(s)
+        self._sync_slot_history(prev_snap, status_override=prev_status, end_reason=prev_reason, ended_at=now)
+        self._sync_slot_history(new_snap, status_override="running")
         self.write_snapshot()
 
     def slot_worker(self, slot_id):
@@ -813,9 +924,11 @@ class ClusterOrchestrator:
                     with self.lock:
                         self.slots[slot_id]["state"] = "circuit_open"
                         self.slots[slot_id]["updated_at"] = stamp()
+                        snap_cb = dict(self.slots[slot_id])
                         all_cb = all(v["state"] == "circuit_open" for v in self.slots.values())
                         if all_cb:
                             self.all_circuit_open = True
+                    self._sync_slot_history(snap_cb, status_override="circuit_open", end_reason=f"连续失败 {streak_now} 次触发熔断")
                     self.write_snapshot()
                     self.log_acquire(slug, slot_id, f"CIRCUIT_OPEN 连续失败 {streak_now} 次（达到熔断阈值 {self.circuit_breaker}）")
                     self.log_window(f"槽位 {slot_id} 连续失败 {streak_now} 次触发熔断")
@@ -836,31 +949,39 @@ class ClusterOrchestrator:
                 deployed_ok = True
             elif keepalive_only:
                 self.log_window(f"槽位 {slot_id}（{sc.get('label', f'机器 #{slot_id}')}）抢到 {acquired_sess}（{acquired_slug.upper()}），配置为仅保活模式，直接进入在线护航态")
+                now_acq = int(time.time())
                 with self.lock:
                     s = self.slots[slot_id]
                     s["state"] = "online"
                     s["session"] = acquired_sess
                     s["gpu"] = acquired_slug
-                    s["acquired_at"] = int(time.time())
-                    s["online_since"] = int(time.time())
+                    s["acquired_at"] = now_acq
+                    s["deploy_started_at"] = now_acq
+                    s["online_since"] = now_acq
                     s["fail_streak"] = 0
                     s["next_retry_at"] = 0
                     s["last_error"] = ""
                     s["updated_at"] = stamp()
+                    snap = dict(s)
+                self._sync_slot_history(snap, status_override="online")
                 self.write_snapshot()
                 deployed_ok = True
             else:
                 self.log_window(f"槽位 {slot_id}（{sc.get('label', f'机器 #{slot_id}')}）抢到 {acquired_sess}（{acquired_slug.upper()}），立即拉起双保险保活并部署")
+                now_acq = int(time.time())
                 with self.lock:
                     s = self.slots[slot_id]
                     s["state"] = "deploying"
                     s["session"] = acquired_sess
                     s["gpu"] = acquired_slug
-                    s["acquired_at"] = int(time.time())
+                    s["acquired_at"] = now_acq
+                    s["deploy_started_at"] = now_acq
                     s["fail_streak"] = 0
                     s["next_retry_at"] = 0
                     s["last_error"] = ""
                     s["updated_at"] = stamp()
+                    snap = dict(s)
+                self._sync_slot_history(snap, status_override="running")
                 self.write_snapshot()
 
                 for deploy_attempt in range(1, 4):
@@ -902,6 +1023,8 @@ class ClusterOrchestrator:
                             self.known_sessions.discard(acquired_sess)
                         self.log_window(f"槽位 {slot_id} 部署途中 {acquired_sess} 被回收（rc={deploy_rc}）")
                         break
+                    with self.lock:
+                        self.slots[slot_id]["deploy_retries"] = deploy_attempt
                     self.log_window(f"槽位 {slot_id}（{acquired_sess}）第 {deploy_attempt}/3 次部署未确认（rc={deploy_rc}），仍在同机复查重试")
                     if deploy_attempt < 3:
                         self.stop_event.wait(30)
@@ -912,12 +1035,14 @@ class ClusterOrchestrator:
             if recycled_during_deploy:
                 if self.reapply_on_deploy_recycle and self.window_open():
                     self.log_window(f"槽位 {slot_id} 自动回退重抢并重置排队计时")
-                    self.reset_slot_for_reacquire(slot_id, inc_round=True)
+                    self.reset_slot_for_reacquire(slot_id, inc_round=True, prev_status="recycled", prev_reason="部署途中会话被回收")
                     continue
                 with self.lock:
+                    snap = dict(self.slots[slot_id])
                     self.slots[slot_id]["state"] = "stopped"
                     self.slots[slot_id]["session"] = ""
                     self.slots[slot_id]["updated_at"] = stamp()
+                self._sync_slot_history(snap, status_override="recycled", end_reason="部署途中会话被回收")
                 self.write_snapshot()
                 return
 
@@ -933,12 +1058,14 @@ class ClusterOrchestrator:
                 with self.lock:
                     self.known_sessions.discard(acquired_sess)
                 if self.reapply_on_deploy_recycle and self.window_open():
-                    self.reset_slot_for_reacquire(slot_id, inc_round=True)
+                    self.reset_slot_for_reacquire(slot_id, inc_round=True, prev_status="deploy_failed", prev_reason="同机连续 3 次部署失败")
                     continue
                 with self.lock:
+                    snap = dict(self.slots[slot_id])
                     self.slots[slot_id]["state"] = "stopped"
                     self.slots[slot_id]["session"] = ""
                     self.slots[slot_id]["updated_at"] = stamp()
+                self._sync_slot_history(snap, status_override="deploy_failed", end_reason="同机连续 3 次部署失败")
                 self.write_snapshot()
                 return
 
@@ -951,6 +1078,8 @@ class ClusterOrchestrator:
                     if not s.get("online_since"):
                         s["online_since"] = int(time.time())
                     s["updated_at"] = stamp()
+                    snap = dict(s)
+                self._sync_slot_history(snap, status_override="online")
                 self.write_snapshot()
 
             while self.window_open():
@@ -961,19 +1090,21 @@ class ClusterOrchestrator:
                 if st == "OFFLINE":
                     now = int(time.time())
                     with self.lock:
+                        snap_off = dict(self.slots[slot_id])
                         since = self.slots[slot_id]["online_since"]
                         if since > 0:
                             self.accumulated_usage_seconds += max(0, now - since)
-                            self.slots[slot_id]["online_since"] = 0
                         self.known_sessions.discard(acquired_sess)
                     self.stop_keepalive(acquired_sess)
                     self.stop_local_forward(acquired_sess)
                     self.log_window(f"槽位 {slot_id} 会话 {acquired_sess} 已下线")
                     if self.reapply_on_recycle and self.window_open():
                         self.log_window(f"槽位 {slot_id} 按策略立刻重置计时重抢下一轮")
-                        self.reset_slot_for_reacquire(slot_id, inc_round=True)
+                        self.reset_slot_for_reacquire(slot_id, inc_round=True, prev_status="recycled", prev_reason="在线运行中会话已下线，自动重抢")
                         break
+                    self._sync_slot_history(snap_off, status_override="recycled", end_reason="在线运行中会话已下线", ended_at=now)
                     with self.lock:
+                        self.slots[slot_id]["online_since"] = 0
                         self.slots[slot_id]["state"] = "stopped"
                         self.slots[slot_id]["session"] = ""
                         self.slots[slot_id]["updated_at"] = stamp()
@@ -999,15 +1130,21 @@ class ClusterOrchestrator:
             t.join(timeout=12)
 
         now = int(time.time())
+        shutdown_snaps = []
         with self.lock:
             sessions = set(self.known_sessions)
             for s in self.slots.values():
+                if s.get("state") in ("acquiring", "deploying", "online", "paused"):
+                    shutdown_snaps.append(dict(s))
                 if s["session"]:
                     sessions.add(s["session"])
                 if s["online_since"] > 0:
                     self.accumulated_usage_seconds += max(0, now - s["online_since"])
                     s["online_since"] = 0
             ka_names = set(self.keepalive_procs.keys()) | sessions
+        for snap in shutdown_snaps:
+            st_final = "cancelled" if not snap.get("acquired_at") else "stopped"
+            self._sync_slot_history(snap, status_override=st_final, end_reason=reason, ended_at=now)
         for sess in ka_names:
             self.stop_keepalive(sess)
             self.stop_local_forward(sess)

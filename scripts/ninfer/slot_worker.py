@@ -25,6 +25,10 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+if str(ROOT / "app") not in sys.path:
+    sys.path.insert(0, str(ROOT / "app"))
+import timing_history  # noqa: E402
+
 PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
 ACCOUNT_ID = (os.environ.get("COLAB_ACCOUNT_ID") or "default").strip().lower() or "default"
 LOG_DIR = PRIVATE_DIR / "logs"
@@ -243,7 +247,12 @@ class IndependentSlotWorker:
 
         now = int(time.time())
         self.accumulated_usage_seconds = 0
+        self._pause_started_at = 0
+        self._last_history_sync_ts = 0
+        self._last_history_status = ""
+        self._history_closed_run_id = ""
         self.state = {
+            "run_id": timing_history.generate_run_id(self.slot_id, ts=now),
             "slot_id": self.slot_id,
             "pid": os.getpid(),
             "label": self.label,
@@ -269,7 +278,10 @@ class IndependentSlotWorker:
             "run_started_at": now,
             "acquire_started_at": now,
             "acquired_at": 0,
+            "deploy_started_at": 0,
             "online_since": 0,
+            "paused_seconds": 0,
+            "deploy_retries": 0,
             "attempts_round": 0,
             "fail_streak": 0,
             "next_retry_at": 0,
@@ -279,6 +291,7 @@ class IndependentSlotWorker:
             "blocker_action": "",
             "quota_cap": False,
             "deploy_log": str(self.deploy_log),
+            "stage_timings": {},
             "updated_at": stamp(),
         }
 
@@ -298,13 +311,129 @@ class IndependentSlotWorker:
         except OSError:
             pass
 
+    def _current_paused_seconds(self, now_ts=None):
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        base = max(0, int(self.state.get("paused_seconds") or 0))
+        if self._pause_started_at > 0:
+            return base + max(0, now - self._pause_started_at)
+        return base
+
+    def _sync_pause_clock(self, is_paused, now_ts=None):
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        if is_paused:
+            if self._pause_started_at <= 0:
+                self._pause_started_at = now
+        elif self._pause_started_at > 0:
+            self.state["paused_seconds"] = max(0, int(self.state.get("paused_seconds") or 0)) + max(0, now - self._pause_started_at)
+            self._pause_started_at = 0
+
+    def _load_retention_cfg(self):
+        cfg_file = PRIVATE_DIR / "console_config.json"
+        if not cfg_file.is_file():
+            return timing_history.normalize_retention_config({})
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            return timing_history.normalize_retention_config((data or {}).get("historyRetention"))
+        except Exception:
+            return timing_history.normalize_retention_config({})
+
+    def _build_current_stage_timings(self, now_ts=None, ended_at=0):
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        return timing_history.build_stage_timings(
+            state=self.state.get("state") or "acquiring",
+            acquire_started_at=int(self.state.get("acquire_started_at") or 0),
+            acquired_at=int(self.state.get("acquired_at") or 0),
+            deploy_started_at=int(self.state.get("deploy_started_at") or 0),
+            online_since=int(self.state.get("online_since") or 0),
+            ended_at=int(ended_at or 0),
+            paused_seconds=self._current_paused_seconds(now),
+            keepalive_only=bool(self.keepalive_only),
+            attempts_round=int(self.state.get("attempts_round") or 0),
+            deploy_retries=int(self.state.get("deploy_retries") or 0),
+            deploy_log_path=self.deploy_log,
+            now_ts=now,
+        )
+
+    def _sync_history(self, status_override=None, end_reason="", ended_at=0, force=False):
+        run_id = str(self.state.get("run_id") or "").strip()
+        if not run_id:
+            return
+        now = int(time.time())
+        st_raw = str(status_override or self.state.get("state") or "running").strip().lower()
+        if st_raw in ("acquiring", "paused", "deploying"):
+            hist_status = "running"
+        elif st_raw in timing_history.ALL_STATUSES:
+            hist_status = st_raw
+        else:
+            hist_status = "running"
+
+        is_terminal = hist_status in timing_history.TERMINAL_STATUSES
+        if is_terminal and self._history_closed_run_id == run_id and not force:
+            return
+        if not force and hist_status == self._last_history_status and (now - self._last_history_sync_ts) < 30:
+            return
+
+        end_ts = int(ended_at or (now if is_terminal else 0))
+        stages = self._build_current_stage_timings(now_ts=now, ended_at=end_ts)
+        self.state["stage_timings"] = stages
+        online_dur = max(0, int((stages.get("online") or {}).get("duration_s") or 0))
+        if is_terminal and self.state.get("online_since", 0) > 0:
+            online_dur = max(online_dur, max(0, end_ts - int(self.state["online_since"])))
+        record = {
+            "run_id": run_id,
+            "slot_id": self.slot_id,
+            "slot_label": self.label,
+            "account_id": self.account_id,
+            "account_label": self.account_label,
+            "gpu_pool": list(self.gpu_pool),
+            "acquired_gpu": str(self.state.get("gpu") or ""),
+            "session_name": str(self.state.get("session") or ""),
+            "model_id": str(self.state.get("model_id") or ""),
+            "model_name": str(self.state.get("model_name") or ""),
+            "engine": str(self.state.get("engine") or ""),
+            "modality": str(self.state.get("modality") or ""),
+            "keepalive_only": bool(self.keepalive_only),
+            "cache_source": str(stages.get("cache_source") or "none"),
+            "round_num": int(self.state.get("round") or 1),
+            "attempts_count": int(self.state.get("attempts_round") or 0),
+            "deploy_retries": int(self.state.get("deploy_retries") or 0),
+            "paused_seconds": self._current_paused_seconds(now),
+            "started_at": int(self.state.get("acquire_started_at") or self.state.get("run_started_at") or now),
+            "acquired_at": int(self.state.get("acquired_at") or 0),
+            "online_at": int(self.state.get("online_since") or 0),
+            "ended_at": end_ts,
+            "acquire_duration_s": int((stages.get("acquire") or {}).get("duration_s") or 0),
+            "deploy_duration_s": int((stages.get("deploy") or {}).get("duration_s") or 0),
+            "cold_start_duration_s": int(stages.get("cold_start_duration_s") or 0),
+            "online_duration_s": online_dur,
+            "stage_timings": stages,
+            "status": hist_status,
+            "end_reason": str(end_reason or self.state.get("last_error") or ""),
+            "updated_at": now,
+        }
+        retention_cfg = self._load_retention_cfg() if is_terminal else None
+        timing_history.upsert_run(
+            record,
+            db_path=timing_history.get_db_path(PRIVATE_DIR),
+            retention_cfg=retention_cfg,
+        )
+        self._last_history_sync_ts = now
+        self._last_history_status = hist_status
+        if is_terminal:
+            self._history_closed_run_id = run_id
+
     def write_status(self):
-        self.state["paused"] = self.pause_file.is_file()
+        now = int(time.time())
+        is_paused = self.pause_file.is_file()
+        self._sync_pause_clock(is_paused, now_ts=now)
+        self.state["paused"] = is_paused
+        self.state["stage_timings"] = self._build_current_stage_timings(now_ts=now)
         self.state["updated_at"] = stamp()
         try:
             atomic_write_text(self.status_file, json.dumps(self.state, ensure_ascii=False, indent=2))
         except OSError:
             pass
+        self._sync_history(force=False)
 
     def current_usage_seconds(self):
         total = self.accumulated_usage_seconds
@@ -533,11 +662,19 @@ class IndependentSlotWorker:
         except Exception:
             return 0
 
-    def reset_for_reacquire(self, inc_round=False):
+    def reset_for_reacquire(self, inc_round=False, prev_status="recycled", prev_reason="会话下线，自动重置重抢"):
         now = int(time.time())
+        self._sync_pause_clock(False, now_ts=now)
+        # 归档封口上一轮运行记录，再开启新一轮 run_id
+        self._sync_history(status_override=prev_status, end_reason=prev_reason, ended_at=now, force=True)
         if inc_round:
             self.state["round"] = int(self.state["round"]) + 1
+        self._pause_started_at = 0
+        self._last_history_sync_ts = 0
+        self._last_history_status = ""
+        self._history_closed_run_id = ""
         self.state.update({
+            "run_id": timing_history.generate_run_id(self.slot_id, ts=now),
             "state": "acquiring",
             "session": "",
             "gpu": "",
@@ -547,7 +684,10 @@ class IndependentSlotWorker:
             ],
             "acquire_started_at": now,
             "acquired_at": 0,
+            "deploy_started_at": 0,
             "online_since": 0,
+            "paused_seconds": 0,
+            "deploy_retries": 0,
             "attempts_round": 0,
             "fail_streak": 0,
             "next_retry_at": 0,
@@ -558,6 +698,7 @@ class IndependentSlotWorker:
             "quota_cap": False,
         })
         self.write_status()
+        self._sync_history(status_override="running", force=True)
 
     def _owns_pid_file(self):
         if not self.pid_file.is_file():
@@ -593,9 +734,26 @@ class IndependentSlotWorker:
                 pass
 
     def cleanup_session(self, reason="收到单台停止信号"):
+        now = int(time.time())
+        self._sync_pause_clock(False, now_ts=now)
         sess = self.state.get("session") or ""
+        prev_state = str(self.state.get("state") or "")
+        # 先把当前轮次终态归档进 SQLite（保留 circuit_open/quota_cap/blocked 语义；未抢到即停止记为 cancelled）
+        if prev_state in ("circuit_open", "quota_cap", "blocked", "deploy_failed", "recycled"):
+            final_status = prev_state
+        elif not self.state.get("acquired_at"):
+            final_status = "cancelled"
+        else:
+            final_status = "stopped"
+        if self._history_closed_run_id != self.state.get("run_id"):
+            self._sync_history(
+                status_override=final_status,
+                end_reason=self.state.get("last_error") or reason,
+                ended_at=now,
+                force=True,
+            )
         if self.state.get("online_since", 0) > 0:
-            self.accumulated_usage_seconds += max(0, int(time.time()) - int(self.state["online_since"]))
+            self.accumulated_usage_seconds += max(0, now - int(self.state["online_since"]))
             self.state["online_since"] = 0
         self.stop_keepalive(sess)
         self.stop_local_forward(sess)
@@ -810,9 +968,11 @@ class IndependentSlotWorker:
                     break
 
                 # 阶段 2：抢到即保活 + 部署（或仅保活直接上线）
+                now_acq = int(time.time())
+                self._sync_pause_clock(False, now_ts=now_acq)
                 self.state["session"] = acquired_sess
                 self.state["gpu"] = acquired_slug
-                self.state["acquired_at"] = int(time.time())
+                self.state["acquired_at"] = now_acq
                 self.state["fail_streak"] = 0
                 self.state["next_retry_at"] = 0
                 self.state["last_error"] = ""
@@ -820,8 +980,10 @@ class IndependentSlotWorker:
 
                 if self.keepalive_only:
                     self.state["state"] = "online"
-                    self.state["online_since"] = int(time.time())
+                    self.state["deploy_started_at"] = now_acq
+                    self.state["online_since"] = now_acq
                     self.write_status()
+                    self._sync_history(status_override="online", force=True)
                     self.log_window(f"抢到 {acquired_sess}（仅保活模式），已直接进入防回收护航在线态")
                     deployed_ok = True
                     recycled_during_deploy = False
@@ -841,7 +1003,9 @@ class IndependentSlotWorker:
                         if isinstance(spec_aliases, list):
                             self.state["aliases"] = [str(a).strip() for a in spec_aliases if str(a).strip()]
                     self.state["state"] = "deploying"
+                    self.state["deploy_started_at"] = now_acq
                     self.write_status()
+                    self._sync_history(status_override="running", force=True)
                     self.log_window(f"抢到 {acquired_sess}（{acquired_slug.upper()}），开始部署到内部端口 {self.internal_port}")
                     deployed_ok = False
                     recycled_during_deploy = False
@@ -879,6 +1043,9 @@ class IndependentSlotWorker:
                             self.state["session"] = ""
                             self.log_window(f"部署途中 {acquired_sess} 被平台回收 (rc={rc})")
                             break
+                        self.state["deploy_retries"] = attempt
+                        self.write_status()
+                        self._sync_history(status_override="running", force=True)
                         self.log_window(f"{acquired_sess} 第 {attempt}/3 次部署未确认 (rc={rc})，仍在同机复查重试")
                         if attempt < 3:
                             self.stop_event.wait(30)
@@ -888,8 +1055,10 @@ class IndependentSlotWorker:
 
                 if recycled_during_deploy:
                     if self.reapply_on_deploy_recycle and self.window_open():
-                        self.reset_for_reacquire(inc_round=True)
+                        self.reset_for_reacquire(inc_round=True, prev_status="recycled", prev_reason="部署途中会话被平台回收，自动重抢")
                         continue
+                    self.state["state"] = "recycled"
+                    self.state["last_error"] = "部署途中会话被平台回收"
                     break
 
                 if not deployed_ok:
@@ -901,8 +1070,10 @@ class IndependentSlotWorker:
                         self.log_window(f"释放故障实例 {acquired_sess} 异常：{stop_exc}")
                     self.state["session"] = ""
                     if self.reapply_on_deploy_recycle and self.window_open():
-                        self.reset_for_reacquire(inc_round=True)
+                        self.reset_for_reacquire(inc_round=True, prev_status="deploy_failed", prev_reason="同机连续 3 次部署失败，已释放并重抢")
                         continue
+                    self.state["state"] = "deploy_failed"
+                    self.state["last_error"] = "同机连续 3 次部署失败，已释放故障实例"
                     break
 
                 # 阶段 3：在线巡检（仅保活模式已在阶段 2 落盘 online，跳过误导性网关上线日志）
@@ -911,6 +1082,7 @@ class IndependentSlotWorker:
                     if not self.state["online_since"]:
                         self.state["online_since"] = int(time.time())
                     self.write_status()
+                    self._sync_history(status_override="online", force=True)
                     self.log_window(f"{acquired_sess} 已上线并自动注册至统一路由网关（内部端口 {self.internal_port}）")
 
                 while self.window_open():
@@ -919,16 +1091,23 @@ class IndependentSlotWorker:
                         break
                     st = self.probe_session(acquired_sess, mode="session")
                     if st == "OFFLINE":
-                        if self.state["online_since"] > 0:
-                            self.accumulated_usage_seconds += max(0, int(time.time()) - int(self.state["online_since"]))
-                            self.state["online_since"] = 0
+                        now_off = int(time.time())
+                        # 先保留 online_since 完成历史封口，再累加并清零，避免 online_duration_s 归零丢失
                         self.stop_keepalive(acquired_sess)
                         self.stop_local_forward(acquired_sess)
-                        self.state["session"] = ""
                         self.log_window(f"{acquired_sess} 已下线")
                         if self.reapply_on_recycle and self.window_open():
-                            self.reset_for_reacquire(inc_round=True)
+                            if self.state["online_since"] > 0:
+                                self.accumulated_usage_seconds += max(0, now_off - int(self.state["online_since"]))
+                            self.reset_for_reacquire(inc_round=True, prev_status="recycled", prev_reason="在线运行中会话被平台回收，自动重抢")
                             break
+                        self.state["state"] = "recycled"
+                        self.state["last_error"] = "在线运行中会话已下线"
+                        self._sync_history(status_override="recycled", end_reason="在线运行中会话已下线", ended_at=now_off, force=True)
+                        if self.state["online_since"] > 0:
+                            self.accumulated_usage_seconds += max(0, now_off - int(self.state["online_since"]))
+                            self.state["online_since"] = 0
+                        self.state["session"] = ""
                         return
                     self.start_keepalive(acquired_sess)
         finally:

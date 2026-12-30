@@ -17,10 +17,12 @@ RESTORE_PY="${CONTENT_ROOT}/restore_cache.py"
 SUPERVISE_PY="${CONTENT_ROOT}/supervise.py"
 
 LOG="${CONTENT_ROOT}/logs/deploy-unified.log"
+STAGE_LOG="${CONTENT_ROOT}/logs/deploy-stages.log"
 STATE_FILE="${CONTENT_ROOT}/logs/deploy-unified.state"
 DEPLOY_ID="${NINFER_DEPLOY_ID:-deploy-manual}"
 HANDOFF_SUPERVISE=0
 FAILED_WRITTEN=0
+CURRENT_STAGE_KEY=""
 SD_SERVER_FRESH_INSTALL=0
 VLLM_OMNI_FRESH_INSTALL=0
 NINFER_ALL_FRESH_BUILD=0
@@ -28,12 +30,35 @@ ACTIVE_DRV_HDR=""
 ACTIVE_DRV_DEST=""
 ACTIVE_GET_PIP_TMP=""
 mkdir -p "${CONTENT_ROOT}/logs" "${CONTENT_ROOT}/models"
+: > "$STAGE_LOG"
 exec >>"$LOG" 2>&1
 
 stamp() { date '+%F %T'; }
 log() { printf '%s %s\n' "$(stamp)" "$*"; }
+stage_mark() {
+  local key="$1" st="$2"
+  shift 2 || true
+  local extra="$*"
+  if [ "$st" = "start" ]; then
+    CURRENT_STAGE_KEY="$key"
+  elif [ "$CURRENT_STAGE_KEY" = "$key" ]; then
+    CURRENT_STAGE_KEY=""
+  fi
+  local line
+  line="$(stamp) STAGE_MARK key=${key} state=${st} ts=$(date +%s)${extra:+ $extra}"
+  printf '%s\n' "$line"
+  printf '%s\n' "$line" >> "$STAGE_LOG" 2>/dev/null || true
+}
 write_state() { printf '%s\n' "$1" > "$STATE_FILE"; }
-fail() { FAILED_WRITTEN=1; write_state "FAILED:${DEPLOY_ID}:$*"; log "DEPLOY_FAILED(${DEPLOY_ID}): $*"; exit 1; }
+fail() {
+  FAILED_WRITTEN=1
+  if [ -n "$CURRENT_STAGE_KEY" ]; then
+    stage_mark "$CURRENT_STAGE_KEY" fail "detail=$*"
+  fi
+  write_state "FAILED:${DEPLOY_ID}:$*"
+  log "DEPLOY_FAILED(${DEPLOY_ID}): $*"
+  exit 1
+}
 on_exit() {
   local rc=$?
   rm -f "${CONTENT_ROOT}/.drive-api.json" "${CONTENT_ROOT}/.hf-token" "${CONTENT_ROOT}/.rclone.conf" \
@@ -107,6 +132,7 @@ check_disk_headroom() {
   fi
 }
 
+stage_mark env_deps start "detail=磁盘水位校验与远端基础依赖安装"
 check_disk_headroom
 
 # 1. 基础依赖（curl / git / unzip / zstd；严禁在 Colab 容器内安装 rclone）
@@ -142,6 +168,7 @@ if [ -f "${CONTENT_ROOT}/frpc.toml" ]; then
 else
   log "未检测到 ${CONTENT_ROOT}/frpc.toml，跳过 frpc 安装（本机 SSH 端口转发模式）"
 fi
+stage_mark env_deps done "detail=磁盘水位与系统依赖就绪"
 
 # 辅助：从 Drive 挂载或 Drive API v3 拉取命名归档文件到目标路径
 fetch_drive_named_archive() {
@@ -503,6 +530,7 @@ install_vllm_omni() {
 }
 
 # 2. 按引擎恢复运行时与模型权重
+stage_mark model_fetch start "detail=恢复云盘缓存或拉取模型权重"
 log "开始恢复运行时与模型权重（Drive 优先，未命中自动走 Hugging Face 下载）"
 rc=0
 COLAB_HF_TOKEN_FILE="$HF_TOKEN_FILE" python3 "$RESTORE_PY" --spec "$SPEC_FILE" --root "$CONTENT_ROOT" --drive-api "$DRIVE_API_FILE" || rc=$?
@@ -512,6 +540,47 @@ if [ -f "$HF_TOKEN_FILE" ] || [ -f "${CONTENT_ROOT}/.hf-token" ]; then
   rm -f "$HF_TOKEN_FILE" "${CONTENT_ROOT}/.hf-token" 2>/dev/null || true
   log "权重拉取阶段结束，已立即销毁临时 HF 访问凭据"
 fi
+
+FETCH_SOURCE="$(python3 - "${CONTENT_ROOT}/cache-fetch-report.json" <<'PY' 2>/dev/null || echo "none"
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    print("none")
+    raise SystemExit(0)
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+    items = d.get("items") or d.get("assets") or []
+    srcs = set()
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict):
+                s = str(it.get("source") or it.get("stage") or "").strip().lower()
+                if s:
+                    srcs.add(s)
+    if any(s in ("drive_api", "drive_mount", "drive") for s in srcs) and "hf" in srcs:
+        print("mixed")
+    elif "drive_api" in srcs:
+        print("drive_api")
+    elif "drive_mount" in srcs:
+        print("drive_mount")
+    elif "hf" in srcs:
+        print("hf")
+    elif "local" in srcs:
+        print("local")
+    else:
+        print("none")
+except Exception:
+    print("none")
+PY
+)"
+if [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && { [ "$ENGINE" = "ninfer" ] || [ "$ENGINE" = "ninfer-all" ]; }; }; then
+  stage_mark model_fetch done "source=${FETCH_SOURCE} detail=模型权重恢复阶段完成"
+else
+  stage_mark model_fetch fail "source=${FETCH_SOURCE} detail=模型权重恢复失败(rc=${rc})"
+  fail "${ENGINE} 模型权重恢复失败 rc=${rc}"
+fi
+
+stage_mark engine_setup start "detail=准备推理引擎 ${ENGINE}"
 
 if [ "$ENGINE" = "llama.cpp" ]; then
   [ "$rc" -eq 0 ] || fail "GGUF 权重恢复失败 rc=$rc"
@@ -560,6 +629,7 @@ elif [ "$ENGINE" = "ninfer-all" ]; then
 else
   fail "未知引擎：$ENGINE"
 fi
+stage_mark engine_setup done "detail=推理引擎 ${ENGINE} 准备就绪"
 
 chmod 600 "${CONTENT_ROOT}/frpc.toml" "${CONTENT_ROOT}/ninfer.local.toml" "${CONTENT_ROOT}/ninfer-a100.ini" \
   "${CONTENT_ROOT}/llama-server.json" "${CONTENT_ROOT}/sd-server.json" "${CONTENT_ROOT}/vllm-omni.json" "$DRIVE_API_FILE" 2>/dev/null || true
@@ -641,6 +711,7 @@ for _i in 1 2 3 4 5 6 7 8 9 10; do
   [ "$_i" -eq 8 ] && { pkill -9 -x ninfer-serve 2>/dev/null || true; pkill -9 -x llama-server 2>/dev/null || true; pkill -9 -x sd-server 2>/dev/null || true; pkill -9 -f '/content/vllm-omni-venv/bin/[v]llm' 2>/dev/null || true; pkill -9 -x vllm 2>/dev/null || true; pkill -9 -f '[p]ython3 /content/compat_proxy\.py' 2>/dev/null || true; pkill -9 -x frpc 2>/dev/null || true; }
   sleep 1
 done
+stage_mark service_ready start "detail=启动守护进程并等待模型加载显存探活"
 log "启动 supervise.py 守护服务（批次：${DEPLOY_ID}，引擎：${ENGINE}）"
 HANDOFF_SUPERVISE=1
 export NINFER_DEPLOY_ID="$DEPLOY_ID"

@@ -1,5 +1,27 @@
 # 更新日志（Changelog）
 
+## [6.6.0] - 2026-12-30
+
+### 新功能与架构增强
+
+- **每台机器当前抢占两级阶段耗时追踪（`slot_worker.py` / `slot_orchestrator.py` / `deploy-unified*.sh` / `server.py`）**：
+  - 顶层 3 阶段（`acquire` 排队抢卡、`deploy` 载入部署、`online` 在线服务）在状态跃迁后立即定格前序耗时不丢失；手动暂停期间单独累计 `paused_seconds` 并区分总排队耗时与有效抢卡耗时；`keepalive_only` 模式明确标为跳过部署。
+  - 部署脚本在 5 个部署子阶段（`upload_config` 配置与凭据上传、`env_deps` 远端环境与依赖、`model_fetch` 模型权重拉取、`engine_setup` 推理引擎准备、`service_ready` 加载显存与探活）输出轻量标准化 `STAGE_MARK` 埋点并通过 `deploy-stages.log` 无漏行同步；后端双源融合解析（带文件指纹缓存、跨轮防串读、跨时区 Unix 时间戳优先，并平滑兼容旧版无埋点日志与旧状态文件）。
+- **零新增依赖 SQLite 历史持久化与统计（`app/timing_history.py` / `app/server.py`）**：
+  - 基于 Python 3.12 标准库 `sqlite3` 在 `${COLAB_PRIVATE_DIR}/acquire-history.db`（WAL 模式、`busy_timeout=5000`、`0600` 权限）实现单轮单行 `UPSERT`，跨进程并发写锁冲突自动降级跳过不阻塞抢卡/部署/状态轮询主链路。
+  - 启动与低频巡检自动识别无活跃进程的僵尸 `running`/`online` 记录并按 `updated_at` 封口为 `interrupted`；入库与导出前全程经 `redact_secrets` 脱敏（覆盖 `Bearer`、`hf_`、`sk-`、`gh*_`、`ya29.` 等凭据）。
+  - 新增受控制台鉴权、同源 CSRF 校验与参数化防注入保护的 `/api/history/runs`、`/api/history/retention`、`/api/history/prune`、`/api/history/export` 四个接口，支持多维筛选分页、按机型汇总平均抢卡/平均部署耗时与上线率（进行中轮次不误计入失败分母），以及脱敏 JSON 导出。
+- **可配置持久化保存过期时间（TTL）与防膨胀治理**：
+  - `console_config.json` 增量支持 `historyRetention`（默认 `retentionDays: 30`、`maxRecords: 1000`、`autoPrune: true`），支持快捷档位（7 / 30 / 90 天 / 永久 `0`）与自定义天数/条数上限。
+  - 写入节流与后台低频巡检自动清理超时或超限终态记录，强制保护 `running`/`online` 活跃记录不被误删；手动清理支持 `dry_run` 预演统计，大批量删除后自动触发 `PRAGMA incremental_vacuum` 回收碎片。
+- **前端机器卡片耗时增强与独立「抢占耗时历史」弹窗（`web/index.html`）**：
+  - 机器卡片 3 步进度条定格已完成阶段耗时、实时走表当前阶段，并在进度条下方提供可折叠 5 步部署子阶段甘特条与冷启动摘要，全部新字段完整纳入 `renderMachineFleet()` 渲染指纹。
+  - 桌面顶栏、手机更多菜单与每台机器卡片均提供「历史」直达入口，打开独立「抢占耗时历史」弹窗/手机底部抽屉，支持按机型均值对比与语义分级着色、四列指标垂直对齐、保留策略编辑、清理预演确认与单条删除焦点衔接。
+
+### 质量与测试
+
+- 新增 `tests/test_timing_history.py`（覆盖 SQLite CRUD、多进程并发写、权限 `0600`、跨轮防串读、僵尸封口、TTL/条数清理与活跃保护、脱敏导出、真实 HTTP 鉴权/CSRF/异常降级，以及 Node `vm` 前端沙盒真执行），并将 `app/timing_history.py` 纳入 `tests/test_dev_contracts.py` 零三方依赖与 `COLAB_PRIVATE_DIR` 机器守卫。
+
 ## [6.5.3] - 2026-12-30
 
 ### 问题修复与架构增强

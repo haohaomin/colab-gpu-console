@@ -60,6 +60,11 @@
   --danger-border: rgba(220, 38, 38, 0.30);
 
   --bar-track: rgba(15, 23, 42, 0.08);
+  --stage-upload: #64748b;
+  --stage-env: #0284c7;
+  --stage-fetch: #2563eb;
+  --stage-engine: #7c3aed;
+  --stage-ready: #059669;
   --toast-bg: #1e293b;
   --toast-fg: #f8fafc;
   --toast-border: rgba(15, 23, 42, 0.16);
@@ -114,6 +119,11 @@
   --danger-border: rgba(248, 113, 113, 0.36);
 
   --bar-track: rgba(255, 255, 255, 0.09);
+  --stage-upload: #94a3b8;
+  --stage-env: #38bdf8;
+  --stage-fetch: #60a5fa;
+  --stage-engine: #a78bfa;
+  --stage-ready: #34d399;
   --toast-bg: #243042;
   --toast-fg: #f1f5f9;
   --toast-border: rgba(148, 163, 184, 0.28);
@@ -6876,6 +6886,545 @@ main.container {
   display: none;
 }
 
+/* ===== 抢占阶段耗时明细 & 独立耗时历史弹窗（零嵌套 @media，100% 既有语义令牌） ===== */
+.rs-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+}
+.rs-top b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rs-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mc-pause-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.mc-pause-note .mono {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mc-stage-box {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.mc-stage-head {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+  color: var(--fg);
+}
+.mc-stage-head:hover {
+  background: var(--surface-hover);
+}
+.mc-stage-summary {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-stage-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.mc-stage-toggle .chev {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.mc-stage-box.is-open .mc-stage-toggle .chev {
+  transform: rotate(180deg);
+}
+.mc-stage-body {
+  display: none;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  flex-direction: column;
+  gap: 8px;
+}
+.mc-stage-box.is-open .mc-stage-body {
+  display: flex;
+}
+.mc-gantt-strip {
+  display: flex;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bar-track);
+  gap: 2px;
+}
+.mc-gantt-seg {
+  height: 100%;
+  min-width: 4px;
+  border-radius: 3px;
+}
+.mc-substage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mc-substage-row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+}
+.mc-substage-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+.mc-substage-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mc-substage-name {
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.mc-substage-detail {
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-substage-dur {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mc-substage-dur.is-now {
+  color: var(--accent-text);
+}
+.mc-substage-dur.is-fail {
+  color: var(--danger-text);
+}
+
+/* 独立「抢占耗时历史」弹窗 */
+#timingHistoryModal .modal-dialog.wide {
+  max-width: 880px;
+}
+.th-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.th-close-mob {
+  display: none;
+}
+.th-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.th-gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 9px;
+}
+.th-gpu-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.th-gpu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.th-gpu-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.th-gpu-rate {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ok-text);
+  white-space: nowrap;
+}
+.th-gpu-rate.is-live {
+  color: var(--accent-text);
+}
+.th-gpu-rate.is-warn {
+  color: var(--warn-text);
+}
+.th-gpu-rate.is-danger {
+  color: var(--danger-text);
+}
+.th-btn-active {
+  background: var(--accent-bg) !important;
+  border-color: var(--accent-border) !important;
+  color: var(--accent-text) !important;
+}
+.th-gpu-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.th-metric-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.th-metric-kv span {
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.th-metric-kv strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.th-ratio-bar {
+  display: flex;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bar-track);
+  gap: 2px;
+}
+.th-ratio-acq {
+  background: var(--warn);
+}
+.th-ratio-dep {
+  background: var(--accent);
+}
+.th-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.th-filter-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.th-select,
+.th-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-input);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+}
+.th-retention-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.th-storage-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.th-retention-editor {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
+}
+.th-retention-editor.open {
+  display: flex;
+}
+.th-preset-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.th-chip-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.th-chip-btn:hover {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.th-chip-btn.active {
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+.th-retention-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.th-confirm-panel {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--danger-border);
+}
+.th-confirm-panel.open {
+  display: flex;
+}
+.th-confirm-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr));
+  gap: 8px;
+}
+.th-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.th-run-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 140ms ease;
+}
+.th-run-item.is-selected {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-bg);
+}
+.th-run-summary {
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+.th-run-summary:hover {
+  background: var(--surface-subtle);
+}
+.th-run-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.th-run-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.th-run-model {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.th-run-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.th-run-timings {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(56px, auto));
+  align-items: center;
+  gap: 10px;
+  justify-content: end;
+}
+.th-time-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+.th-time-cell span {
+  font-size: 10.5px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.th-time-cell strong {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.th-run-detail {
+  display: none;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-subtle);
+  flex-direction: column;
+  gap: 9px;
+}
+.th-run-item.is-expanded .th-run-detail {
+  display: flex;
+}
+.th-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 8px;
+}
+.th-detail-kv {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.th-detail-kv span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.th-detail-kv strong {
+  font-size: 12px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.th-detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.th-state-box {
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 22px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+.th-state-box.is-error {
+  border-style: solid;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+.th-state-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.th-state-desc {
+  font-size: 12px;
+  color: var(--muted);
+  max-width: 420px;
+}
+.th-skel-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.th-skel-line {
+  height: 11px;
+  border-radius: 6px;
+  background: var(--bar-track);
+}
+.th-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 @media (max-width: 768px) {
   :root,
   [data-theme="light"] {
@@ -8185,6 +8734,85 @@ main.container {
     font-size: 13px;
     font-weight: 600;
   }
+
+  /* 15. 抢占耗时历史弹窗移动端紧凑适配 */
+  #btnOpenTimingHistory {
+    display: none;
+  }
+  #timingHistoryModal .th-modal-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 12px 14px 10px;
+  }
+  #timingHistoryModal .th-close-mob {
+    display: inline-flex;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    border-radius: 999px;
+  }
+  #timingHistoryModal .th-close-desk {
+    display: none;
+  }
+  #timingHistoryModal .th-header-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  #timingHistoryModal .th-header-actions .btn {
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: 12px;
+    border-radius: 9px;
+    width: 100%;
+  }
+  #timingHistoryModal .modal-body {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+  .th-gpu-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .th-gpu-card {
+    padding: 8px 9px;
+    gap: 4px;
+  }
+  .th-gpu-name {
+    font-size: 12px;
+  }
+  .th-gpu-rate {
+    font-size: 10.5px;
+  }
+  .th-metric-kv strong {
+    font-size: 12px;
+  }
+  .th-toolbar {
+    padding: 8px 10px;
+    gap: 7px;
+  }
+  .th-filter-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .th-select {
+    min-height: 30px;
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+  .th-run-summary {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+  .th-run-timings {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    justify-content: start;
+  }
+  .th-time-cell {
+    align-items: flex-start;
+  }
 }
 
 @media (max-width: 440px) {
@@ -8258,6 +8886,7 @@ main.container {
     backdrop-filter: none;
   }
 }
+
 </style>
 </head>
 <body>
@@ -8272,7 +8901,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.5.3</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.6.0</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -8296,6 +8925,10 @@ main.container {
         <button type="button" class="btn btn-primary btn-sm mobile-only-inline" id="btnMobileAddMachine">＋ 加机器</button>
 
         <button type="button" class="btn btn-sm btn-orb-top" id="btnTopStatusOrb" title="随时展开或收起底部悬浮灵动状态岛（有机器/任务时也会自动浮现）"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg><span>灵动岛</span></button>
+        <button type="button" class="btn btn-sm" id="btnOpenTimingHistory" title="查看每台机器历史抢占与部署各阶段耗时统计及保留期设置">
+          <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+          历史
+        </button>
         <button type="button" class="btn btn-sm" id="btnOpenSetup" title="在网页中直接配置 Colab 登录授权、Google Drive 云盘与访问入口">
           账号与云盘
           <span class="dirty-dot" id="setupNeedDot"></span>
@@ -8333,6 +8966,7 @@ main.container {
             <button type="button" class="btn btn-sm" id="btnSoundToggle" title="抢到显卡、模型上线或异常熔断时播放清脆提示音">🔔 提示音: 开</button>
             <button type="button" class="btn btn-sm" id="btnTopDiag" title="单次测试 Colab CPU/T4/G4 官方 API 连通性并自动释放">🩺 连通自检</button>
             <button type="button" class="btn btn-sm" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">📟 远端日志</button>
+            <button type="button" class="btn btn-sm" id="btnMobileMenuHistory" title="查看每台机器历史抢占与部署各阶段耗时统计及保留策略">⏱ 抢占耗时历史</button>
             <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" style="display:none;" title="检查 GitHub 远程最新版本或一键在线热更新">🔄 检查更新</button>
             <a class="btn btn-sm" id="btnMenuGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">⭐ GitHub 开源仓库 ↗</a>
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuOrb">🏝️ 展开/收起灵动岛</button>
@@ -8571,7 +9205,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.5.3 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.6.0 ›</span>
             </button>
             <a class="ios-mob-row" id="btnIosPrefGithub" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer">
               <div class="ios-mob-row-body">
@@ -10049,6 +10683,127 @@ main.container {
     </div>
   </div>
 
+  <!-- 独立「抢占耗时历史」弹窗（按机型统计、5 步部署子阶段甘特条、保留策略 TTL 与预演清理） -->
+  <div class="modal-backdrop" id="timingHistoryModal" role="dialog" aria-modal="true" aria-labelledby="timingHistoryTitle">
+    <div class="modal-dialog wide">
+      <div class="modal-header th-modal-header">
+        <div class="th-header-top">
+          <div class="modal-title" id="timingHistoryTitle">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+            抢占耗时历史
+            <span class="pill accent mono" id="thFilterBadge">全部机器</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm th-close-mob" data-close-modal="timingHistoryModal" aria-label="关闭">✕</button>
+        </div>
+        <div class="th-header-actions">
+          <button type="button" class="btn btn-sm" id="btnThExport" title="导出当前筛选范围内的脱敏 JSON 历史记录">导出 JSON</button>
+          <button type="button" class="btn btn-sm" id="btnThToggleRetention" title="配置历史数据保留天数与条数上限">保留策略</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btnThTogglePrune" title="预演并清理已过期或全部终态历史记录">清理历史</button>
+          <button type="button" class="btn btn-ghost btn-sm th-close-desk" data-close-modal="timingHistoryModal" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="th-gpu-grid" id="thGpuStatsGrid"></div>
+
+        <div class="th-toolbar">
+          <div class="th-filter-row">
+            <select class="th-select" id="thFltSlot" aria-label="按机器筛选">
+              <option value="all">全部机器</option>
+              <option value="1">机器 #1</option>
+              <option value="2">机器 #2</option>
+              <option value="3">机器 #3</option>
+              <option value="4">机器 #4</option>
+              <option value="5">机器 #5</option>
+            </select>
+            <select class="th-select" id="thFltGpu" aria-label="按机型筛选">
+              <option value="all">全部机型</option>
+              <option value="g4">G4 96G</option>
+              <option value="h100">H100 80G</option>
+              <option value="a100">A100 80G</option>
+              <option value="a100_std">A100 40G</option>
+              <option value="l4">L4 24G</option>
+              <option value="t4">T4 16G</option>
+            </select>
+            <select class="th-select" id="thFltStatus" aria-label="按终态筛选">
+              <option value="all">全部结果</option>
+              <option value="online">在线服务</option>
+              <option value="running">进行中</option>
+              <option value="stopped">已停止</option>
+              <option value="recycled">平台回收</option>
+              <option value="deploy_failed">部署失败</option>
+              <option value="cancelled">已取消</option>
+              <option value="interrupted">异常中断</option>
+              <option value="quota_cap">配额上限</option>
+              <option value="circuit_open">熔断停止</option>
+              <option value="blocked">阻断停止</option>
+            </select>
+            <select class="th-select" id="thFltDays" aria-label="按时间范围筛选">
+              <option value="7">最近 7 天</option>
+              <option value="30" selected>最近 30 天</option>
+              <option value="90">最近 90 天</option>
+              <option value="0">全部时间</option>
+            </select>
+          </div>
+          <div class="th-retention-strip">
+            <div class="th-storage-meta mono" id="thStorageMeta">SQLite: acquire-history.db · 加载中…</div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnThRefresh">刷新</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnThResetFilters">重置筛选</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="th-retention-editor" id="thRetentionEditor">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:12.5px;">持久化保存过期时间（TTL）与容量上限</strong>
+            <span class="pill ok">活跃运行中记录永不自动删除</span>
+          </div>
+          <div class="th-preset-row" role="group" aria-label="快捷过期档位">
+            <button type="button" class="th-chip-btn" data-th-ret-days="7">7 天</button>
+            <button type="button" class="th-chip-btn" data-th-ret-days="30">30 天（推荐）</button>
+            <button type="button" class="th-chip-btn" data-th-ret-days="90">90 天</button>
+            <button type="button" class="th-chip-btn" data-th-ret-days="0">永久保留（0）</button>
+          </div>
+          <div class="th-retention-grid">
+            <div class="form-group">
+              <label class="form-label" for="thInpRetDays">保留天数（0–3650，0 表示永久）</label>
+              <input type="number" id="thInpRetDays" class="th-input mono" min="0" max="3650" value="30">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="thInpMaxRec">最大记录条数（50–10000 兜底上限）</label>
+              <input type="number" id="thInpMaxRec" class="th-input mono" min="50" max="10000" value="1000">
+            </div>
+            <div style="display:flex;gap:6px;justify-content:flex-end;">
+              <button type="button" class="btn btn-sm" id="btnThCancelRetention">收起</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnThSaveRetention">保存策略并立即评估</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="th-confirm-panel" id="thPrunePanel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:12.5px;color:var(--danger-text);">清理历史预演 · 先预览不误删</strong>
+            <div class="segmented" role="group" aria-label="清理模式">
+              <button type="button" class="seg-btn active" data-th-prune-mode="expired">仅清理已过期</button>
+              <button type="button" class="seg-btn" data-th-prune-mode="all">清空全部终态</button>
+            </div>
+          </div>
+          <div class="th-confirm-stats" id="thPruneStats"></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:11.5px;color:var(--muted);">当前活跃的运行中/在线记录受强制保护，不会被清理。</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-sm" id="btnThCancelPrune">取消</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btnThExecPrune">确认执行清理</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="thListContainer"></div>
+        <div class="th-pager" id="thPager" style="display:none;"></div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <!-- 手机端底部原生 4-Tab 导航栏（仅 <= 768px 展示，自动适配刘海/安全区） -->
@@ -10145,7 +10900,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.5.3",
+  version: "6.6.0",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -14821,6 +15576,121 @@ function handleSlotFix(action, idx) {
   }
 }
 
+const MC_STAGE_COLORS = {
+  upload_config: "var(--stage-upload)",
+  env_deps: "var(--stage-env)",
+  model_fetch: "var(--stage-fetch)",
+  engine_setup: "var(--stage-engine)",
+  service_ready: "var(--stage-ready)",
+};
+const TH_STATUS_META = {
+  online: { label: "在线服务", cls: "ok" },
+  running: { label: "进行中", cls: "accent" },
+  stopped: { label: "已停止", cls: "" },
+  recycled: { label: "平台回收", cls: "warn" },
+  deploy_failed: { label: "部署失败", cls: "danger" },
+  cancelled: { label: "已取消", cls: "" },
+  interrupted: { label: "异常中断", cls: "warn" },
+  quota_cap: { label: "配额上限", cls: "warn" },
+  circuit_open: { label: "熔断停止", cls: "danger" },
+  blocked: { label: "阻断停止", cls: "danger" },
+};
+const TH_CACHE_META = {
+  drive_api: { label: "Drive 命中", cls: "ok" },
+  drive_mount: { label: "Drive 挂载", cls: "ok" },
+  drive: { label: "Drive 命中", cls: "ok" },
+  mixed: { label: "Drive+HF", cls: "accent" },
+  hf: { label: "HF 下载", cls: "accent" },
+  local: { label: "本地复用", cls: "ok" },
+  none: { label: "无缓存", cls: "" },
+};
+
+function formatStageShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m${String(rem).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return `${h}h${String(rm).padStart(2, "0")}m`;
+}
+
+function resolveSlotStageTimings(ls, m, nowSec) {
+  const raw = (ls && typeof ls.stage_timings === "object" && ls.stage_timings) ? ls.stage_timings : {};
+  const acqStart = Number(raw.acquire?.started_at || ls?.acquire_started_at || 0);
+  const acqEnd = Number(raw.acquire?.ended_at || ls?.acquired_at || 0);
+  const pausedS = Math.max(0, Number(raw.acquire?.paused_seconds ?? ls?.paused_seconds ?? 0));
+  const acqRawDur = Number(raw.acquire?.duration_s || (acqStart > 0 ? Math.max(0, (acqEnd >= acqStart ? acqEnd : nowSec) - acqStart) : 0));
+  const acqEffDur = Math.max(0, Number(raw.acquire?.effective_duration_s ?? (acqRawDur - pausedS)));
+
+  const depStart = Number(raw.deploy?.started_at || ls?.deploy_started_at || acqEnd || 0);
+  const onStart = Number(raw.online?.started_at || ls?.online_since || 0);
+  const depDur = Number(raw.deploy?.duration_s || (m?.keepaliveOnly ? 0 : (depStart > 0 ? Math.max(0, (onStart >= depStart ? onStart : nowSec) - depStart) : 0)));
+  const onDur = Number(raw.online?.duration_s || (onStart > 0 ? Math.max(0, nowSec - onStart) : 0));
+  const substages = Array.isArray(raw.deploy?.substages) ? raw.deploy.substages : [];
+  const cacheSource = String(raw.cache_source || raw.deploy?.cache_source || "none");
+  return {
+    acquire: {
+      started_at: acqStart,
+      ended_at: acqEnd,
+      duration_s: acqRawDur,
+      effective_duration_s: acqEffDur,
+      paused_seconds: pausedS,
+      attempts: Number(raw.acquire?.attempts ?? ls?.attempts_round ?? 0),
+    },
+    deploy: {
+      started_at: depStart,
+      ended_at: Number(raw.deploy?.ended_at || (onStart >= depStart ? onStart : 0)),
+      duration_s: depDur,
+      retries: Number(raw.deploy?.retries ?? ls?.deploy_retries ?? 0),
+      cache_source: cacheSource,
+      substages,
+    },
+    online: {
+      started_at: onStart,
+      duration_s: onDur,
+    },
+    cold_start_duration_s: Number(raw.cold_start_duration_s || (acqRawDur + depDur)),
+    cache_source: cacheSource,
+  };
+}
+
+function buildStageGanttHtml(substages) {
+  const list = Array.isArray(substages) ? substages : [];
+  const total = Math.max(1, list.reduce((acc, s) => acc + Math.max(0, Number(s?.duration_s || 0)), 0));
+  const segs = list
+    .filter(s => Number(s?.duration_s || 0) > 0)
+    .map(s => {
+      const pct = Math.max(5, Math.round((Number(s.duration_s) / total) * 100));
+      const color = s.state === "fail" ? "var(--danger)" : (MC_STAGE_COLORS[s.key] || "var(--accent)");
+      return `<span class="mc-gantt-seg" style="flex:${pct} 0 0;background:${color};" title="${escapeHtml(s.name || s.key)}：${escapeHtml(formatDuration(s.duration_s))}"></span>`;
+    })
+    .join("");
+  const rows = list.map(s => {
+    const st = String(s?.state || "pending");
+    const dur = Math.max(0, Number(s?.duration_s || 0));
+    const durTxt = st === "running"
+      ? `进行中 ${formatStageShort(dur)}`
+      : (st === "pending" ? "待执行" : (st === "skipped" ? "已跳过" : (st === "fail" ? `失败 · ${formatStageShort(dur)}` : formatStageShort(dur))));
+    const durCls = st === "running" ? " is-now" : (st === "fail" ? " is-fail" : "");
+    const dotBg = st === "fail"
+      ? "var(--danger)"
+      : ((st === "pending" || st === "skipped") ? "var(--border-strong)" : (MC_STAGE_COLORS[s.key] || "var(--accent)"));
+    return `<div class="mc-substage-row"><span class="mc-substage-dot" style="background:${dotBg};"></span><div class="mc-substage-main"><span class="mc-substage-name">${escapeHtml(s.name || s.key)}</span><span class="mc-substage-detail" title="${escapeHtml(s.detail || "")}">${escapeHtml(s.detail || (st === "pending" ? "等待执行" : ""))}</span></div><span class="mc-substage-dur${durCls}">${escapeHtml(durTxt)}</span></div>`;
+  }).join("");
+  return `<div class="mc-gantt-strip" aria-label="部署五子阶段耗时比例">${segs || '<span class="mc-gantt-seg" style="flex:1;background:var(--bar-track);"></span>'}</div><div class="mc-substage-list">${rows}</div>`;
+}
+
+function buildStageTimingsSignature(ls) {
+  const st = (ls && typeof ls.stage_timings === "object" && ls.stage_timings) ? ls.stage_timings : null;
+  if (!st) return "";
+  const subs = Array.isArray(st.deploy?.substages)
+    ? st.deploy.substages.map(s => `${s.key}:${s.state}:${s.duration_s || 0}:${s.source || ""}`).join(",")
+    : "";
+  return `${st.acquire?.state || ""}/${st.acquire?.duration_s || 0}/${st.acquire?.paused_seconds || 0}|${st.deploy?.state || ""}/${st.deploy?.duration_s || 0}/${st.deploy?.retries || 0}/${st.cache_source || ""}|${subs}`;
+}
+
 function buildMachineCardHtml(r, m, idx, ctx) {
   const sid = r.slot_id;
   const ls = r.live || null;
@@ -14935,24 +15805,50 @@ function buildMachineCardHtml(r, m, idx, ctx) {
     const kaCnt = Number(ls?.keepalive?.count || 0);
     const gpuTxt = liveGpu || pool.map(gpuShort).join(" / ") || "GPU";
     const driveHit = m.selectedModel?.drive_status === "hit";
+    const stTimings = resolveSlotStageTimings(ls, m, ctx.nowSec);
+    const acqFrozenTxt = stTimings.acquire.duration_s > 0
+      ? formatStageShort(stTimings.acquire.paused_seconds > 0 ? stTimings.acquire.effective_duration_s : stTimings.acquire.duration_s)
+      : "";
+    const depFrozenTxt = stTimings.deploy.duration_s > 0 ? formatStageShort(stTimings.deploy.duration_s) : "";
+    const pauseNoteHtml = stTimings.acquire.paused_seconds > 0
+      ? `<div class="mc-pause-note"><span>本轮抢卡期间手动暂停 <strong>${escapeHtml(formatDuration(stTimings.acquire.paused_seconds))}</strong>，已从有效抢卡耗时扣除</span><span class="mono">总排队 ${escapeHtml(formatStageShort(stTimings.acquire.duration_s))}</span></div>`
+      : "";
+    App.mcStageExpanded = App.mcStageExpanded || {};
+    const stageToggleKey = `${sid}:${st}`;
+    const hasSubstageData = !m.keepaliveOnly && !standaloneOcc && stTimings.deploy.substages.length > 0;
+    const isStageOpen = Object.prototype.hasOwnProperty.call(App.mcStageExpanded, stageToggleKey)
+      ? Boolean(App.mcStageExpanded[stageToggleKey])
+      : (st === "deploying");
+    let stageBoxHtml = "";
+    if (hasSubstageData && (st === "deploying" || st === "online")) {
+      const fetchSub = stTimings.deploy.substages.find(x => x.key === "model_fetch");
+      const readySub = stTimings.deploy.substages.find(x => x.key === "service_ready");
+      const summaryLine = st === "deploying"
+        ? `部署中 · 5 步子阶段实时耗时${stTimings.deploy.retries > 0 ? `（重试 ${stTimings.deploy.retries} 次）` : ""}`
+        : `冷启动总耗时 ${formatDuration(stTimings.cold_start_duration_s)}（抢卡 ${acqFrozenTxt || "0s"} · 权重 ${formatStageShort(fetchSub?.duration_s || 0)} · 探活 ${formatStageShort(readySub?.duration_s || 0)}）`;
+      stageBoxHtml = `<div class="mc-stage-box${isStageOpen ? " is-open" : ""}"><button type="button" class="mc-stage-head" data-mc-stage-toggle="${escapeHtml(stageToggleKey)}" aria-expanded="${isStageOpen}"><span class="mc-stage-summary mono" title="${escapeHtml(summaryLine)}">${escapeHtml(summaryLine)}</span><span class="mc-stage-toggle"><span>${isStageOpen ? "收起" : "展开 5 步"}</span>${MC_ICON.chev}</span></button><div class="mc-stage-body">${buildStageGanttHtml(stTimings.deploy.substages)}</div></div>`;
+    }
+    const cacheBadge = (!m.keepaliveOnly && stTimings.cache_source && stTimings.cache_source !== "none" && TH_CACHE_META[stTimings.cache_source])
+      ? `<span class="pill ${TH_CACHE_META[stTimings.cache_source].cls}">${escapeHtml(TH_CACHE_META[stTimings.cache_source].label)}</span>`
+      : "";
     let rail;
     let bodyMid;
     let logLine;
     if (st === "online") {
-      rail = `<div class="rail"><div class="rs done"><b>${MC_ICON.check}排队抢卡</b><small>已抢到 ${escapeHtml(gpuTxt)}</small></div><div class="rs done"><b>${MC_ICON.check}载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (standaloneOcc ? "已纳管云端实例" : "模型已载入")}</small></div><div class="rs now"><b><span class="pill-dot is-pulsing"></span>在线服务</b><small class="mono" ${sinceAttr(ls?.online_since, "")}>${escapeHtml(elapsed(ls?.online_since) || "在线中")}</small></div></div>`;
-      bodyMid = `<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>保活</span><b>${kaOn ? `第 ${kaCnt} 次` : "未开启"}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || (m.keepaliveOnly ? "仅保活" : (m.selectedModel?.model_id || "—")))}</b></div></div>`;
+      rail = `<div class="rail"><div class="rs done"><div class="rs-top"><b>${MC_ICON.check}排队抢卡</b>${acqFrozenTxt ? `<span class="rs-time">${escapeHtml(acqFrozenTxt)}</span>` : ""}</div><small>已抢到 ${escapeHtml(gpuTxt)}${stTimings.acquire.attempts > 0 ? ` · ${stTimings.acquire.attempts} 次` : ""}</small></div><div class="rs done"><div class="rs-top"><b>${MC_ICON.check}载入部署</b>${(!m.keepaliveOnly && depFrozenTxt) ? `<span class="rs-time">${escapeHtml(depFrozenTxt)}</span>` : ""}</div><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (standaloneOcc ? "已纳管云端实例" : (stTimings.deploy.retries > 0 ? `部署完成 · 重试 ${stTimings.deploy.retries} 次` : "模型已载入"))}</small></div><div class="rs now"><div class="rs-top"><b><span class="pill-dot is-pulsing"></span>在线服务</b></div><small class="mono" ${sinceAttr(ls?.online_since, "")}>${escapeHtml(elapsed(ls?.online_since) || "在线中")}</small></div></div>`;
+      bodyMid = `${pauseNoteHtml}${stageBoxHtml}<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>保活</span><b>${kaOn ? `第 ${kaCnt} 次` : "未开启"}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || (m.keepaliveOnly ? "仅保活" : (m.selectedModel?.model_id || "—")))}</b></div></div>`;
       const ka = ls?.keepalive || {};
       const hasTorch = Boolean(ka.torch_info && ka.torch_info !== "off" && ka.torch_info !== "none");
       logLine = kaOn
         ? `保活第 ${kaCnt} 次 · ${ka.mode_code === "dual" ? (hasTorch ? `内核+Torch(${ka.torch_info})` : "双保险内核") : "只读巡检"}${ka.free_vram ? ` · 剩显存 ${ka.free_vram}` : ""}`
         : (ls?.last_error || "在线服务中 · 尚未检测到保活进程");
     } else if (st === "deploying") {
-      rail = `<div class="rail"><div class="rs done"><b>${MC_ICON.check}排队抢卡</b><small>已抢到 ${escapeHtml(gpuTxt)}</small></div><div class="rs now"><b><span class="pill-dot is-pulsing"></span>载入模型</b><small class="mono" ${sinceAttr(ls?.acquired_at, "已载入 ")}>${escapeHtml(Number(ls?.acquired_at) > 0 ? `已载入 ${elapsed(ls.acquired_at)}` : "载入中…")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
-      bodyMid = `<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>会话</span><b title="${escapeHtml(ls?.session || "")}">${escapeHtml(ls?.session || "—")}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || m.selectedModel?.model_id || "—")}</b></div></div>`;
+      rail = `<div class="rail"><div class="rs done"><div class="rs-top"><b>${MC_ICON.check}排队抢卡</b>${acqFrozenTxt ? `<span class="rs-time">${escapeHtml(acqFrozenTxt)}</span>` : ""}</div><small>${stTimings.acquire.paused_seconds > 0 ? `有效抢卡（含暂停 ${formatStageShort(stTimings.acquire.paused_seconds)}）` : `已抢到 ${escapeHtml(gpuTxt)}`}</small></div><div class="rs now"><div class="rs-top"><b><span class="pill-dot is-pulsing"></span>载入部署</b></div><small class="mono" ${sinceAttr(ls?.deploy_started_at || ls?.acquired_at, "已载入 ")}>${escapeHtml(Number(ls?.deploy_started_at || ls?.acquired_at) > 0 ? `已载入 ${elapsed(ls.deploy_started_at || ls.acquired_at)}` : "载入中…")}</small></div><div class="rs todo"><div class="rs-top"><b>在线服务</b></div><small>统一网关自动挂载</small></div></div>`;
+      bodyMid = `${pauseNoteHtml}${stageBoxHtml}<div class="run-meta"><div><span>显卡</span><b>${escapeHtml(gpuTxt)}</b></div><div><span>会话</span><b title="${escapeHtml(ls?.session || "")}">${escapeHtml(ls?.session || "—")}</b></div><div><span>模型 ID</span><b title="${escapeHtml(ls?.model_id || "")}">${escapeHtml(ls?.model_id || m.selectedModel?.model_id || "—")}</b></div></div>`;
       logLine = ls?.deploy_substage || "正在自动载入模型…";
     } else {
       const railNowTitle = isStarting ? "提交抢卡" : (isPausedSlot ? "已暂停" : "排队抢卡");
-      rail = `<div class="rail"><div class="rs now"><b><span class="pill-dot${isPausedSlot ? "" : " is-pulsing"}"></span>${railNowTitle}</b><small class="mono" ${sinceAttr(ls?.acquire_started_at, "已排队 ")}>${escapeHtml(isStarting ? "启动独立槽位…" : (Number(ls?.acquire_started_at) > 0 ? `已排队 ${elapsed(ls.acquire_started_at)}` : "排队中…"))}</small></div><div class="rs todo"><b>载入模型</b><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (driveHit ? "云盘命中 · 优先复用" : "HF 下载 + 守护")}</small></div><div class="rs todo"><b>在线服务</b><small>统一网关自动挂载</small></div></div>`;
+      rail = `<div class="rail"><div class="rs now"><div class="rs-top"><b><span class="pill-dot${isPausedSlot ? "" : " is-pulsing"}"></span>${railNowTitle}</b></div><small class="mono" ${sinceAttr(ls?.acquire_started_at, "已排队 ")}>${escapeHtml(isStarting ? "启动独立槽位…" : (Number(ls?.acquire_started_at) > 0 ? `已排队 ${elapsed(ls.acquire_started_at)}` : "排队中…"))}</small></div><div class="rs todo"><div class="rs-top"><b>载入部署</b></div><small>${m.keepaliveOnly ? "仅保活 · 跳过部署" : (driveHit ? "云盘命中 · 优先复用" : "HF 下载 + 守护")}</small></div><div class="rs todo"><div class="rs-top"><b>在线服务</b></div><small>统一网关自动挂载</small></div></div>`;
       const nextAt = Number(ls?.next_retry_at || ls?.retry_at || 0);
       const tryCount = Number(ls?.attempts_round || 0);
       const roundNum = Number(ls?.round || 1);
@@ -14964,7 +15860,7 @@ function buildMachineCardHtml(r, m, idx, ctx) {
       const receipt = isStarting
         ? "正在下发独立抢卡指令，完成后自动开始轮询候选显卡…"
         : (ls?.last_error || ls?.last_log || `正在按顺序请求候选显卡池（第 ${roundNum} 轮${Number(ls?.fail_streak || 0) ? ` · 连败 ${Number(ls.fail_streak)} 次` : ""}）`);
-      bodyMid = `
+      bodyMid = `${pauseNoteHtml}
         <div class="acq-telemetry">
           <div class="acq-gpu-chips">
             <span class="acq-gpu-lbl">${isPausedSlot ? "候选显卡：" : "正在轮询："}</span>
@@ -14981,7 +15877,9 @@ function buildMachineCardHtml(r, m, idx, ctx) {
         </div>`;
       logLine = receipt;
     }
+    const cfgWithCache = cacheBadge ? cfg.replace("</div>", `${cacheBadge}</div>`) : cfg;
     const miniLog = st === "acquiring" ? "" : `<div class="mini-log"><span>最近</span><span class="mono" title="${escapeHtml(logLine)}">${escapeHtml(logLine)}</span></div>`;
+    const histBtn = `<button type="button" class="btn btn-sm" data-mc-history="${sid}" title="查看该机器的历史抢占与部署阶段耗时">耗时历史</button>`;
     const logBtn = ls?.session
       ? `<button type="button" class="btn btn-sm" data-fleet-gpu="${idx}">看日志</button>`
       : `<button type="button" class="btn btn-sm" data-mc-log="acquire">${st === "acquiring" ? "看抢卡日志" : "看日志"}</button>`;
@@ -14990,17 +15888,17 @@ function buildMachineCardHtml(r, m, idx, ctx) {
       : "";
     let foot;
     if (isStarting) {
-      foot = `<div class="mc-foot">${logBtn}<span class="spacer"></span><button type="button" class="btn btn-sm" disabled>提交抢卡中…</button></div>`;
+      foot = `<div class="mc-foot">${histBtn}${logBtn}<span class="spacer"></span><button type="button" class="btn btn-sm" disabled>提交抢卡中…</button></div>`;
     } else if (standaloneOcc) {
-      foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，更换或复用部署模型到 ${escapeHtml(ls.session)}">${MC_ICON.gear}换模型</button>${kaOn ? "" : `<button type="button" class="btn btn-sm btn-primary" data-fleet-start-ka="${idx}" ${isBusy ? "disabled" : ""}>开启保活</button>`}${logBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop-standalone="${idx}" ${isBusy ? "disabled" : ""} title="停止保活并释放云端实例 ${escapeHtml(ls.session)}">${MC_ICON.stop}释放此台</button></div>`;
+      foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，更换或复用部署模型到 ${escapeHtml(ls.session)}">${MC_ICON.gear}换模型</button>${kaOn ? "" : `<button type="button" class="btn btn-sm btn-primary" data-fleet-start-ka="${idx}" ${isBusy ? "disabled" : ""}>开启保活</button>`}${histBtn}${logBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop-standalone="${idx}" ${isBusy ? "disabled" : ""} title="停止保活并释放云端实例 ${escapeHtml(ls.session)}">${MC_ICON.stop}释放此台</button></div>`;
     } else if (st === "online") {
-      foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-mc-chat="${idx}">实测对话</button>${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他机器">${MC_ICON.stop}停止此台</button></div>`;
+      foot = `<div class="mc-foot">${histBtn}<button type="button" class="btn btn-sm" data-mc-chat="${idx}">实测对话</button>${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他机器">${MC_ICON.stop}停止此台</button></div>`;
     } else if (st === "deploying") {
-      foot = `<div class="mc-foot">${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他机器">${MC_ICON.stop}停止此台</button></div>`;
+      foot = `<div class="mc-foot">${histBtn}${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm btn-danger-solid" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅停止并释放这一台机器，不影响其他机器">${MC_ICON.stop}停止此台</button></div>`;
     } else {
-      foot = `<div class="mc-foot">${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm${isPausedSlot ? " btn-ok" : ""}" data-fleet-pause="${idx}" ${isBusy ? "disabled" : ""}>${isPausedSlot ? "恢复" : "暂停"}</button><button type="button" class="btn btn-sm btn-danger-outline" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅取消这一台机器的抢卡，不影响其他机器">取消抢卡</button></div>`;
+      foot = `<div class="mc-foot">${histBtn}${logBtn}${dirtyBtn}<span class="spacer"></span><button type="button" class="btn btn-sm${isPausedSlot ? " btn-ok" : ""}" data-fleet-pause="${idx}" ${isBusy ? "disabled" : ""}>${isPausedSlot ? "恢复" : "暂停"}</button><button type="button" class="btn btn-sm btn-danger-outline" data-fleet-stop="${idx}" ${isBusy ? "disabled" : ""} title="仅取消这一台机器的抢卡，不影响其他机器">取消抢卡</button></div>`;
     }
-    return `<article class="mc st-${key}${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfg}<div class="mc-body">${rail}${bodyMid}${miniLog}</div>${foot}</article>`;
+    return `<article class="mc st-${key}${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfgWithCache}<div class="mc-body">${rail}${bodyMid}${miniLog}</div>${foot}</article>`;
   }
 
   // 旧单机调度锁定态：明确告知 PID 互斥并禁用申请按钮，杜绝亮绿灯「可开抢」诱骗点击报错
@@ -15028,7 +15926,7 @@ function buildMachineCardHtml(r, m, idx, ctx) {
   }).join("");
   const checksHtml = `<div class="checks${collapsed ? " collapsed" : ""}"><button type="button" class="checks-head" data-mc-collapse="${sid}" aria-expanded="${!collapsed}">${sum}${MC_ICON.chev}</button>${rows}</div>`;
   const ready = r.status === "ready";
-  const foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">${MC_ICON.gear}配置</button><label class="ka" data-fleet-ka-wrap="${idx}"><input type="checkbox" data-fleet-ka="${idx}" ${m.keepaliveOnly ? "checked" : ""}> 仅保活</label><button type="button" class="btn btn-sm btn-ghost" data-open-acct-policy="${escapeHtml(r.account_id)}" title="调整该账号独立 CU 止损与定时开抢策略">账号策略</button><span class="spacer"></span>${ready
+  const foot = `<div class="mc-foot"><button type="button" class="btn btn-sm" data-fleet-config="${idx}" title="滑出配置抽屉，为该机器选择专属模型与显卡池">${MC_ICON.gear}配置</button><label class="ka" data-fleet-ka-wrap="${idx}"><input type="checkbox" data-fleet-ka="${idx}" ${m.keepaliveOnly ? "checked" : ""}> 仅保活</label><button type="button" class="btn btn-sm btn-ghost" data-open-acct-policy="${escapeHtml(r.account_id)}" title="调整该账号独立 CU 止损与定时开抢策略">账号策略</button><button type="button" class="btn btn-sm btn-ghost" data-mc-history="${sid}" title="查看该机器的历史抢占与部署阶段耗时">历史</button><span class="spacer"></span>${ready
     ? `<button type="button" class="btn btn-sm btn-primary" data-fleet-start="${idx}" ${isBusy || !App.online ? "disabled" : ""} title="${ctx.list.length >= 2 ? "单独启动申请这 1 台机器，不影响其他机器" : "启动申请这台机器并自动部署上线"}">${MC_ICON.play}单独申请此台</button>`
     : `<span class="why">处理完 ${r.fails} 项后可申请</span>`}</div>`;
   return `<article class="mc st-${key}${isEd ? " is-editing" : ""}" ${attrs}>${head}${cfg}<div class="mc-body">${checksHtml}</div>${foot}</article>`;
@@ -15095,6 +15993,8 @@ function renderMachineFleet() {
       ls.keepalive?.process_running ? 1 : 0, ls.keepalive?.count || 0, ls.keepalive?.free_vram || "",
       ls.deploy_substage || "", ls.last_error || "", ls.attempts_round || 0, ls.fail_streak || 0, ls.round || 0,
       ls.next_retry_at || 0, ls.online_since || 0, ls.acquired_at || 0, ls.acquire_started_at || 0,
+      ls.run_id || "", ls.paused_seconds || 0, ls.deploy_retries || 0, buildStageTimingsSignature(ls),
+      App.mcStageExpanded?.[`${r.slot_id}:${ls.state || ""}`] ? 1 : 0,
       App.mcCollapsed[r.slot_id] ? 1 : 0,
     ].join(":");
   }).join("|") + `##${busyKey}##${App.configDrawerOpen ? 1 : 0}##${App.online ? 1 : 0}##${deferredSig}##${acctsSig}`;
@@ -15124,6 +16024,27 @@ function renderMachineFleet() {
       box.classList.toggle("collapsed", nextCollapsed);
       btn.setAttribute("aria-expanded", String(!nextCollapsed));
       App.fleetRenderSig = "";
+    };
+  });
+  grid.querySelectorAll("[data-mc-stage-toggle]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      const key = String(btn.dataset.mcStageToggle || "");
+      const box = btn.parentElement;
+      const nextOpen = !box.classList.contains("is-open");
+      App.mcStageExpanded = App.mcStageExpanded || {};
+      App.mcStageExpanded[key] = nextOpen;
+      box.classList.toggle("is-open", nextOpen);
+      btn.setAttribute("aria-expanded", String(nextOpen));
+      App.fleetRenderSig = "";
+    };
+  });
+  grid.querySelectorAll("[data-mc-history]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      if (typeof openTimingHistoryModal === "function") {
+        openTimingHistoryModal(String(btn.dataset.mcHistory || "all"));
+      }
     };
   });
   grid.querySelectorAll("[data-mc-fix]").forEach(btn => {
@@ -21347,6 +22268,375 @@ document.addEventListener("DOMContentLoaded", () => {
     setTimeout(() => { waitAndCheck().catch(() => {}); }, 600);
   }
   triggerPageLoadUpdateCheck();
+
+  /* ===== 独立「抢占耗时历史」弹窗控制器 ===== */
+  const TimingHistoryState = {
+    loading: false,
+    error: "",
+    runs: [],
+    total: 0,
+    limit: 30,
+    offset: 0,
+    gpuStats: [],
+    storage: { total_records: 0, active_records: 0, terminal_records: 0, db_size_bytes: 0, db_filename: "acquire-history.db" },
+    retention: { retentionDays: 30, maxRecords: 1000, autoPrune: true },
+    filters: { slot_id: "all", gpu: "all", status: "all", days: "30" },
+    selectedRunId: "",
+    expandedRunIds: new Set(),
+    pruneMode: "expired",
+    prunePreview: null,
+  };
+
+  function formatBytesHuman(bytes) {
+    const b = Math.max(0, Number(bytes || 0));
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatRunStartTime(ts) {
+    const n = Number(ts || 0);
+    if (n <= 0) return "—";
+    const d = new Date(n * 1000);
+    const pad = v => String(v).padStart(2, "0");
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function buildTimingHistoryQueryParams(includePaging = true) {
+    const p = new URLSearchParams();
+    if (TimingHistoryState.filters.slot_id !== "all") p.set("slot_id", TimingHistoryState.filters.slot_id);
+    if (TimingHistoryState.filters.gpu !== "all") p.set("gpu", TimingHistoryState.filters.gpu);
+    if (TimingHistoryState.filters.status !== "all") p.set("status", TimingHistoryState.filters.status);
+    if (TimingHistoryState.filters.days !== "0") p.set("days", TimingHistoryState.filters.days);
+    if (includePaging) {
+      p.set("limit", String(TimingHistoryState.limit));
+      p.set("offset", String(TimingHistoryState.offset));
+    }
+    return p.toString();
+  }
+
+  function syncTimingHistoryRetentionUi() {
+    const r = TimingHistoryState.retention;
+    const inpD = document.getElementById("thInpRetDays");
+    const inpM = document.getElementById("thInpMaxRec");
+    if (inpD) inpD.value = String(r.retentionDays ?? 30);
+    if (inpM) inpM.value = String(r.maxRecords ?? 1000);
+    document.querySelectorAll("[data-th-ret-days]").forEach(btn => {
+      btn.classList.toggle("active", Number(btn.dataset.thRetDays) === Number(r.retentionDays));
+    });
+  }
+
+  function renderTimingHistoryPrunePreview() {
+    const box = document.getElementById("thPruneStats");
+    if (!box) return;
+    const p = TimingHistoryState.prunePreview;
+    if (!p) {
+      box.innerHTML = `<div class="th-detail-kv"><span>正在预演统计…</span><strong class="mono">--</strong></div>`;
+      return;
+    }
+    box.innerHTML = `
+      <div class="th-detail-kv"><span>预计删除终态条数</span><strong class="mono" style="color:var(--danger-text);">${Number(p.matched || 0)} 条</strong></div>
+      <div class="th-detail-kv"><span>受保护活跃记录</span><strong class="mono" style="color:var(--ok-text);">${Number(p.active_protected || 0)} 条（不删）</strong></div>
+      <div class="th-detail-kv"><span>预计释放空间</span><strong class="mono">${escapeHtml(formatBytesHuman(p.estimated_freed_bytes || 0))}</strong></div>
+    `;
+  }
+
+  function renderTimingHistoryModal() {
+    const badge = document.getElementById("thFilterBadge");
+    if (badge) badge.textContent = TimingHistoryState.filters.slot_id === "all" ? "全部机器" : `机器 #${TimingHistoryState.filters.slot_id}`;
+
+    const metaEl = document.getElementById("thStorageMeta");
+    if (metaEl) {
+      const r = TimingHistoryState.retention;
+      const st = TimingHistoryState.storage;
+      const retTxt = Number(r.retentionDays) === 0 ? "永久保留" : `保留 ${r.retentionDays} 天`;
+      metaEl.textContent = `SQLite: ${st.db_filename || "acquire-history.db"} · ${retTxt} · 上限 ${r.maxRecords} 条 · 当前 ${st.total_records} 条 / ${formatBytesHuman(st.db_size_bytes)}`;
+    }
+    syncTimingHistoryRetentionUi();
+    renderTimingHistoryPrunePreview();
+
+    const gpuBox = document.getElementById("thGpuStatsGrid");
+    const listBox = document.getElementById("thListContainer");
+    const pager = document.getElementById("thPager");
+    if (!gpuBox || !listBox) return;
+
+    if (TimingHistoryState.loading) {
+      gpuBox.innerHTML = [1, 2, 3].map(() => `<div class="th-skel-card"><div class="th-skel-line" style="width:48%;"></div><div class="th-skel-line" style="width:82%;"></div></div>`).join("");
+      listBox.innerHTML = `<div class="th-list">${[1, 2, 3].map(() => `<div class="th-skel-card"><div class="th-skel-line" style="width:60%;"></div><div class="th-skel-line" style="width:90%;"></div></div>`).join("")}</div>`;
+      if (pager) pager.style.display = "none";
+      return;
+    }
+
+    if (TimingHistoryState.error) {
+      gpuBox.innerHTML = "";
+      listBox.innerHTML = `<div class="th-state-box is-error"><div class="th-state-title">${escapeHtml(TimingHistoryState.error)}</div><div class="th-state-desc">历史读取异常不会影响当前运行中的抢卡与推理服务，请稍后点击重试。</div><button type="button" class="btn btn-sm btn-primary" id="btnThRetryLoad">重新加载</button></div>`;
+      if (pager) pager.style.display = "none";
+      document.getElementById("btnThRetryLoad")?.addEventListener("click", () => loadTimingHistory());
+      return;
+    }
+
+    gpuBox.innerHTML = (TimingHistoryState.gpuStats || []).map(g => {
+      const rateVal = g.online_rate;
+      const rateTxt = rateVal == null
+        ? `部署中 · ${g.runs_count} 轮`
+        : `上线率 ${rateVal}% · ${g.runs_count} 轮`;
+      const rateCls = rateVal == null
+        ? " is-live"
+        : (rateVal < 30 ? " is-danger" : (rateVal < 70 ? " is-warn" : ""));
+      const sum = Math.max(1, Number(g.avg_acquire_s || 0) + Number(g.avg_deploy_s || 0));
+      const acqPct = Math.max(8, Math.min(92, Math.round((Number(g.avg_acquire_s || 0) / sum) * 100)));
+      return `<div class="th-gpu-card"><div class="th-gpu-head"><span class="th-gpu-name mono">${escapeHtml(gpuShort(g.gpu))}</span><span class="th-gpu-rate mono${rateCls}">${escapeHtml(rateTxt)}</span></div><div class="th-gpu-metrics"><div class="th-metric-kv"><span>平均抢卡</span><strong class="mono">${escapeHtml(formatStageShort(g.avg_acquire_s))}</strong></div><div class="th-metric-kv"><span>平均部署</span><strong class="mono">${escapeHtml(formatStageShort(g.avg_deploy_s))}</strong></div></div><div class="th-ratio-bar" title="抢卡占比 ${acqPct}% / 部署占比 ${100 - acqPct}%"><span class="th-ratio-acq" style="flex:${acqPct} 0 0;"></span><span class="th-ratio-dep" style="flex:${100 - acqPct} 0 0;"></span></div></div>`;
+    }).join("");
+
+    if (!TimingHistoryState.runs.length) {
+      listBox.innerHTML = `<div class="th-state-box"><div class="th-state-title">当前筛选条件下暂无抢占耗时记录</div><div class="th-state-desc">启动任意机器抢卡或部署后会自动持久化每阶段耗时，也可重置筛选查看更多历史。</div><button type="button" class="btn btn-sm" id="btnThEmptyReset">清空筛选条件</button></div>`;
+      if (pager) pager.style.display = "none";
+      document.getElementById("btnThEmptyReset")?.addEventListener("click", () => resetTimingHistoryFilters());
+      return;
+    }
+
+    listBox.innerHTML = `<div class="th-list">${TimingHistoryState.runs.map(r => {
+      const stMeta = TH_STATUS_META[r.status] || { label: r.status || "未知", cls: "" };
+      const cm = TH_CACHE_META[r.cache_source] || TH_CACHE_META.none;
+      const isExp = TimingHistoryState.expandedRunIds.has(r.run_id);
+      const isSel = TimingHistoryState.selectedRunId === r.run_id;
+      const isActive = r.status === "online" || r.status === "running";
+      const substages = Array.isArray(r.stage_timings?.deploy?.substages) ? r.stage_timings.deploy.substages : [];
+      const modelTxt = r.keepalive_only ? "仅保活模式（不部署模型）" : (r.model_name || r.model_id || "未指定模型");
+      const gpuLabel = r.acquired_gpu ? gpuShort(r.acquired_gpu) : ((r.gpu_pool || []).map(gpuShort).join("/") || "未抢到");
+      return `<article class="th-run-item${isExp ? " is-expanded" : ""}${isSel ? " is-selected" : ""}"><div class="th-run-summary" data-th-toggle-run="${escapeHtml(r.run_id)}"><div class="th-run-main"><div class="th-run-title-row"><span class="pill ${stMeta.cls}">${escapeHtml(stMeta.label)}</span><span class="gpu">${escapeHtml(gpuLabel)}</span>${(!r.keepalive_only && r.cache_source && r.cache_source !== "none") ? `<span class="pill ${cm.cls}">${escapeHtml(cm.label)}</span>` : ""}<span class="th-run-model" title="${escapeHtml(modelTxt)}">${escapeHtml(modelTxt)}</span></div><div class="th-run-sub-row"><span>${escapeHtml(r.slot_label || `机器 #${r.slot_id}`)}</span><span>·</span><span class="mono">${escapeHtml(formatRunStartTime(r.started_at))}</span><span>·</span><span>尝试 ${Number(r.attempts_count || 0)} 次${Number(r.deploy_retries || 0) > 0 ? ` · 部署重试 ${Number(r.deploy_retries)} 次` : ""}</span></div></div><div class="th-run-timings mono"><div class="th-time-cell"><span>抢卡</span><strong>${escapeHtml(formatStageShort(r.acquire_duration_s))}</strong></div><div class="th-time-cell"><span>部署</span><strong>${r.keepalive_only ? "跳过" : escapeHtml(formatStageShort(r.deploy_duration_s))}</strong></div><div class="th-time-cell"><span>冷启动</span><strong style="color:var(--accent-text);">${escapeHtml(formatStageShort(r.cold_start_duration_s))}</strong></div><div class="th-time-cell"><span>在线</span><strong>${Number(r.online_duration_s || 0) > 0 ? escapeHtml(formatStageShort(r.online_duration_s)) : "—"}</strong></div></div><svg class="icon" viewBox="0 0 24 24" style="transition:transform 180ms ease;transform:${isExp ? "rotate(180deg)" : "none"};"><polyline points="6 9 12 15 18 9"/></svg></div><div class="th-run-detail">${substages.length ? buildStageGanttHtml(substages) : '<div style="font-size:11.5px;color:var(--dim);">本轮未进入部署阶段或无子阶段明细</div>'}<div class="th-detail-grid"><div class="th-detail-kv"><span>运行编号</span><strong class="mono">${escapeHtml(r.run_id)}</strong></div><div class="th-detail-kv"><span>所属账号</span><strong>${escapeHtml(r.account_label || r.account_id || "default")}</strong></div><div class="th-detail-kv"><span>状态与结束原因</span><strong>${escapeHtml(r.end_reason || stMeta.label)}</strong></div></div><div class="th-detail-actions"><span style="font-size:11.5px;color:var(--muted);">${Number(r.paused_seconds || 0) > 0 ? `含手动暂停 ${escapeHtml(formatDuration(r.paused_seconds))}（有效抢卡 ${escapeHtml(formatDuration(Math.max(0, Number(r.acquire_duration_s || 0) - Number(r.paused_seconds || 0))))}）` : "全程无手动暂停"}</span>${isActive ? `<button type="button" class="btn btn-sm" disabled title="活跃运行中记录受保护，停止后可单独删除">活跃中 · 不可删</button>` : `<button type="button" class="btn btn-sm btn-danger" data-th-del-run="${escapeHtml(r.run_id)}">删除此条记录</button>`}</div></div></article>`;
+    }).join("")}</div>`;
+
+    listBox.querySelectorAll("[data-th-toggle-run]").forEach(el => {
+      el.addEventListener("click", () => {
+        const rid = el.dataset.thToggleRun || "";
+        TimingHistoryState.selectedRunId = rid;
+        if (TimingHistoryState.expandedRunIds.has(rid)) TimingHistoryState.expandedRunIds.delete(rid);
+        else TimingHistoryState.expandedRunIds.add(rid);
+        renderTimingHistoryModal();
+      });
+    });
+    listBox.querySelectorAll("[data-th-del-run]").forEach(btn => {
+      btn.addEventListener("click", async ev => {
+        ev.stopPropagation();
+        await deleteSingleHistoryRun(btn.dataset.thDelRun || "");
+      });
+    });
+
+    if (pager) {
+      const total = TimingHistoryState.total;
+      const startN = TimingHistoryState.offset + 1;
+      const endN = Math.min(total, TimingHistoryState.offset + TimingHistoryState.runs.length);
+      if (total > TimingHistoryState.limit) {
+        pager.style.display = "flex";
+        pager.innerHTML = `<span class="mono">第 ${startN}–${endN} 条 / 共 ${total} 条</span><div style="display:flex;gap:6px;"><button type="button" class="btn btn-sm" id="btnThPrevPage" ${TimingHistoryState.offset <= 0 ? "disabled" : ""}>上一页</button><button type="button" class="btn btn-sm" id="btnThNextPage" ${endN >= total ? "disabled" : ""}>下一页</button></div>`;
+        document.getElementById("btnThPrevPage")?.addEventListener("click", () => {
+          TimingHistoryState.offset = Math.max(0, TimingHistoryState.offset - TimingHistoryState.limit);
+          loadTimingHistory();
+        });
+        document.getElementById("btnThNextPage")?.addEventListener("click", () => {
+          TimingHistoryState.offset += TimingHistoryState.limit;
+          loadTimingHistory();
+        });
+      } else {
+        pager.style.display = "none";
+      }
+    }
+  }
+
+  async function loadTimingHistory() {
+    TimingHistoryState.loading = true;
+    TimingHistoryState.error = "";
+    renderTimingHistoryModal();
+    try {
+      const qs = buildTimingHistoryQueryParams(true);
+      const res = await apiRequest(`/api/history/runs${qs ? `?${qs}` : ""}`);
+      TimingHistoryState.runs = Array.isArray(res.runs) ? res.runs : [];
+      TimingHistoryState.total = Number(res.total || 0);
+      TimingHistoryState.gpuStats = Array.isArray(res.gpu_stats) ? res.gpu_stats : [];
+      TimingHistoryState.storage = res.storage || TimingHistoryState.storage;
+      TimingHistoryState.retention = res.retention || TimingHistoryState.retention;
+      if (TimingHistoryState.runs.length && !TimingHistoryState.selectedRunId) {
+        TimingHistoryState.selectedRunId = TimingHistoryState.runs[0].run_id;
+        TimingHistoryState.expandedRunIds.add(TimingHistoryState.runs[0].run_id);
+      }
+    } catch (err) {
+      TimingHistoryState.error = `历史存储读取失败：${err.message || "网络异常"}`;
+    } finally {
+      TimingHistoryState.loading = false;
+      renderTimingHistoryModal();
+    }
+  }
+
+  async function previewHistoryPrune() {
+    TimingHistoryState.prunePreview = null;
+    renderTimingHistoryPrunePreview();
+    try {
+      const res = await apiRequest("/api/history/prune", {
+        method: "POST",
+        body: JSON.stringify({ mode: TimingHistoryState.pruneMode, dry_run: true }),
+      });
+      TimingHistoryState.prunePreview = res;
+      renderTimingHistoryPrunePreview();
+    } catch (err) {
+      showToast(`清理预演失败：${err.message}`);
+    }
+  }
+
+  async function deleteSingleHistoryRun(runId) {
+    if (!runId) return;
+    const idx = TimingHistoryState.runs.findIndex(r => r.run_id === runId);
+    try {
+      const res = await apiRequest("/api/history/prune", {
+        method: "POST",
+        body: JSON.stringify({ mode: "single", run_id: runId, dry_run: false }),
+      });
+      if (!res || !res.ok) {
+        showToast(res?.msg || "删除失败");
+        return;
+      }
+      TimingHistoryState.expandedRunIds.delete(runId);
+      const nextSibling = TimingHistoryState.runs[idx + 1] || TimingHistoryState.runs[idx - 1] || null;
+      TimingHistoryState.selectedRunId = nextSibling ? nextSibling.run_id : "";
+      if (nextSibling) TimingHistoryState.expandedRunIds.add(nextSibling.run_id);
+      if (TimingHistoryState.runs.length === 1 && TimingHistoryState.offset > 0) {
+        TimingHistoryState.offset = Math.max(0, TimingHistoryState.offset - TimingHistoryState.limit);
+      }
+      showToast("已删除 1 条终态记录");
+      await loadTimingHistory();
+    } catch (err) {
+      showToast(`删除失败：${err.message}`);
+    }
+  }
+
+  function resetTimingHistoryFilters() {
+    TimingHistoryState.filters = { slot_id: "all", gpu: "all", status: "all", days: "30" };
+    TimingHistoryState.offset = 0;
+    const s = document.getElementById("thFltSlot");
+    const g = document.getElementById("thFltGpu");
+    const st = document.getElementById("thFltStatus");
+    const d = document.getElementById("thFltDays");
+    if (s) s.value = "all";
+    if (g) g.value = "all";
+    if (st) st.value = "all";
+    if (d) d.value = "30";
+    loadTimingHistory();
+  }
+
+  function openTimingHistoryModal(slotFilter = "all") {
+    document.getElementById("topMoreMenu")?.classList.remove("open");
+    TimingHistoryState.filters.slot_id = String(slotFilter || "all");
+    TimingHistoryState.offset = 0;
+    const selSlot = document.getElementById("thFltSlot");
+    if (selSlot) selSlot.value = TimingHistoryState.filters.slot_id;
+    document.getElementById("thRetentionEditor")?.classList.remove("open");
+    document.getElementById("thPrunePanel")?.classList.remove("open");
+    document.getElementById("btnThToggleRetention")?.classList.remove("th-btn-active");
+    openModal("timingHistoryModal");
+    loadTimingHistory();
+  }
+
+  window.openTimingHistoryModal = openTimingHistoryModal;
+  document.getElementById("btnOpenTimingHistory")?.addEventListener("click", () => openTimingHistoryModal("all"));
+  document.getElementById("btnMobileMenuHistory")?.addEventListener("click", () => openTimingHistoryModal("all"));
+  document.getElementById("btnThRefresh")?.addEventListener("click", () => loadTimingHistory());
+  document.getElementById("btnThResetFilters")?.addEventListener("click", () => resetTimingHistoryFilters());
+  ["thFltSlot", "thFltGpu", "thFltStatus", "thFltDays"].forEach(id => {
+    document.getElementById(id)?.addEventListener("change", () => {
+      TimingHistoryState.filters.slot_id = document.getElementById("thFltSlot")?.value || "all";
+      TimingHistoryState.filters.gpu = document.getElementById("thFltGpu")?.value || "all";
+      TimingHistoryState.filters.status = document.getElementById("thFltStatus")?.value || "all";
+      TimingHistoryState.filters.days = document.getElementById("thFltDays")?.value || "30";
+      TimingHistoryState.offset = 0;
+      loadTimingHistory();
+    });
+  });
+  document.getElementById("btnThToggleRetention")?.addEventListener("click", () => {
+    const ed = document.getElementById("thRetentionEditor");
+    const willOpen = Boolean(ed && !ed.classList.contains("open"));
+    ed?.classList.toggle("open", willOpen);
+    document.getElementById("btnThToggleRetention")?.classList.toggle("th-btn-active", willOpen);
+    syncTimingHistoryRetentionUi();
+  });
+  document.getElementById("btnThCancelRetention")?.addEventListener("click", () => {
+    document.getElementById("thRetentionEditor")?.classList.remove("open");
+    document.getElementById("btnThToggleRetention")?.classList.remove("th-btn-active");
+  });
+  document.querySelectorAll("[data-th-ret-days]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const inp = document.getElementById("thInpRetDays");
+      if (inp) inp.value = btn.dataset.thRetDays || "30";
+      document.querySelectorAll("[data-th-ret-days]").forEach(b => b.classList.toggle("active", b === btn));
+    });
+  });
+  document.getElementById("btnThSaveRetention")?.addEventListener("click", async () => {
+    const days = parseInt(document.getElementById("thInpRetDays")?.value || "30", 10);
+    const maxRec = parseInt(document.getElementById("thInpMaxRec")?.value || "1000", 10);
+    try {
+      const res = await apiRequest("/api/history/retention", {
+        method: "POST",
+        body: JSON.stringify({ retentionDays: days, maxRecords: maxRec, autoPrune: true }),
+      });
+      if (res?.retention) TimingHistoryState.retention = res.retention;
+      document.getElementById("thRetentionEditor")?.classList.remove("open");
+      document.getElementById("btnThToggleRetention")?.classList.remove("th-btn-active");
+      showToast(res?.msg || "历史保留策略已保存");
+      await loadTimingHistory();
+    } catch (err) {
+      showToast(`保存保留策略失败：${err.message}`);
+    }
+  });
+  document.getElementById("btnThTogglePrune")?.addEventListener("click", () => {
+    const panel = document.getElementById("thPrunePanel");
+    if (!panel) return;
+    const willOpen = !panel.classList.contains("open");
+    panel.classList.toggle("open", willOpen);
+    if (willOpen) previewHistoryPrune();
+  });
+  document.getElementById("btnThCancelPrune")?.addEventListener("click", () => {
+    document.getElementById("thPrunePanel")?.classList.remove("open");
+  });
+  document.querySelectorAll("[data-th-prune-mode]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      TimingHistoryState.pruneMode = btn.dataset.thPruneMode || "expired";
+      document.querySelectorAll("[data-th-prune-mode]").forEach(b => b.classList.toggle("active", b === btn));
+      previewHistoryPrune();
+    });
+  });
+  document.getElementById("btnThExecPrune")?.addEventListener("click", async () => {
+    try {
+      const res = await apiRequest("/api/history/prune", {
+        method: "POST",
+        body: JSON.stringify({ mode: TimingHistoryState.pruneMode, dry_run: false }),
+      });
+      document.getElementById("thPrunePanel")?.classList.remove("open");
+      showToast(res?.msg || `已清理 ${Number(res?.deleted || 0)} 条终态记录`);
+      await loadTimingHistory();
+    } catch (err) {
+      showToast(`清理失败：${err.message}`);
+    }
+  });
+  document.getElementById("btnThExport")?.addEventListener("click", async () => {
+    try {
+      const qs = buildTimingHistoryQueryParams(false);
+      const data = await apiRequest(`/api/history/export${qs ? `?${qs}` : ""}`);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `colab-acquire-history-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`已导出 ${Number(data?.count || 0)} 条脱敏历史记录`);
+    } catch (err) {
+      showToast(`导出失败：${err.message}`);
+    }
+  });
 
   document.getElementById("btnVersionUpdate")?.addEventListener("click", () => openUpdateModal(true));
   document.getElementById("btnTopCheckUpdate")?.addEventListener("click", () => {
