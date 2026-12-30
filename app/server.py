@@ -12136,19 +12136,26 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         phase = "调度进程已退出，旧阶段状态已忽略" if stale_state else phase_raw
 
         active_sess = ""
-        if managed_names:
-            active_sess = next(
-                (name for name in managed_names if (PRIVATE_DIR / f"keepalive-{name}.status").exists()),
-                managed_names[0],
+        reused_ka = None
+        if managed_items:
+            running_ka_item = next(
+                (
+                    item for item in managed_items
+                    if isinstance(item.get("keepalive"), dict) and item["keepalive"].get("process_running")
+                ),
+                None,
             )
-        reused_ka = next(
-            (
-                item["keepalive"]
-                for item in managed_items
-                if item.get("name") == active_sess and isinstance(item.get("keepalive"), dict)
-            ),
-            None,
-        )
+            chosen_item = running_ka_item or next(
+                (
+                    item for item in managed_items
+                    if isinstance(item.get("keepalive"), dict)
+                    and (item["keepalive"].get("vm_boot_at") or item["keepalive"].get("started_at"))
+                ),
+                managed_items[0],
+            )
+            active_sess = str(chosen_item.get("name") or "")
+            if isinstance(chosen_item.get("keepalive"), dict):
+                reused_ka = chosen_item["keepalive"]
         keepalive_info = dict(reused_ka) if reused_ka is not None else parse_keepalive_info(active_sess, pid, cfg)
 
         acquire_status_map = {}
@@ -12303,9 +12310,97 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             else:
                 pos = 1
             acquiring = bool(cluster_info.get("acquiring_count", 0) > 0)
+            indep_slots_list = cluster_info.get("slots") or []
+            active_slot_sessions = [
+                str(sl.get("session") or "").strip()
+                for sl in indep_slots_list
+                if sl.get("running")
+                and sl.get("state") in ("online", "deploying")
+                and str(sl.get("session") or "").strip() not in ("", "?")
+            ]
+            if active_slot_sessions and session_text in ("", "无活跃实例", "会话状态未知"):
+                session_text = "、".join(dict.fromkeys(active_slot_sessions))
+            if not deploy_substage:
+                first_dep_sub = next(
+                    (
+                        str(sl.get("deploy_substage") or "").strip()
+                        for sl in indep_slots_list
+                        if sl.get("running") and sl.get("state") == "deploying" and sl.get("deploy_substage")
+                    ),
+                    "",
+                )
+                if first_dep_sub:
+                    deploy_substage = first_dep_sub
+            if not (isinstance(keepalive_info, dict) and keepalive_info.get("process_running")):
+                slot_ka = next(
+                    (
+                        sl.get("keepalive")
+                        for sl in indep_slots_list
+                        if sl.get("running")
+                        and isinstance(sl.get("keepalive"), dict)
+                        and sl["keepalive"].get("process_running")
+                    ),
+                    None,
+                )
+                if isinstance(slot_ka, dict):
+                    keepalive_info = dict(slot_ka)
 
+        # 独立单槽运行模式（无旧单机 pid）在告警与状态消费前即隔离历史 runtime.meta，防止串用旧单机 used_seconds、旧策略与历史熔断状态
+        active_indep = []
+        if has_indep_running and not pid:
+            now_ep = int(time.time())
+            active_indep = [sl for sl in (cluster_info.get("slots") or []) if sl.get("running")]
+            online_indep = [
+                sl for sl in active_indep
+                if sl.get("state") == "online" and not sl.get("paused") and int(sl.get("online_since") or 0) > 0
+            ]
+            indep_used_seconds = max(
+                (max(0, now_ep - int(sl.get("online_since") or 0)) for sl in online_indep),
+                default=0,
+            )
+            indep_online_since = min(
+                (int(sl.get("online_since") or 0) for sl in online_indep),
+                default=0,
+            )
+            indep_acq_started = min(
+                (int(sl.get("acquire_started_at") or 0) for sl in active_indep if int(sl.get("acquire_started_at") or 0) > 0),
+                default=0,
+            )
+            indep_round = max((int(sl.get("round") or 1) for sl in active_indep), default=1)
+            plan_max_vals = []
+            for sl in active_indep:
+                sid_i = int(sl.get("slot_id") or 0)
+                if sid_i <= 0:
+                    continue
+                p_file = PRIVATE_DIR / f"slot-{sid_i}.plan.json"
+                if p_file.is_file():
+                    try:
+                        p_obj = json.loads(p_file.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(p_obj, dict) and "max_usage_seconds" in p_obj:
+                            plan_max_vals.append(clamp_int(p_obj.get("max_usage_seconds"), 0, 86400 * 30, 0))
+                    except Exception:
+                        pass
+            indep_max_usage = max(plan_max_vals) if plan_max_vals else _compute_stop_window_params(cfg)[1]
+            runtime_meta = {
+                "run_started_at": indep_acq_started or now_ep,
+                "acquire_started_at": indep_acq_started,
+                "run_stopped_at": 0,
+                "elapsed_seconds": max(0, now_ep - indep_acq_started) if indep_acq_started > 0 else 0,
+                "online_since": indep_online_since,
+                "used_seconds": indep_used_seconds,
+                "max_usage_seconds": indep_max_usage,
+                "start_balance": None,
+                "last_rate": None,
+                "final_consumed_cu": None,
+                "round": indep_round,
+                "target_machines": int(cluster_info.get("target_machines") or 1),
+                "active_plan": None,
+                "active_policy": None,
+            }
+
+        alert_effective_pid = pid or (next(iter(active_slot_workers.values())) if has_indep_running else None)
         acquire_alert = build_acquire_alert(
-            pid,
+            alert_effective_pid,
             status_line,
             g4_status,
             a100_status,
@@ -12360,26 +12455,55 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             if meta_updates:
                 patch_runtime_meta(meta_updates)
 
-        round_usage = compute_round_usage(runtime_meta, usage, running=bool(pid))
-        if (
-            not pid
-            and isinstance(runtime_meta, dict)
-            and runtime_meta.get("final_consumed_cu") is None
-            and (
-                int(runtime_meta.get("used_seconds") or 0) > 0
-                or status_head == "STOPPED"
-                or int(runtime_meta.get("run_stopped_at") or 0) > 0
-            )
-        ):
-            frozen_val = None
-            if round_usage.get("available") and round_usage.get("consumed_cu") is not None:
-                frozen_val = float(round_usage["consumed_cu"])
-            elif int(runtime_meta.get("used_seconds") or 0) == 0:
-                frozen_val = 0.0
-            if frozen_val is not None:
-                runtime_meta["final_consumed_cu"] = frozen_val
-                patch_runtime_meta({"FINAL_CONSUMED_CU": f"{frozen_val:.2f}"})
-                round_usage = compute_round_usage(runtime_meta, usage, running=False)
+        # 独立槽位本轮 CU 估算：仅按默认账号当前活跃槽位真实已占用/开机时长估算（防多账号并跑串算到主账号），绝不串显旧单机冻结值
+        if has_indep_running and not pid:
+            now_ep = int(time.time())
+            indep_billable_sec = 0
+            for sl in active_indep:
+                sl_st = str(sl.get("state") or "")
+                if sl_st not in ("online", "deploying"):
+                    continue
+                sl_aid = account_pool.normalize_account_id(sl.get("account_id"))
+                if sl_aid != account_pool.DEFAULT_ACCOUNT_ID:
+                    continue
+                sl_ka = sl.get("keepalive") if isinstance(sl.get("keepalive"), dict) else {}
+                sl_since = (
+                    int(sl_ka.get("vm_boot_at") or 0)
+                    or int(sl.get("acquired_at") or 0)
+                    or int(sl.get("online_since") or 0)
+                )
+                if sl_since > 0:
+                    indep_billable_sec += max(0, now_ep - sl_since)
+            if indep_billable_sec > 0:
+                round_usage = compute_round_usage({"used_seconds": indep_billable_sec}, usage, running=True)
+                if round_usage.get("available"):
+                    round_usage["basis"] = "independent_slots"
+                    eff_rate = round_usage.get("rate") or 0
+                    h_i, m_i = indep_billable_sec // 3600, (indep_billable_sec % 3600) // 60
+                    round_usage["detail"] = f"按本轮活跃实例已占用时长（{h_i}小时{m_i:02d}分）× 消耗速率估算（{eff_rate:.2f} CU/hr）"
+            else:
+                round_usage = compute_round_usage(None, usage, running=True)
+        else:
+            round_usage = compute_round_usage(runtime_meta, usage, running=bool(pid))
+            if (
+                not pid
+                and isinstance(runtime_meta, dict)
+                and runtime_meta.get("final_consumed_cu") is None
+                and (
+                    int(runtime_meta.get("used_seconds") or 0) > 0
+                    or status_head == "STOPPED"
+                    or int(runtime_meta.get("run_stopped_at") or 0) > 0
+                )
+            ):
+                frozen_val = None
+                if round_usage.get("available") and round_usage.get("consumed_cu") is not None:
+                    frozen_val = float(round_usage["consumed_cu"])
+                elif int(runtime_meta.get("used_seconds") or 0) == 0:
+                    frozen_val = 0.0
+                if frozen_val is not None:
+                    runtime_meta["final_consumed_cu"] = frozen_val
+                    patch_runtime_meta({"FINAL_CONSUMED_CU": f"{frozen_val:.2f}"})
+                    round_usage = compute_round_usage(runtime_meta, usage, running=False)
 
         # 独立保活接管（无正式调度、无单槽工作进程且非停止中）时优先按机器真实开机时长估算消耗，其次回退保活接管时长，绝不污染或串显历史停机冻结值
         if not effective_running and not stopping and has_managed_machine:

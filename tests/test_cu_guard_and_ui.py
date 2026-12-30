@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -689,6 +690,157 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
         self.assertIn('-F "model=wan2-2-fallback"', res["fallbackVideoCode"])
         self.assertNotIn("Content-Type: application/json", res["fallbackVideoCode"])
 
+    def test_independent_slots_status_isolates_stale_runtime_meta_and_fills_session(self):
+        """后端真 HTTP 接缝回归：独立单槽部署/上线时严格隔离旧单机 runtime.meta 历史时长与冻结 CU，并回填活跃槽位 session。"""
+        now = int(time.time())
+        stale_start = now - 86400
+        # 构造昨天旧单机遗留的 12小时50分 (46214s) + MAX_USAGE_SECONDS=7200 + 11.80 CU 冻结记录 + 旧熔断状态
+        (self.private_dir / "daily-window.meta").write_text(
+            f"RUN_STARTED_AT={stale_start}\n"
+            f"RUN_STOPPED_AT={stale_start + 46214}\n"
+            f"ONLINE_SINCE={stale_start}\n"
+            "MAX_USAGE_SECONDS=7200\n"
+            "ACCUMULATED_USAGE_SECONDS=0\n"
+            "START_BALANCE=1632.50\n"
+            "LAST_RATE=2.70\n"
+            "FINAL_CONSUMED_CU=11.80\n",
+            encoding="utf-8",
+        )
+        (self.private_dir / "daily-window.status").write_text(
+            "STOPPED 2026-12-29 20:00:00 连续抢卡失败触发熔断\n",
+            encoding="utf-8",
+        )
+        # 独立槽位 #1 的冻结计划带限时 5400s（90 分钟）
+        (self.private_dir / "slot-1.plan.json").write_text(
+            json.dumps({"slot_id": 1, "max_usage_seconds": 5400}),
+            encoding="utf-8",
+        )
+        # 场景 1：独立槽位 #1 刚抢到 L4 正在部署（已载入 700 秒），且 cloud 列表尚未扫出新实例
+        slot_path = self.private_dir / "slot-1.status.json"
+        slot_path.write_text(
+            json.dumps({
+                "slot_id": 1,
+                "state": "deploying",
+                "session": "l4-ninfer",
+                "gpu": "l4",
+                "gpu_short": "L4 24G",
+                "round": 1,
+                "acquire_started_at": now - 760,
+                "acquired_at": now - 700,
+                "online_since": 0,
+                "deploy_substage": "正在拉起推理引擎与守护",
+            }),
+            encoding="utf-8",
+        )
+        fake_probes = {
+            "cloud": {"known": True, "items": [], "names": [], "checked_at": now, "error": ""},
+            "usage": {"known": True, "balance": 1620.7, "rate": 2.7, "checked_at": now, "error": ""},
+            "public_health": {"known": True, "ok": False, "code": 502, "checked_at": now},
+            "vps_tunnel": {"known": True, "ok": True, "latency_ms": 3.2, "checked_at": now},
+        }
+        with (
+            mock.patch.object(server, "get_running_process", return_value=(None, False)),
+            mock.patch.object(server, "list_active_slot_workers", return_value={1: 43210}),
+            mock.patch.object(server, "fetch_status_probes", return_value=fake_probes),
+            mock.patch.object(server, "_get_drive_scan", return_value={"available": True, "files": [], "quota": {"known": False}}),
+            mock.patch.object(server, "get_accounts_overview", return_value=[]),
+            mock.patch.object(server, "get_external_runtime", return_value={"available": False, "active": False}),
+            mock.patch.object(server, "get_gateway_status", return_value={"running": False, "online_slots": 0}),
+            mock.patch.object(server, "maybe_dispatch_notifications", return_value=None),
+        ):
+            st, _, raw = self.request("GET", "/api/status")
+            self.assertEqual(st, 200)
+            body = json.loads(raw.decode("utf-8"))
+            self.assertTrue(body["running"])
+            self.assertEqual(body["pos"], 3)
+            # 绝不串显旧单机的 46214s（12:50:14）、旧 7200s 上限、旧熔断告警和 11.80 CU，且准确返回槽位计划 5400s 与 session
+            self.assertEqual(body["runtime_meta"]["used_seconds"], 0)
+            self.assertEqual(body["runtime_meta"]["max_usage_seconds"], 5400)
+            self.assertIsNone(body["runtime_meta"]["active_policy"])
+            self.assertIsNone(body["runtime_meta"]["final_consumed_cu"])
+            self.assertFalse(body["acquire_alert"]["circuit_open"])
+            self.assertEqual(body["session"], "l4-ninfer")
+            self.assertEqual(body["deploy_substage"], "正在拉起推理引擎与守护")
+            self.assertNotEqual(body["round_usage"].get("source"), "frozen")
+            self.assertLess(float(body["round_usage"].get("consumed_cu") or 0), 2.0)
+
+            # 场景 2：槽位 #1 正式上线 125 秒后，used_seconds 精准反映当前上线时长而非旧单机 46214s
+            slot_path.write_text(
+                json.dumps({
+                    "slot_id": 1,
+                    "state": "online",
+                    "session": "l4-ninfer",
+                    "gpu": "l4",
+                    "gpu_short": "L4 24G",
+                    "round": 1,
+                    "acquire_started_at": now - 900,
+                    "acquired_at": now - 825,
+                    "online_since": now - 125,
+                }),
+                encoding="utf-8",
+            )
+            st2, _, raw2 = self.request("GET", "/api/status")
+            self.assertEqual(st2, 200)
+            body2 = json.loads(raw2.decode("utf-8"))
+            self.assertEqual(body2["pos"], 5)
+            self.assertGreaterEqual(body2["runtime_meta"]["used_seconds"], 124)
+            self.assertLessEqual(body2["runtime_meta"]["used_seconds"], 135)
+            # 磁盘上旧单机的 FINAL_CONSUMED_CU 保持未被污染
+            disk_meta = server.read_env_kv(self.private_dir / "daily-window.meta")
+            self.assertEqual(disk_meta.get("FINAL_CONSUMED_CU"), "11.80")
+
+    def test_frontend_capsule_toggle_drift_isolation_and_primary_clock_display(self):
+        """Node 沙盒真执行回归：胶囊开关同步、待命关即隐藏、展开缩回防漂移、独立槽位时钟隔离与移动端拖拽样式守卫。"""
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        # 移动端拖拽 CSS 守卫：禁止未排除 :not(.is-dragged) 的规则覆盖拖拽外层，禁止拖拽收起态锁死全宽
+        self.assertIn(".orb-backdrop:not(.open):not(.is-dragged) {", html)
+        self.assertIn(".orb-backdrop.open:not(.is-dragged) {", html)
+        self.assertIn("min-width: min(210px, calc(100vw - 24px));", html)
+        self.assertIn("lostpointercapture", html)
+
+        proc = subprocess.run(
+            ["node", "-e", _FRONTEND_CAPSULE_AND_CLOCK_JS, str(ROOT / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        # 1) 待命预览态：点开同步「收起灵动岛」，关闭后直接取消 pin 并卸载、不再触发自动展开
+        self.assertEqual(res["idleOpenTopTxt"], "收起灵动岛")
+        self.assertFalse(res["idleAfterCloseMounted"])
+        self.assertFalse(res["idleAfterClosePinned"])
+        self.assertEqual(res["idleAfterCloseTopTxt"], "灵动岛")
+        self.assertFalse(res["idleAutoReopened"])
+
+        # 2) 有活跃机器态：关闭胶囊立即同步顶栏按钮为「灵动岛 ●」
+        self.assertEqual(res["activeAfterCloseTopTxt"], "灵动岛 ●")
+
+        # 3) 防漂移：右下角 (770, 730) 展开后临时夹紧到 y=352，但锚点保留，缩回精准回到 y=730
+        self.assertEqual(res["openRenderedTop"], "352px")
+        self.assertEqual(res["openAnchorY"], 730)
+        self.assertEqual(res["collapsedRestoredTop"], "730px")
+
+        # 4) 独立槽位部署态：旧残留 46214s 不串入；getLiveUsedSeconds()=0，顶部与胶囊显示真实已载入时长 (~11分40秒)
+        self.assertEqual(res["indepDeployUsedSec"], 0)
+        self.assertIn("已抢到 · 载入 11分", res["indepDeployPill"])
+        self.assertTrue(res["indepDeployOrbClock"].startswith("00:11:"))
+        self.assertNotIn("12:50", res["indepDeployOrbClock"])
+
+        # 5) 独立槽位上线态：顶部与胶囊切回真实在线时长 (~1分35秒)
+        self.assertGreaterEqual(res["indepOnlineUsedSec"], 94)
+        self.assertLessEqual(res["indepOnlineUsedSec"], 100)
+        self.assertIn("在线 1分", res["indepOnlinePill"])
+        self.assertTrue(res["indepOnlineOrbClock"].startswith("00:01:"))
+
+        # 6) 顶部指挥条真实串联 computeFleetReadiness -> computeCommandState 区分「部署中」与「抢卡中」
+        self.assertIn("1 台部署中", res["deployingHeadline"])
+        self.assertNotIn("1 台抢卡中", res["deployingHeadline"])
+        # 7) 活跃态停机结束后 orbPinned 归零，不诈尸弹回待命预览态
+        self.assertFalse(res["afterStopMounted"])
+        self.assertFalse(res["afterStopPinned"])
+
 
 _FRONTEND_SELFTEST_CURL_SANDBOX_JS = r"""
 const fs = require("fs");
@@ -1221,6 +1373,210 @@ console.log(JSON.stringify({
   pausedFlagTransitionCompact,
   pausedFlagTransitionNodesHtml,
   unstartedPlannedNodesHtml,
+}));
+"""
+
+
+_FRONTEND_CAPSULE_AND_CLOCK_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+
+const elems = new Map();
+let cardHeight = 44;
+let cardWidth = 500;
+function makeEl(id) {
+  if (elems.has(id)) return elems.get(id);
+  const classes = new Set();
+  const labelSpan = id === "btnTopStatusOrb" ? { textContent: "灵动岛" } : null;
+  const el = {
+    id,
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    title: "",
+    style: {},
+    dataset: {},
+    classList: {
+      add: (...c) => c.forEach(x => classes.add(x)),
+      remove: (...c) => c.forEach(x => classes.delete(x)),
+      toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+      contains: c => classes.has(c),
+    },
+    setAttribute: () => {},
+    getAttribute: () => "",
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    querySelector: sel => (sel === "span" ? labelSpan : null),
+    getBoundingClientRect: () => ({ width: cardWidth, height: cardHeight, left: 0, top: 0 }),
+    focus: () => {},
+    contains: () => false,
+  };
+  elems.set(id, el);
+  return el;
+}
+
+const storage = new Map();
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Date, JSON, Set, Map, RegExp, Promise, URLSearchParams,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  requestAnimationFrame: fn => fn(),
+  localStorage: {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  },
+  sessionStorage: { getItem: () => "", setItem: () => {} },
+  window: {
+    location: { hostname: "127.0.0.1", protocol: "http:", port: "18888", host: "127.0.0.1:18888" },
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    addEventListener: () => {},
+  },
+  document: {
+    title: "Colab",
+    hidden: false,
+    cookie: "",
+    activeElement: null,
+    documentElement: { setAttribute: () => {}, getAttribute: () => "auto", removeAttribute: () => {}, offsetHeight: 0 },
+    body: { classList: makeEl("body").classList },
+    getElementById: id => makeEl(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  navigator: {},
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(scripts[1], sandbox);
+
+const App = vm.runInContext("App", sandbox);
+const modal = makeEl("statusOrbModal");
+const card = makeEl("statusOrbCard");
+const topBtn = makeEl("btnTopStatusOrb");
+
+// 1) 纯待命预览态：点开同步顶栏，关闭后直接取消固定并卸载，不再自动弹回
+Object.assign(App, {
+  online: true, stopping: false, running: false, acquiring: false,
+  hasMachine: false, hasOrphan: false, machineItems: [], activeMachineItems: [],
+  machineNames: [], activeMachineNames: [], managedMachineNames: [],
+  orbPinned: true, orbReopenSec: 60, orbCustomPos: null,
+});
+sandbox.openStatusOrb();
+const idleOpenTopTxt = topBtn.querySelector("span").textContent;
+sandbox.closeStatusOrb(true);
+const idleAfterCloseMounted = modal.classList.contains("mounted");
+const idleAfterClosePinned = App.orbPinned;
+const idleAfterCloseTopTxt = topBtn.querySelector("span").textContent;
+App.orbDismissedAt = Date.now() - 120000;
+sandbox.checkOrbAutoExpandTick();
+const idleAutoReopened = App.orbOpen;
+
+// 2) 有活跃机器态：关闭胶囊立即同步顶栏为「灵动岛 ●」，且展开→缩回保留右下角锚点不漂移
+Object.assign(App, {
+  hasMachine: true,
+  managedMachineNames: ["l4-ninfer"],
+  machineItems: [{ name: "l4-ninfer", orphaned: false, gpu_slug: "l4", gpu_short: "L4 24G" }],
+  activeMachineItems: [{ name: "l4-ninfer", orphaned: false, gpu_slug: "l4", gpu_short: "L4 24G" }],
+});
+cardWidth = 500;
+cardHeight = 44;
+sandbox.syncStatusOrbLifecycle();
+sandbox.applyOrbCustomPosition({ x: 770, y: 730 }, true);
+cardWidth = 492;
+cardHeight = 436;
+sandbox.openStatusOrb();
+const openRenderedTop = card.style.top;
+const openAnchorY = App.orbCustomPos.y;
+cardWidth = 500;
+cardHeight = 44;
+sandbox.closeStatusOrb(true);
+const activeAfterCloseTopTxt = topBtn.querySelector("span").textContent;
+const collapsedRestoredTop = card.style.top;
+
+// 3) 独立槽位部署态与上线态时钟隔离（旧残留 46214s 不串入）
+const nowSec = Math.floor(Date.now() / 1000);
+Object.assign(App, {
+  running: true, paused: false, legacyPid: 0, pos: 3, acquiring: false,
+  usedSeconds: 46214, usedSecondsSyncedAt: Date.now(),
+  runtimeMeta: { online_since: 0, used_seconds: 46214 },
+  publicHealth: { ok: false, code: 502 },
+  cluster: {
+    mode: "independent_slots",
+    online_count: 0,
+    deploying_count: 1,
+    acquiring_count: 0,
+    slots: [{
+      slot_id: 1, state: "deploying", running: true, paused: false,
+      session: "l4-ninfer", gpu: "l4", acquired_at: nowSec - 700, online_since: 0,
+    }],
+  },
+});
+const indepDeployUsedSec = sandbox.getLiveUsedSeconds();
+const indepDeployDisp = sandbox.resolvePrimaryClockDisplay();
+
+App.pos = 5;
+App.cluster.online_count = 1;
+App.cluster.deploying_count = 0;
+App.cluster.slots[0].state = "online";
+App.cluster.slots[0].online_since = nowSec - 95;
+const indepOnlineUsedSec = sandbox.getLiveUsedSeconds();
+const indepOnlineDisp = sandbox.resolvePrimaryClockDisplay();
+
+// 4) 真实串联 computeFleetReadiness -> computeCommandState 区分「部署中」与「抢卡中」
+App.draftMachines = [{
+  slot_id: 1, label: "机器 #1", accountId: "default", gpuPool: ["l4"],
+  selectedModel: { name: "MiniMax-H3-Image", model_id: "minimax_h3_image_pruned_w4a8" },
+}];
+App.accounts = [{ id: "default", label: "主账号", authorized: true, known: true, balance: 1620, gcp_project: "p1" }];
+App.cluster.online_count = 0;
+App.cluster.deploying_count = 1;
+App.cluster.slots[0].state = "deploying";
+App.cluster.slots[0].online_since = 0;
+const frDeploy = sandbox.computeFleetReadiness();
+const cmdState = sandbox.computeCommandState(
+  frDeploy,
+  { online: true, loading: false, paused: false, legacyPid: 0, schedulerRunning: false, gatewayBase: "https://llm.example.com" }
+);
+
+// 5) 活跃态停机结束后 orbPinned 归零，不诈尸弹回待命预览态
+App.orbPinned = true;
+App.running = false;
+App.hasMachine = false;
+App.hasOrphan = false;
+App.managedMachineNames = [];
+App.machineItems = [];
+App.activeMachineItems = [];
+App.cluster = { mode: "independent_slots", online_count: 0, deploying_count: 0, acquiring_count: 0, slots: [] };
+sandbox.resetStatusOrbSessionState();
+sandbox.syncStatusOrbLifecycle();
+const afterStopMounted = modal.classList.contains("mounted");
+const afterStopPinned = App.orbPinned;
+
+console.log(JSON.stringify({
+  idleOpenTopTxt,
+  idleAfterCloseMounted,
+  idleAfterClosePinned,
+  idleAfterCloseTopTxt,
+  idleAutoReopened,
+  activeAfterCloseTopTxt,
+  openRenderedTop,
+  openAnchorY,
+  collapsedRestoredTop,
+  indepDeployUsedSec,
+  indepDeployPill: indepDeployDisp.pillText,
+  indepDeployOrbClock: indepDeployDisp.orbClock,
+  indepOnlineUsedSec,
+  indepOnlinePill: indepOnlineDisp.pillText,
+  indepOnlineOrbClock: indepOnlineDisp.orbClock,
+  deployingHeadline: cmdState.headline,
+  afterStopMounted,
+  afterStopPinned,
 }));
 """
 

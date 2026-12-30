@@ -4138,7 +4138,7 @@ body.config-drawer-open {
   }
 
   /* 手机端悬浮灵动岛：收起态右贴紧致胶囊不遮主操作、不挤断标题；展开态完整居中 */
-  .orb-backdrop {
+  .orb-backdrop:not(.is-dragged) {
     bottom: calc(64px + env(safe-area-inset-bottom, 0px)) !important;
     padding: 0 10px !important;
     justify-content: flex-end;
@@ -4153,7 +4153,7 @@ body.config-drawer-open {
     padding: 6px 7px 6px 11px;
     gap: 7px;
   }
-  .orb-backdrop:not(.open) .island-drag-grip,
+  .orb-backdrop:not(.open):not(.is-dragged) .island-drag-grip,
   .orb-backdrop:not(.open) .island-reopen-cd,
   .orb-backdrop:not(.open) #btnOrbCopyUrl,
   .orb-backdrop:not(.open) .island-compact-bal {
@@ -4442,7 +4442,7 @@ body.config-drawer-open {
   align-items: flex-start;
 }
 .orb-backdrop.is-dragged.mounted {
-  display: block;
+  display: flex;
 }
 .orb-backdrop.is-dragged .status-orb {
   position: fixed;
@@ -5438,7 +5438,7 @@ main.container {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
   }
-  .orb-backdrop:not(.open) {
+  .orb-backdrop:not(.open):not(.is-dragged) {
     left: 0;
     right: 0;
     justify-content: center;
@@ -8018,7 +8018,8 @@ main.container {
     color: var(--ios-label);
   }
   .orb-backdrop.is-dragged:not(.open) .status-orb {
-    width: calc(100vw - 24px);
+    width: auto;
+    min-width: min(210px, calc(100vw - 24px));
     max-width: calc(100vw - 24px);
   }
   .orb-backdrop:not(.open) .island-bar {
@@ -8049,7 +8050,7 @@ main.container {
     background: var(--ios-red-fill);
     color: #ffffff;
   }
-  .orb-backdrop.open {
+  .orb-backdrop.open:not(.is-dragged) {
     bottom: calc(78px + env(safe-area-inset-bottom, 0px)) !important;
     padding: 0 12px !important;
   }
@@ -10538,6 +10539,7 @@ function hasAnyCloudMachineForOrb() {
   const activeNames = Array.isArray(App.activeMachineNames) ? App.activeMachineNames : App.machineNames;
   if (Array.isArray(activeItems) && activeItems.length > 0) return true;
   if (Array.isArray(activeNames) && activeNames.length > 0) return true;
+  if (Number(App.cluster?.deploying_count || 0) > 0 || Number(App.cluster?.online_count || 0) > 0) return true;
   return Boolean(App.hasMachine || App.hasOrphan);
 }
 
@@ -10554,7 +10556,12 @@ function isDeployedOnlineForOrb() {
 }
 
 function isDeployingWithMachineForOrb() {
-  return Boolean(App.online && App.running && !App.stopping && hasManagedMachineForOrb() && !isDeployedOnlineForOrb() && App.pos >= 2 && App.pos <= 4);
+  const hasDeployingSlot = Number(App.cluster?.deploying_count || 0) > 0
+    || (Array.isArray(App.cluster?.slots) && App.cluster.slots.some(s => s && s.running && s.state === "deploying"));
+  return Boolean(
+    App.online && App.running && !App.stopping && !isDeployedOnlineForOrb()
+    && (hasDeployingSlot || (hasManagedMachineForOrb() && App.pos >= 2 && App.pos <= 4))
+  );
 }
 
 function canShowStatusOrb() {
@@ -10657,6 +10664,9 @@ function renderOrbKaDrawer(force = false) {
   if (!force && sig === App.orbKaRenderSig) return;
   App.orbKaRenderSig = sig;
   body.innerHTML = nextHtml;
+  if (App.orbOpen && App.orbCustomPos && !App.orbDragging) {
+    scheduleOrbViewportClamp();
+  }
 }
 
 async function loadOrbKeepaliveLogs() {
@@ -10855,7 +10865,8 @@ function updateStatusOrbContent() {
     mobMenuOrbBtn.textContent = App.orbOpen ? "🏝️ 收起灵动岛" : "🏝️ 展开灵动岛";
   }
 
-  const clockStr = formatIslandClock(getLiveUsedSeconds());
+  const clockDisp = resolvePrimaryClockDisplay();
+  const clockStr = clockDisp.orbClock;
   const compactClock = document.getElementById("islandCompactClock");
   if (compactClock) compactClock.textContent = clockStr;
   const compactBal = document.getElementById("islandCompactBal");
@@ -11150,6 +11161,9 @@ function updateStatusOrbContent() {
   const btnRestart = document.getElementById("btnOrbRestartSup");
   if (btnRestart) btnRestart.style.display = extActive ? "none" : "inline-flex";
 
+  const btnClose = document.getElementById("btnOrbClose");
+  if (btnClose) btnClose.textContent = isIdlePreview ? "关闭预览" : "缩回胶囊";
+
   const toggleBtn = document.getElementById("btnOrbToggle");
   if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
   const btnOrb = document.getElementById("btnOpenStatusOrb");
@@ -11157,6 +11171,26 @@ function updateStatusOrbContent() {
     btnOrb.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
     btnOrb.setAttribute("aria-controls", "islandExpandBody");
     btnOrb.textContent = App.orbOpen ? "收起灵动岛" : (deployingMode ? "部署灵动岛" : "展开灵动岛");
+  }
+  if (App.orbOpen && App.orbCustomPos && !App.orbDragging) {
+    scheduleOrbViewportClamp();
+  }
+}
+
+function syncOrbTriggerButtons() {
+  const canShow = canShowStatusOrb();
+  const topOrbBtn = document.getElementById("btnTopStatusOrb");
+  if (topOrbBtn) {
+    topOrbBtn.classList.toggle("is-active", Boolean(App.orbOpen || canShow));
+    topOrbBtn.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
+    const topOrbLabel = topOrbBtn.querySelector("span");
+    const orbTxt = App.orbOpen ? "收起灵动岛" : (hasAutoOrbActivity() ? "灵动岛 ●" : "灵动岛");
+    if (topOrbLabel) setTextIfChanged(topOrbLabel, orbTxt);
+    else setTextIfChanged(topOrbBtn, orbTxt);
+  }
+  const mobMenuOrbBtn = document.getElementById("btnMobileMenuOrb");
+  if (mobMenuOrbBtn) {
+    mobMenuOrbBtn.textContent = App.orbOpen ? "🏝️ 收起灵动岛" : "🏝️ 展开灵动岛";
   }
 }
 
@@ -11184,7 +11218,7 @@ function clampOrbPositionValues(x, y) {
   };
 }
 
-function applyOrbCustomPosition(pos = App.orbCustomPos, persist = false) {
+function applyOrbCustomPosition(pos = App.orbCustomPos, persist = false, opts = {}) {
   const backdrop = document.getElementById("statusOrbModal");
   const card = document.getElementById("statusOrbCard");
   const resetBtn = document.getElementById("btnOrbResetPos");
@@ -11200,20 +11234,52 @@ function applyOrbCustomPosition(pos = App.orbCustomPos, persist = false) {
     }
     return;
   }
+  const preserveAnchor = Boolean(opts && opts.preserveAnchor);
   backdrop.classList.add("is-dragged");
   const clamped = clampOrbPositionValues(Number(pos.x), Number(pos.y));
   card.style.left = `${clamped.x}px`;
   card.style.top = `${clamped.y}px`;
   if (resetBtn) resetBtn.classList.add("show");
-  App.orbCustomPos = clamped;
+  if (!preserveAnchor) {
+    App.orbCustomPos = clamped;
+  }
   if (persist) {
-    try { localStorage.setItem("colab_console_orb_pos", JSON.stringify(clamped)); } catch (_) {}
+    try { localStorage.setItem("colab_console_orb_pos", JSON.stringify(App.orbCustomPos || clamped)); } catch (_) {}
   }
 }
 
+function primeOrbCustomPositionBeforeMount() {
+  const backdrop = document.getElementById("statusOrbModal");
+  const card = document.getElementById("statusOrbCard");
+  const resetBtn = document.getElementById("btnOrbResetPos");
+  if (!backdrop || !card || !App.orbCustomPos) return;
+  const x = Number(App.orbCustomPos.x);
+  const y = Number(App.orbCustomPos.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  backdrop.classList.add("is-dragged");
+  card.style.left = `${Math.round(x)}px`;
+  card.style.top = `${Math.round(y)}px`;
+  if (resetBtn) resetBtn.classList.add("show");
+}
+
 function clampOrbIntoViewport() {
-  if (!App.orbCustomPos) return;
-  applyOrbCustomPosition(App.orbCustomPos, false);
+  const modal = document.getElementById("statusOrbModal");
+  if (!App.orbCustomPos || !modal || !modal.classList.contains("mounted")) return;
+  applyOrbCustomPosition(App.orbCustomPos, false, { preserveAnchor: true });
+}
+
+let _orbClampPending = false;
+function scheduleOrbViewportClamp() {
+  if (!App.orbCustomPos || _orbClampPending) return;
+  if (typeof requestAnimationFrame !== "function") {
+    clampOrbIntoViewport();
+    return;
+  }
+  _orbClampPending = true;
+  requestAnimationFrame(() => {
+    _orbClampPending = false;
+    if (!App.orbDragging) clampOrbIntoViewport();
+  });
 }
 
 function resetOrbCustomPosition(showFeedback = true) {
@@ -11222,8 +11288,8 @@ function resetOrbCustomPosition(showFeedback = true) {
 }
 
 function armOrbAutoExpand(forceReset = false) {
-  if (App.orbOpen || App.orbReopenSec <= 0 || !canShowStatusOrb()) {
-    if (App.orbOpen || App.orbReopenSec <= 0) App.orbDismissedAt = 0;
+  if (App.orbOpen || App.orbReopenSec <= 0 || !hasAutoOrbActivity()) {
+    if (App.orbOpen || App.orbReopenSec <= 0 || !hasAutoOrbActivity()) App.orbDismissedAt = 0;
     updateOrbReopenCountdownUi();
     return;
   }
@@ -11236,7 +11302,7 @@ function armOrbAutoExpand(forceReset = false) {
 function updateOrbReopenCountdownUi() {
   const cdEl = document.getElementById("islandReopenCountdown");
   if (!cdEl) return;
-  if (!App.orbOpen && App.orbReopenSec > 0 && App.orbDismissedAt > 0 && canShowStatusOrb()) {
+  if (!App.orbOpen && App.orbReopenSec > 0 && App.orbDismissedAt > 0 && hasAutoOrbActivity()) {
     const rem = Math.max(0, Math.ceil(App.orbReopenSec - (Date.now() - App.orbDismissedAt) / 1000));
     cdEl.classList.add("show");
     setTextIfChanged(cdEl, `${rem}s后展开`);
@@ -11247,7 +11313,7 @@ function updateOrbReopenCountdownUi() {
 
 function checkOrbAutoExpandTick() {
   const modal = document.getElementById("statusOrbModal");
-  if (!modal || !modal.classList.contains("mounted") || !canShowStatusOrb()) {
+  if (!modal || !modal.classList.contains("mounted") || !hasAutoOrbActivity()) {
     updateOrbReopenCountdownUi();
     return;
   }
@@ -11275,6 +11341,7 @@ function checkOrbAutoExpandTick() {
 }
 
 function initOrbDragHandlers() {
+  const modal = document.getElementById("statusOrbModal");
   const bar = document.getElementById("islandBar");
   const card = document.getElementById("statusOrbCard");
   const grip = document.getElementById("islandDragGrip");
@@ -11285,63 +11352,108 @@ function initOrbDragHandlers() {
   let startY = 0;
   let origLeft = 0;
   let origTop = 0;
+  let dragThreshold = 8;
   let hasMoved = false;
+  let captured = false;
+
+  const endDrag = ev => {
+    if (activePtrId === null) return;
+    if (ev && ev.type !== "blur" && ev.pointerId !== undefined && ev.pointerId !== activePtrId) return;
+    const ptrIdToRelease = activePtrId;
+    const wasCaptured = captured;
+    activePtrId = null;
+    captured = false;
+    if (wasCaptured) {
+      try { bar.releasePointerCapture(ptrIdToRelease); } catch (_) {}
+    }
+    card.classList.remove("is-dragging");
+    if (hasMoved) {
+      App.orbDragging = false;
+      App.orbSuppressClickUntil = Date.now() + 180;
+      if (App.orbCustomPos) applyOrbCustomPosition(App.orbCustomPos, true);
+    } else {
+      App.orbDragging = false;
+    }
+    hasMoved = false;
+  };
 
   bar.addEventListener("pointerdown", ev => {
     if (ev.button !== undefined && ev.button !== 0) return;
     if (ev.target.closest("button, select, a, input")) return;
+    if (activePtrId !== null) endDrag();
+    App.orbSuppressClickUntil = 0;
     const rect = card.getBoundingClientRect();
     activePtrId = ev.pointerId;
     startX = ev.clientX;
     startY = ev.clientY;
     origLeft = rect.left;
     origTop = rect.top;
+    dragThreshold = ev.pointerType === "touch" ? 10 : 8;
     hasMoved = false;
-    try { bar.setPointerCapture(ev.pointerId); } catch (_) {}
+    captured = false;
   });
 
-  bar.addEventListener("pointermove", ev => {
+  window.addEventListener("pointermove", ev => {
     if (activePtrId === null || ev.pointerId !== activePtrId) return;
+    if (ev.pointerType === "mouse" && ev.buttons === 0) {
+      endDrag(ev);
+      return;
+    }
     const dx = ev.clientX - startX;
     const dy = ev.clientY - startY;
-    if (!hasMoved && Math.hypot(dx, dy) < 5) return;
+    if (!hasMoved && Math.hypot(dx, dy) < dragThreshold) return;
     if (!hasMoved) {
       hasMoved = true;
       App.orbDragging = true;
       card.classList.add("is-dragging");
+      if (modal && !modal.classList.contains("is-dragged")) {
+        modal.classList.add("is-dragged");
+        const nextRect = card.getBoundingClientRect();
+        if (nextRect.width > 0 && (startX < origLeft || startX > origLeft + nextRect.width)) {
+          origLeft = startX - nextRect.width / 2;
+        }
+      }
+      try {
+        bar.setPointerCapture(ev.pointerId);
+        captured = true;
+      } catch (_) {}
     }
     applyOrbCustomPosition({ x: origLeft + dx, y: origTop + dy }, false);
   });
 
-  const endDrag = ev => {
-    if (activePtrId === null || (ev && ev.pointerId !== undefined && ev.pointerId !== activePtrId)) return;
-    try { bar.releasePointerCapture(activePtrId); } catch (_) {}
-    activePtrId = null;
-    card.classList.remove("is-dragging");
-    if (hasMoved) {
-      App.orbDragging = false;
-      App.orbSuppressClickUntil = Date.now() + 260;
-      if (App.orbCustomPos) applyOrbCustomPosition(App.orbCustomPos, true);
+  window.addEventListener("pointerup", endDrag);
+  window.addEventListener("pointercancel", endDrag);
+  bar.addEventListener("lostpointercapture", ev => {
+    if (activePtrId !== null && (ev.pointerId === undefined || ev.pointerId === activePtrId)) {
+      captured = false;
     }
-    hasMoved = false;
-  };
-  bar.addEventListener("pointerup", endDrag);
-  bar.addEventListener("pointercancel", endDrag);
+  });
+  window.addEventListener("blur", endDrag);
 
   if (grip) {
     grip.addEventListener("dblclick", ev => {
       ev.stopPropagation();
+      ev.preventDefault();
       resetOrbCustomPosition(true);
     });
   }
   window.addEventListener("resize", () => {
-    if (App.orbCustomPos) clampOrbIntoViewport();
+    if (App.orbCustomPos) scheduleOrbViewportClamp();
   });
+  if (typeof ResizeObserver === "function") {
+    const orbRo = new ResizeObserver(() => {
+      if (App.orbCustomPos && !App.orbDragging && modal && modal.classList.contains("mounted")) {
+        scheduleOrbViewportClamp();
+      }
+    });
+    orbRo.observe(card);
+  }
 }
 
 function openStatusOrb() {
   const modal = document.getElementById("statusOrbModal");
   if (!modal) return;
+  if (App.orbCustomPos) primeOrbCustomPositionBeforeMount();
   modal.classList.add("mounted", "open");
   document.body.classList.add("island-mounted");
   App.orbOpen = true;
@@ -11351,9 +11463,11 @@ function openStatusOrb() {
     App.orbSeenOnlineKey = `${App.session}:${App.round}`;
   }
   updateStatusOrbContent();
+  syncOrbTriggerButtons();
   updateOrbReopenCountdownUi();
   if (App.orbCustomPos) {
-    requestAnimationFrame(() => clampOrbIntoViewport());
+    clampOrbIntoViewport();
+    scheduleOrbViewportClamp();
   }
   renderOrbKaDrawer(true);
   loadOrbKeepaliveLogs();
@@ -11364,6 +11478,14 @@ function closeStatusOrb(markCooldown = true) {
   if (!modal) return;
   const expandBody = document.getElementById("islandExpandBody");
   const focusInsideExpand = Boolean(expandBody && expandBody.contains(document.activeElement));
+  if (!hasAutoOrbActivity()) {
+    App.orbPinned = false;
+    resetStatusOrbSessionState();
+    if (focusInsideExpand) {
+      document.getElementById("btnTopStatusOrb")?.focus();
+    }
+    return;
+  }
   modal.classList.remove("open");
   App.orbOpen = false;
   App.orbKaOpen = false;
@@ -11374,9 +11496,10 @@ function closeStatusOrb(markCooldown = true) {
     }
   }
   updateStatusOrbContent();
+  syncOrbTriggerButtons();
   updateOrbReopenCountdownUi();
   if (App.orbCustomPos) {
-    requestAnimationFrame(() => clampOrbIntoViewport());
+    scheduleOrbViewportClamp();
   }
   if (focusInsideExpand) {
     document.getElementById("btnOrbToggle")?.focus();
@@ -11388,6 +11511,7 @@ function resetStatusOrbSessionState() {
   if (modal) modal.classList.remove("mounted", "open");
   document.body.classList.remove("island-mounted");
   App.orbOpen = false;
+  App.orbPinned = false;
   App.orbSeenOnlineKey = "";
   App.orbDismissedAt = 0;
   App.orbLastHealthyPair = { modelOk: true, kaOk: true };
@@ -11399,6 +11523,7 @@ function resetStatusOrbSessionState() {
   App.orbKaEtag = "";
   App.orbKaRenderSig = "";
   App.orbKaMeta = { total: 0, totalMatched: 0, files: [] };
+  syncOrbTriggerButtons();
   updateOrbReopenCountdownUi();
 }
 
@@ -11412,6 +11537,7 @@ function syncStatusOrbLifecycle() {
     if (btnOrb) btnOrb.style.display = "none";
     App.orbOpen = false;
     App.orbKaOpen = false;
+    syncOrbTriggerButtons();
     updateOrbReopenCountdownUi();
     return;
   }
@@ -11428,14 +11554,7 @@ function syncStatusOrbLifecycle() {
       });
     moreWrapOrb.style.display = anyMoreNow ? "inline-flex" : "none";
   }
-  const topOrbBtn = document.getElementById("btnTopStatusOrb");
-  if (topOrbBtn) {
-    topOrbBtn.classList.toggle("is-active", Boolean(App.orbOpen || canShow));
-    const topOrbLabel = topOrbBtn.querySelector("span");
-    const orbTxt = App.orbOpen ? "收起灵动岛" : (hasAutoOrbActivity() ? "灵动岛 ●" : "灵动岛");
-    if (topOrbLabel) setTextIfChanged(topOrbLabel, orbTxt);
-    else setTextIfChanged(topOrbBtn, orbTxt);
-  }
+  syncOrbTriggerButtons();
 
   if (!canShow) {
     resetStatusOrbSessionState();
@@ -11444,15 +11563,16 @@ function syncStatusOrbLifecycle() {
 
   // 有受控机（部署中、独立保活或在线）即挂载灵动胶囊，并还原自定义拖拽位置
   const wasMounted = Boolean(modal && modal.classList.contains("mounted"));
+  if (!wasMounted && App.orbCustomPos) primeOrbCustomPositionBeforeMount();
   if (modal) modal.classList.add("mounted");
   document.body.classList.add("island-mounted");
   updateStatusOrbContent();
   if (!wasMounted && App.orbCustomPos) {
-    requestAnimationFrame(() => applyOrbCustomPosition(App.orbCustomPos, false));
+    scheduleOrbViewportClamp();
   }
 
-  // 只要处于收起态且配置了自动展开间隔，立刻武装倒计时（首次挂载、独立保活、部署中均生效）
-  if (!App.orbOpen && App.orbReopenSec > 0 && !App.orbDismissedAt) {
+  // 只要有活跃活动且处于收起态并配置了自动展开间隔，立刻武装倒计时（首次挂载、独立保活、部署中均生效）
+  if (hasAutoOrbActivity() && !App.orbOpen && App.orbReopenSec > 0 && !App.orbDismissedAt) {
     App.orbDismissedAt = Date.now();
   }
 
@@ -11553,9 +11673,21 @@ function getLiveUsedSeconds() {
     return Math.max(standaloneSlotMax, keepaliveLive);
   }
 
-  // 2) 正式调度运行态或停机冻结态：仅统计 state==="online" 槽位与已上线计费时长，严禁部署期或暂停态误走表
+  // 2a) 独立单槽运行模式（无旧单机 pid）：严格仅统计在线槽位，绝不混入旧单机 runtime.meta 的历史 usedSeconds
+  if (App.cluster?.mode === "independent_slots" && App.running && !Number(App.legacyPid || 0)) {
+    if (!canTick || App.paused) return 0;
+    return slots.reduce((mx, s) => {
+      if (!s || s.paused || s.state !== "online") return mx;
+      const since = Number(s.online_since || 0);
+      if (since <= 0) return mx;
+      const dur = Math.max(0, refSec - since);
+      return dur > mx ? dur : mx;
+    }, 0);
+  }
+
+  // 2b) 传统正式调度运行态或停机冻结态：仅统计 state==="online" 槽位与已上线计费时长，严禁部署期或暂停态误走表
   const onlineSlots = (!App.paused)
-    ? slots.filter(s => s && s.state === "online" && Number(s.online_since || 0) > 0)
+    ? slots.filter(s => s && !s.paused && s.state === "online" && Number(s.online_since || 0) > 0)
     : [];
   const slotMaxOnline = onlineSlots.reduce((mx, s) => {
     const dur = Math.max(0, refSec - Number(s.online_since || 0));
@@ -11574,6 +11706,75 @@ function getLiveUsedSeconds() {
   );
   const live = activelyCounting ? (base + syncDelta) : base;
   return Math.max(live, slotMaxOnline);
+}
+
+function getLiveDeployingSeconds() {
+  if (!App.online || App.stopping || !App.running) return 0;
+  const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const depMax = slots.reduce((mx, s) => {
+    if (!s || s.state !== "deploying") return mx;
+    const since = Number(s.acquired_at || s.keepalive?.vm_boot_at || s.keepalive?.started_at || 0);
+    if (since <= 0) return mx;
+    const dur = Math.max(0, nowSec - since);
+    return dur > mx ? dur : mx;
+  }, 0);
+  if (depMax > 0) return depMax;
+  if (isDeployingWithMachineForOrb()) {
+    const kaSince = Number(App.keepalive?.vm_boot_at || App.keepalive?.started_at || 0);
+    if (kaSince > 0) return Math.max(0, nowSec - kaSince);
+    if (App.acquiredAtMs > 0) return Math.max(0, Math.floor((Date.now() - App.acquiredAtMs) / 1000));
+  }
+  return 0;
+}
+
+function getLiveAcquiringSeconds() {
+  if (!App.online || App.stopping || !App.running || App.paused) return 0;
+  const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const acqMax = slots.reduce((mx, s) => {
+    if (!s || s.paused || s.state !== "acquiring") return mx;
+    const since = Number(s.acquire_started_at || 0);
+    if (since <= 0) return mx;
+    const dur = Math.max(0, nowSec - since);
+    return dur > mx ? dur : mx;
+  }, 0);
+  if (acqMax > 0) return acqMax;
+  const metaAcq = Number(App.runtimeMeta?.acquire_started_at || 0);
+  if (App.acquiring && metaAcq > 0) return Math.max(0, nowSec - metaAcq);
+  return 0;
+}
+
+function resolvePrimaryClockDisplay() {
+  const liveUsed = getLiveUsedSeconds();
+  if (liveUsed > 0) {
+    return {
+      liveUsed,
+      pillText: `在线 ${formatDuration(liveUsed)}`,
+      orbClock: formatIslandClock(liveUsed),
+    };
+  }
+  const depSec = getLiveDeployingSeconds();
+  if (depSec > 0 || isDeployingWithMachineForOrb()) {
+    return {
+      liveUsed: 0,
+      pillText: `已抢到 · 载入 ${formatDuration(depSec)}`,
+      orbClock: formatIslandClock(depSec),
+    };
+  }
+  const acqSec = getLiveAcquiringSeconds();
+  if (acqSec > 0 && (App.acquiring || Number(App.cluster?.acquiring_count || 0) > 0)) {
+    return {
+      liveUsed: 0,
+      pillText: `排队 ${formatDuration(acqSec)}`,
+      orbClock: formatIslandClock(acqSec),
+    };
+  }
+  return {
+    liveUsed: 0,
+    pillText: `在线 ${formatDuration(0)}`,
+    orbClock: formatIslandClock(0),
+  };
 }
 
 function formatDuration(sec) {
@@ -11860,8 +12061,8 @@ function updateSaveBadgeUi() {
     title = "点击立即保存当前草稿修改";
   } else if (App.lastSavedAt) {
     cls += " is-saved";
-    txt = `✓ 已保存 ${App.lastSavedAt}`;
-    title = `最近自动保存于 ${App.lastSavedAt}`;
+    txt = `✓ 配置已保存 ${App.lastSavedAt}`;
+    title = `配置最近自动保存于 ${App.lastSavedAt}`;
   } else {
     cls += " is-saved";
   }
@@ -12415,7 +12616,7 @@ function computeFleetReadiness() {
       counts.running += 1;
       const ls = r.live || {};
       const isOnline = ls.state === "online" || isStandaloneOccupiedSlot(ls);
-      r.runKind = isOnline ? "online" : "acquiring";
+      r.runKind = isOnline ? "online" : (ls.state === "deploying" ? "deploying" : "acquiring");
       if (isOnline) counts.online += 1;
       else counts.acquiring += 1;
     } else if (r.status === "ready") counts.ready += 1;
@@ -12539,10 +12740,15 @@ function computeCommandState(fr, env) {
   if (anyRunning) {
     const paused = Boolean(e.paused);
     const legacyPid = Number(e.legacyPid || 0);
+    const deployingN = rows.filter(r => r.runKind === "deploying").length;
+    const pureAcqN = Math.max(0, Number(c.acquiring || 0) - deployingN);
+    const runParts = [`${c.online || 0} 台在线服务`];
+    if (deployingN > 0) runParts.push(`${deployingN} 台部署中`);
+    if (pureAcqN > 0 || deployingN === 0) runParts.push(`${pureAcqN} 台抢卡中`);
     Object.assign(res, {
       mode: "running", pillCls: paused ? "pill warn" : "pill ok", pillText: paused ? "调度已暂停" : "集群运行中", pulse: !paused,
       stateCls: paused ? "state-warn" : "",
-      headline: `${c.online || 0} 台在线服务 · ${c.acquiring || 0} 台抢卡中${tail(c.pending, "待处理")}`,
+      headline: `${runParts.join(" · ")}${tail(c.pending, "待处理")}`,
       sub: paused
         ? "调度推进已暂停（独立保活仍在运行），可随时恢复调度或停止释放。"
         : `统一网关 ${String(e.gatewayBase || "").replace(/\/$/, "")}/v1 按请求里的 model 字段自动分发到在线机器。`,
@@ -15234,7 +15440,8 @@ function computeAccountTags(fr) {
     let status;
     let tone;
     if (runRow) {
-      status = `${runRow.runKind === "online" ? "运行中" : "抢卡中"}${cu ? ` · ${cu}` : ""}`;
+      const runLbl = runRow.runKind === "online" ? "运行中" : (runRow.runKind === "deploying" ? "部署中" : "抢卡中");
+      status = `${runLbl}${cu ? ` · ${cu}` : ""}`;
       tone = "ok";
     } else if (a.cloud_occupied || (Number(a.assignments) || 0) > 0) {
       status = "云端管理中";
@@ -15623,7 +15830,7 @@ function renderCockpit() {
   }
   if (durEl) {
     durEl.style.display = showRunMeta ? "inline-flex" : "none";
-    setTextIfChanged(durEl, `在线 ${formatDuration(getLiveUsedSeconds())}`);
+    setTextIfChanged(durEl, resolvePrimaryClockDisplay().pillText);
   }
   if (roundCuEl) {
     const showRoundCu = Boolean(showRunMeta && ru && ru.available && ru.consumed_cu !== null && ru.consumed_cu !== undefined);
@@ -16241,11 +16448,12 @@ function getDeployingStepDesc() {
 }
 
 function updateRealtimeClocks() {
-  const liveUsed = getLiveUsedSeconds();
+  const disp = resolvePrimaryClockDisplay();
+  const liveUsed = disp.liveUsed;
   const durEl = document.getElementById("onlineDurationPill");
-  if (durEl) setTextIfChanged(durEl, `在线 ${formatDuration(liveUsed)}`);
+  if (durEl) setTextIfChanged(durEl, disp.pillText);
 
-  const clockStr = formatIslandClock(liveUsed);
+  const clockStr = disp.orbClock;
   const compactClock = document.getElementById("islandCompactClock");
   if (compactClock) setTextIfChanged(compactClock, clockStr);
   const uptimeEl = document.getElementById("orbUptimeText");
@@ -17025,8 +17233,20 @@ async function syncStatus() {
     const cbOpen = Boolean(App.acquireAlert?.circuit_open);
     const hasManagedNow = Boolean((App.managedMachineNames && App.managedMachineNames.length > 0) || (App.hasMachine && !App.hasOrphan));
     const acquiredNow = Boolean(hasManagedNow || (App.running && App.pos >= 2 && App.pos <= 5));
+    const slotsNow = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
+    const activeAcquiredSlot = slotsNow.find(s => s && s.state === "deploying" && (s.session || s.gpu))
+      || slotsNow.find(s => s && s.state === "online" && (s.session || s.gpu));
+    const rawSess = String(App.session || "").trim();
+    const isPlaceholderSess = !rawSess || rawSess === "无活跃实例" || rawSess === "会话状态未知";
+    const displaySess = !isPlaceholderSess
+      ? rawSess
+      : (activeAcquiredSlot?.session || (activeAcquiredSlot?.gpu ? gpuShort(activeAcquiredSlot.gpu) : "") || "GPU 实例");
+    const slotAcqEpoch = Number(activeAcquiredSlot?.acquired_at || 0);
     const nowTimeStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    if (acquiredNow && !App.acquiredAtMs) App.acquiredAtMs = Date.now();
+    const acquiredTimeStr = slotAcqEpoch > 0
+      ? new Date(slotAcqEpoch * 1000).toLocaleTimeString("zh-CN", { hour12: false })
+      : nowTimeStr;
+    if (acquiredNow && !App.acquiredAtMs) App.acquiredAtMs = slotAcqEpoch > 0 ? slotAcqEpoch * 1000 : Date.now();
     if (!acquiredNow) App.acquiredAtMs = 0;
 
     if (!App.prevNotify.init) {
@@ -17035,10 +17255,10 @@ async function syncStatus() {
       if (App.running && acquiredNow && !pubOk && App.pos >= 2 && App.pos <= 4) {
         triggerMilestone({
           kind: "ok",
-          key: `acquired:${App.session}:${App.round}`,
-          title: `已抢到显卡 ${App.session} · 正在自动部署模型`,
+          key: `acquired:${displaySess}:${App.round}`,
+          title: `已抢到显卡：${displaySess}（${acquiredTimeStr}）· 正在自动部署模型`,
           detail: `${App.deploySubstage || "正在载入模型与守护"}（请勿误点停止，点右侧可放大实时日志观测进展）`,
-          titlePrefix: `【部署中 ${App.session}】`,
+          titlePrefix: `【部署中 ${displaySess}】`,
           showLog: true,
           showChat: false,
           playSound: false,
@@ -17065,16 +17285,16 @@ async function syncStatus() {
           playSound: true,
         });
       } else if (acquiredNow && !App.prevNotify.acquired) {
-        const msg = `实例 ${App.session} 已分配（${nowTimeStr}），正在自动载入模型，请勿误点停止。`;
+        const msg = `实例 ${displaySess} 已分配（${acquiredTimeStr}），正在自动载入模型，请勿误点停止。`;
         maybeBrowserNotify("🎉 已抢到显卡", msg);
-        showToast(`🎉 已抢到显卡 ${App.session}！正在自动载入模型`);
-        pushLocalEvent(`已抢到显卡 ${App.session}，已触发强提醒并转入自动部署`, "ACQUIRE");
+        showToast(`🎉 已抢到显卡 ${displaySess}！正在自动载入模型`);
+        pushLocalEvent(`已抢到显卡 ${displaySess}，已触发强提醒并转入自动部署`, "ACQUIRE");
         triggerMilestone({
           kind: "ok",
-          key: `acquired:${App.session}:${App.round}:${nowTimeStr}`,
-          title: `已抢到显卡：${App.session}（${nowTimeStr}）`,
+          key: `acquired:${displaySess}:${App.round}:${acquiredTimeStr}`,
+          title: `已抢到显卡：${displaySess}（${acquiredTimeStr}）`,
           detail: "正在自动载入模型并拉起守护进程（按模型体积约需 2~10 分钟上线），请勿误点停止释放！",
-          titlePrefix: `【🎉已抢到 ${App.session}】`,
+          titlePrefix: `【🎉已抢到 ${displaySess}】`,
           tone: "acquired",
           showLog: true,
           showChat: false,
@@ -17083,12 +17303,12 @@ async function syncStatus() {
       } else if (pubOk && !App.prevNotify.publicOk) {
         const msg = `${App.endpoint.base_url}/v1 已就绪（${nowTimeStr}），可立即开始对话。`;
         maybeBrowserNotify("✅ 模型已上线", msg);
-        showToast(`✅ 模型已上线可对话（${App.session}）`);
+        showToast(`✅ 模型已上线可对话（${displaySess}）`);
         pushLocalEvent(`模型已上线：${App.endpoint.base_url}/v1`, "HEALTHY");
         triggerMilestone({
           kind: "ok",
-          key: `online:${App.session}:${App.round}`,
-          title: `模型已上线可对话：${App.session}（${nowTimeStr}）`,
+          key: `online:${displaySess}:${App.round}`,
+          title: `模型已上线可对话：${displaySess}（${nowTimeStr}）`,
           detail: `入口地址 ${App.endpoint.base_url}/v1 已返回 200 OK，可立即实测对话或接入 AI 客户端。`,
           titlePrefix: "【✅已上线】",
           tone: "online",
@@ -19599,7 +19819,15 @@ document.addEventListener("DOMContentLoaded", () => {
     if (App.orbOpen) {
       closeStatusOrb(true);
     } else {
-      App.orbPinned = true;
+      if (!App.online) {
+        showToast("后端暂未连接，请稍后再试");
+        return;
+      }
+      if (App.stopping) {
+        showToast("正在停止实例，请稍候");
+        return;
+      }
+      if (!hasAutoOrbActivity()) App.orbPinned = true;
       openStatusOrb();
     }
   };
@@ -19609,7 +19837,15 @@ document.addEventListener("DOMContentLoaded", () => {
       closeStatusOrb(true);
       syncStatusOrbLifecycle();
     } else {
-      App.orbPinned = true;
+      if (!App.online) {
+        showToast("后端暂未连接，请稍后再试");
+        return;
+      }
+      if (App.stopping) {
+        showToast("正在停止实例，请稍候");
+        return;
+      }
+      if (!hasAutoOrbActivity()) App.orbPinned = true;
       openStatusOrb();
       syncStatusOrbLifecycle();
     }
@@ -19625,8 +19861,11 @@ document.addEventListener("DOMContentLoaded", () => {
     openLogsWithFilter(def.source, def.level, { expand: true, scroll: true });
   };
   document.getElementById("islandBar").addEventListener("click", ev => {
-    if (Date.now() < App.orbSuppressClickUntil) return;
-    if (ev.target.closest("button, .island-bar-right")) return;
+    if (Date.now() < App.orbSuppressClickUntil) {
+      App.orbSuppressClickUntil = 0;
+      return;
+    }
+    if (ev.target.closest("button, .island-bar-right, #islandDragGrip")) return;
     toggleIslandOpen();
   });
   document.getElementById("btnOrbToggle").onclick = ev => { ev.stopPropagation(); toggleIslandOpen(); };
