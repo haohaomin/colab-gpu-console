@@ -1,6 +1,6 @@
-# 系统架构与运行机制（v6.2）
+# 系统架构与运行机制（v6.6）
 
-本文档说明 `colab-gpu-console` 的分层架构、统一模型路由网关、多机异构编排、原生 Google Drive API v3 缓存机制、双保险保活以及安全边界设计。
+本文档说明 `colab-gpu-console` 的分层架构、统一模型路由网关、多机异构编排、原生 Google Drive API v3 缓存机制、两级阶段耗时持久化统计、双保险保活以及安全边界设计。
 
 ## 1. 整体分层
 
@@ -25,7 +25,10 @@
 5. **双保险真保活与守护早停层（`keepalive.sh` + `supervise.py`）**
    - `keepalive.sh` 默认采用 `dual` 模式：定期通过 `colab exec` 刷新内核与代理活跃状态，并按周期以短命子进程执行轻量 Torch CUDA 微计算（退出即释放，不留常驻显存），同时采集剩余显存与远端 `/health` 状态，并支持秒级中断与硬超时保护。
    - `supervise.py` 守护推理引擎与 `frpc`，在进程意外退出时立即脱敏打印退出码与最后 3 行日志摘要，并累计写入 `/content/logs/serve.restarts`。
-   - `deploy-unified.sh` 轮询期间若检测到推理进程持续崩溃重启达到阈值（默认 6 次），自动拉回远端 `serve.log` / `frpc.log` / `deploy-unified.log`（全量脱敏）并提前止损退出，防止长时间空耗算力点。
+   - `deploy-unified.sh` 轮询期间若检测到推理进程持续崩溃重启达到阈值（默认 6 次）或本地 `/health` 持续返回 `401/404`，自动拉回远端 `serve.log` / `frpc.log` / `deploy-unified.log`（全量脱敏）并提前止损退出，防止长时间空耗算力点。
+6. **两级阶段耗时追踪与 SQLite 历史持久化层（`app/timing_history.py` + `STAGE_MARK`）**
+   - `slot_worker.py` 与 `slot_orchestrator.py` 在状态跃迁点记录顶层 3 阶段（`acquire` 排队抢卡、`deploy` 载入部署、`online` 在线服务）起止时间戳与手动暂停扣除秒数；`deploy-unified.sh` 与 `deploy-unified-remote.sh` 在 5 个部署子阶段（`upload_config` / `env_deps` / `model_fetch` / `engine_setup` / `service_ready`）输出轻量 `STAGE_MARK` 埋点并通过 `deploy-stages.log` 无漏行同步到本地，由后端按文件指纹缓存双源融合解析（跨轮防串读，兼容无埋点旧日志与旧状态文件）。
+   - 历史记录以纯 Python 标准库 `sqlite3` 落盘于 `${COLAB_PRIVATE_DIR}/acquire-history.db`（`WAL` 模式、`busy_timeout=5000`、`0600` 权限，单轮单行 `UPSERT`），跨进程锁冲突或 I/O 异常降级跳过绝不阻塞主流程；启动与低频巡检自动封口失去活跃进程的僵尸记录，并按 `console_config.json` 中的 `historyRetention`（默认保留 30 天、上限 1000 条）执行节流清理与 `incremental_vacuum` 碎片回收（强制保护运行中活跃记录，支持 `dry_run` 手动预演）。
 
 ## 2. 三种访问模式对比
 
@@ -39,7 +42,7 @@
 
 - **数据隔离**：全部日志、状态、凭据集中在 `private/` 目录并被 `.gitignore` 严格忽略；OAuth 钥匙串保存在独立 Docker 命名卷中。
 - **鉴权与防跨站**：写接口强制校验 `Content-Type: application/json` 与同源 `Origin` / `Referer`；暴露到非回环网络时开启 `COLAB_CONSOLE_AUTH_TOKEN`，且同端口 `/v1/*` 代理在已启控制台令牌但未配 `API_TOKEN` 时自动 Fail-Closed 拒绝匿名访问。
-- **防 SSRF 与脱敏**：Webhook 目标地址禁止回环、私有网段与云元数据地址且禁用 3xx 重定向跟随；所有本地与远端日志输出均经过 `Bearer`、JSON 字段与 KV 敏感词统一脱敏。
+- **防 SSRF 与脱敏**：Webhook 目标地址禁止回环、私有网段与云元数据地址且禁用 3xx 重定向跟随；所有本地/远端日志输出与 `/api/history/*` 入库及 JSON 导出均经过 `Bearer`、`hf_`、`sk-`、`gh*_`、`ya29.` 及 KV 敏感词统一脱敏，历史查询全程使用参数化 SQL 与白名单边界校验。
 
 ## 4. 遗留脚本说明
 

@@ -50,6 +50,7 @@ bash scripts/check.sh
 | `0600` 原子 JSON 落盘 | `app/account_pool.py::_write_json_0600` |
 | 账号 ID 严格校验与跨账号键隔离 | `app/account_pool.py::parse_account_id`、`account_scoped_key` |
 | 密钥脱敏与 Webhook 防 SSRF | `app/server.py::redact_secrets`、`validate_webhook_url` |
+| SQLite WAL 历史存储与 TTL 清理 | `app/timing_history.py::upsert_run`、`prune_history` |
 | 后端隔离单测夹具（不碰正式 `private/`） | `tests/test_cu_guard_and_ui.py::CuGuardAndStandaloneSlotTest.setUp` |
 | 前端原生 JS 逻辑真执行单测（Node `vm`） | `tests/test_cu_guard_and_ui.py::test_frontend_standalone_slot_capsule_auto_expand_and_drag_clamp` |
 | 契约机器守卫与反例自检 | `tests/test_dev_contracts.py` |

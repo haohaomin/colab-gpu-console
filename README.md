@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-Compose_Ready-0db7ed?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
 
-**面向 Google Colab GPU 算力实例的多账号并发调度、按机器独立自检、大语言/生图/生视频多模态异构部署、统一 OpenAI 路由网关、按账号 CU 算力止损保护、双保险保活与全链路可观测网页控制台（v6.4）**
+**面向 Google Colab GPU 算力实例的多账号并发调度、按机器独立自检、大语言/生图/生视频多模态异构部署、统一 OpenAI 路由网关、按账号 CU 算力止损保护、两级阶段耗时持久化统计、双保险保活与全链路可观测网页控制台（v6.6）**
 
 如果这个控制台帮你省下了守着抢卡和防回收的时间，欢迎点一颗 ⭐ **Star** 支持开源！
 
@@ -31,7 +31,8 @@
 - **原生 Google Drive API v3 缓存加速（零 `rclone` 入 Colab）**：本地容器仅提取短效 `access_token` 与文件清单，远端 Colab 容器纯 `curl` 直连 Drive API v3 拉取与后台异步回传模型缓存，不在 Colab 内安装或运行 `rclone`。
 - **双保险保活、已有实例纳管与热重启零释放**：支持内核 `colab exec` + 短命 CUDA 微计算双保险保活；自动识别云端已有或未纳管 `[?]` 孤儿实例，支持逐台接管保活、复用部署或止损释放；控制台热重启可无感接管运行中实例，并实时统计本轮算力消耗。
 - **按账号算力（CU）自动止损与定时启停**：支持设置「本轮最大消耗 CU 上限」与「账号最低剩余 CU 保底」，提供按账号隔离的前置开抢拦截、后台每 15 秒监测与二次强制实时复查余额防误杀机制，命中即精准停止并释放触发账号对应显卡（不误杀其他余额充裕账号）并推送 Webhook。
-- **底部可拖动灵动岛 + 安全纵深防御**：不遮挡背景页的悬浮状态岛（支持自由拖动、位置记忆、定时自动展开、快捷复制入口与实时保活心跳）；内置白名单路由、写接口同源校验、控制台令牌（`COLAB_CONSOLE_AUTH_TOKEN`）、同端口 `/v1` Fail-Closed 鉴权、Webhook 防内网 SSRF、前后端统一日志脱敏与非 root 容器运行。
+- **两级阶段耗时追踪、SQLite 历史持久化与可配置 TTL 清理（v6.6）**：机器卡片 3 步进度条定格前序阶段耗时并支持展开 5 个部署子阶段（配置上传 / 环境依赖 / 权重拉取 / 引擎准备 / 显存探活）甘特明细，自动扣除手动暂停时长；零新增依赖基于 Python 标准库 SQLite `WAL`（`private/acquire-history.db`、`0600` 权限）跨重启持久化每轮记录，提供独立「抢占耗时历史」弹窗（按机型均值与上线率对比、筛选分页、脱敏 JSON 导出）、可配置保留天数/条数上限（默认 30 天 / 1000 条）与 `dry_run` 清理预演（强制保护运行中活跃记录）。
+- **手机端 Apple HIG（iOS）原生适配与底部可拖动灵动岛（v6.5）**：移动端（`<= 768px`）提供 4-Tab 互斥分舱（算力 / 日志 / 网关 / 账号）、悬浮毛玻璃底栏与浅/深双主题高对比适配；桌面端不遮挡背景页的悬浮状态岛支持自由拖动、位置记忆、定时自动展开、快捷复制入口与实时保活心跳；内置白名单路由、写接口同源校验、控制台令牌（`COLAB_CONSOLE_AUTH_TOKEN`）、同端口 `/v1` Fail-Closed 鉴权、Webhook 防内网 SSRF、前后端统一日志脱敏与非 root 容器运行。
 - **在线版本检测与安全远程热更新**：后台定时检查 GitHub Releases 新版本，在顶栏与顶部横幅主动提醒；支持网页一键（或开启空闲自动）拉取官方归档、执行路径安全校验与语法预检、自动备份旧版并完成**不释放运行中 GPU 的原地热重启**，失败自动回滚。
 
 ---
@@ -280,20 +281,21 @@ bash scripts/check.sh --fast
 ```text
 colab-gpu-console/
 ├── app/
-│   ├── server.py               纯标准库 HTTP 服务、按机器前置门禁、网页向导 API、同端口 /v1 代理与安全防护
+│   ├── server.py               纯标准库 HTTP 服务、按机器前置门禁、网页向导 API、历史接口与同端口 /v1 代理
 │   ├── account_pool.py         多账号隔离沙箱、原子凭据管理与 1 账号 1 机准入状态存储
+│   ├── timing_history.py       纯标准库 SQLite WAL 阶段耗时持久化、双源部署子阶段解析与 TTL 自动清理引擎
 │   ├── gateway.py              单端口统一 OpenAI 模型路由网关（按 model 路由与同名轮询负载均衡）
 │   ├── updater.py              在线版本检测（GitHub Releases）、归档安全校验与原地热更新回滚引擎
 │   └── model_catalog.py        6 机型显存匹配、Drive 异步索引扫描与 Hugging Face 公开检索
 ├── web/
-│   └── index.html              单页控制台前端（集群指挥条、共享资源区、按机器就绪检查、多机编排与灵动岛）
+│   └── index.html              单页控制台前端（集群指挥条、机器卡两级耗时、耗时历史弹窗、iOS 移动端与灵动岛）
 ├── scripts/
 │   ├── check.sh                一键全量校验脚本（语法、契约守卫与全量单元测试，对齐 CI）
 │   ├── dev-local.sh            本地完全隔离调试脚本（独立端口与 ./private-dev 沙箱）
 │   └── ninfer/                 抢卡、统一部署、原生 Drive API 缓存、多槽调度、上下文兼容代理与保活脚本
 ├── docs/
 │   ├── images/                 脱敏展示截图（桌面深浅色、配置抽屉、CU 止损设置、热更新弹窗与移动端）
-│   ├── architecture.md         v6.2 系统架构、统一路由、缓存与保活机制深度说明
+│   ├── architecture.md         v6.6 系统架构、统一路由、缓存、保活与阶段耗时持久化机制深度说明
 │   └── nginx-proxy.conf.example 通用 Nginx 反代模板（含同域名 /v1 直连与 VPS+FRP 双方案）
 ├── tests/                      主服务端、网关、前端状态机与安全回归测试
 ├── Dockerfile                  非 root + tini + 校验版 rclone 镜像构建定义

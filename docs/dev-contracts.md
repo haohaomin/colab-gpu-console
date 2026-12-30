@@ -21,7 +21,7 @@
 ## 2. 架构与依赖边界契约
 
 ### 2.1 零框架与最小依赖
-- **纯标准库优先**：`app/gateway.py`、`app/model_catalog.py`、`app/updater.py` 以及除 `colab_api_assign.py` 外的全部 `scripts/ninfer/*.py` 必须 100% 仅使用 Python 3.12 标准库与仓内模块；仅 `app/server.py`、`app/account_pool.py` 与 `scripts/ninfer/colab_api_assign.py` 允许按需导入 `requirements.txt` 批准的 3 包生态（`colab_cli` / `keyring` / `google_auth_oauthlib`），由 `tests/test_dev_contracts.py` AST 守卫强制拦截。
+- **纯标准库优先**：`app/gateway.py`、`app/model_catalog.py`、`app/timing_history.py`、`app/updater.py` 以及除 `colab_api_assign.py` 外的全部 `scripts/ninfer/*.py` 必须 100% 仅使用 Python 3.12 标准库与仓内模块；仅 `app/server.py`、`app/account_pool.py` 与 `scripts/ninfer/colab_api_assign.py` 允许按需导入 `requirements.txt` 批准的 3 包生态（`colab_cli` / `keyring` / `google_auth_oauthlib`），由 `tests/test_dev_contracts.py` AST 守卫强制拦截。
 - **固定 `requirements.txt`**：当前仅包含 `google-colab-cli==0.8.1`、`keyring==25.7.0`、`keyrings.alt==5.0.1`。未经明确确认不得新增第三方包；若确需变更 `requirements.txt`，必须同时评估对 `app/updater.py` 依赖变更拦截逻辑与 Docker 镜像构建的影响。
 - **前端零构建链**：`web/index.html` 是单一原生 HTML/CSS/JS 文件，严禁引入需要 `npm build` / bundler 的框架或外部运行时 CDN 脚本。
 - **宿主机隔离环境兼容**：调用 `colab` CLI 的辅助脚本（如 `colab_api_assign.py`、`account_pool.py`）需兼容 `uv` / `pipx` 等隔离虚拟环境（按 `colab` 首行 shebang 识别对应 Python 解释器），报错时输出清晰单行原因而非截断原始 Traceback。
@@ -126,6 +126,11 @@
 ### 5.6 Google Drive `rclone.conf` 防并发抢写
 - `rclone` 每次执行可能自动刷新 OAuth `access_token` 并覆写 `rclone.conf`。`app/model_catalog.py` 中对同一份 `rclone.conf` 的 `rclone lsjson` 与 `rclone about` **必须严格串行执行**，严禁并发运行引发文件损坏或偶发扫描告警；对非鉴权失效的瞬时网络抖动允许短退避重试 1 次。
 
+### 5.7 两级阶段耗时追踪、SQLite 持久化与 TTL 防膨胀契约（`app/timing_history.py`）
+- **隔离落盘与并发零阻塞**：历史库固定位于 `${COLAB_PRIVATE_DIR}/acquire-history.db`（`WAL`、`busy_timeout=5000`、`0600` 权限），每轮全程单行 `UPSERT`；发生锁超时或 I/O 异常时仅记脱敏告警并降级跳过，严禁阻塞或中断抢卡、部署、保活或 `/api/status` 轮询主链路。
+- **跨轮日志防串读与终态保真**：未进入部署阶段（`deploy_started_at <= 0`）或新轮部署尚未写出 `>= threshold` 新行时绝不读取同槽位上一轮旧日志，时间戳优先解析 `STAGE_MARK` Unix epoch 避免跨时区偏差；在线回收必须先保留 `online_since` 完成历史封口再清零，失去活进程的僵尸活跃记录由启动与低频巡检自动封口为 `interrupted`。
+- **TTL / 条数清理与活跃保护**：`console_config.json` 的 `historyRetention` 默认 `30` 天 / `1000` 条，自动与手动清理仅删除终态记录并强制保护 `running`/`online` 活跃记录不被误删，手动清理支持 `dry_run` 预演统计；所有 `/api/history/*` 端点统一受控制台鉴权、写接口同源校验、参数白名单与全量脱敏保护。
+
 ---
 
 ## 6. 远端部署、缓存与多模态网关契约
@@ -228,6 +233,7 @@
 | `tests/test_hf_modality_catalog.py` | Drive 索引串行防抢写、HF 模态分类、陷阱仓识别、显存匹配与 `deploy-spec` v1/v2 兼容 |
 | `tests/test_media_gateway.py` | 多模态路由网关、`multipart/form-data`、异步视频任务路由、路径防穿越与媒体端鉴权 |
 | `tests/test_cu_guard_and_ui.py` | CU 止损前置拦截与二次复核、独立保活槽位识别、前端 Node 沙盒逻辑、弹窗设计令牌守卫 |
+| `tests/test_timing_history.py` | SQLite WAL 阶段耗时持久化、多进程并发写、跨轮日志防串读、僵尸封口、TTL/条数清理与活跃保护、`/api/history/*` 鉴权/CSRF 与前端沙盒 |
 | `tests/test_local_isolation.py` | `scripts/dev-local.sh` 端口/目录/哨兵/进程护栏、`COLAB_DEV_TEST_MODE=1` 禁热更新 |
 | `tests/test_updater.py` | GitHub Releases 检查、ETag、白名单解压、依赖变更检测、回滚与热重启 |
 | `scripts/ninfer/tests/test_cache.py` | Drive 原生缓存恢复、磁盘水位与回传逻辑 |
