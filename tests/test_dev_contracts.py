@@ -28,6 +28,7 @@ APPROVED_EXTERNAL_IMPORTS = {
 
 # 必须 100% 仅使用 Python 标准库与仓内模块（零第三方导入）的核心文件
 STRICT_STDLIB_ONLY_FILES = (
+    "app/engine_capabilities.py",
     "app/gateway.py",
     "app/model_catalog.py",
     "app/timing_history.py",

@@ -266,6 +266,15 @@ except Exception:
     print("false")
 PY
 )"
+SPEC_ENGINE="$(python3 - "$SPEC_JSON" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(str(d.get("engine") or "").strip())
+except Exception:
+    print("")
+PY
+)"
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/supervise.py" /content/supervise.py >>"$LOG" 2>&1
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/compat_proxy.py" /content/compat_proxy.py >>"$LOG" 2>&1
 colab upload -s "$SESSION" "$ROOT/scripts/ninfer/restore_cache.py" /content/restore_cache.py >>"$LOG" 2>&1
@@ -356,11 +365,15 @@ DEPLOY_CRASH_STREAK_LIMIT="${DEPLOY_CRASH_STREAK_LIMIT:-6}"
 [[ "$DEPLOY_CRASH_STREAK_LIMIT" =~ ^[1-9][0-9]*$ ]] || DEPLOY_CRASH_STREAK_LIMIT=6
 DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT="${DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT:-6}"
 [[ "$DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT" =~ ^[1-9][0-9]*$ ]] || DEPLOY_HEALTH_HTTP_ERROR_STREAK_LIMIT=6
+DEPLOY_SD_SMOKE_CHECK="${DEPLOY_SD_SMOKE_CHECK:-1}"
+DEPLOY_SD_SMOKE_TIMEOUT_SEC="${DEPLOY_SD_SMOKE_TIMEOUT_SEC:-240}"
+[[ "$DEPLOY_SD_SMOKE_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] || DEPLOY_SD_SMOKE_TIMEOUT_SEC=240
 deadline=$(( $(date +%s) + ${DEPLOY_TIMEOUT_SECONDS:-3600} ))
 offline_streak=0
 serve_crash_streak=0
 health_http_err_streak=0
 prev_total_restarts=-1
+sd_smoke_passed=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
   [ "$DEPLOY_POLL_INTERVAL" -gt 0 ] && sleep "$DEPLOY_POLL_INTERVAL"
   # 单回合普通 SSH 一次性拿回 state / alive / health / health_code / tail，绝不使用 --force 踢断其他会话
@@ -449,6 +462,112 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
         serve_crash_streak=0
         health_http_err_streak=0
         prev_total_restarts=-1
+        if [ "$SPEC_ENGINE" = "sd.cpp" ] && [ "$DEPLOY_SD_SMOKE_CHECK" != "0" ] && [ "$sd_smoke_passed" -eq 0 ]; then
+          note "执行 sd.cpp 上线前轻量真推理冒烟预热（128x128 · 1 步，验组件齐备并预热权重进内存）"
+          smoke_py="$(cat <<'PY'
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+timeout = max(15, int(sys.argv[1]))
+key = ""
+kf = Path("/content/.sd-api-key")
+if kf.is_file() and not kf.is_symlink():
+    key = (kf.read_text(encoding="utf-8", errors="ignore").splitlines() or [""])[0].strip()
+if not key:
+    cf = Path("/content/sd-server.json")
+    if cf.is_file() and not cf.is_symlink():
+        try:
+            key = str(json.loads(cf.read_text(encoding="utf-8")).get("api_key") or "").strip()
+        except (OSError, ValueError, TypeError):
+            key = ""
+
+def redact(s):
+    text = str(s or "").replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", text)
+    text = re.sub(r"\b(Bearer)\s+[^\s\"',}]+", r"\1 ***", text, flags=re.I)
+    text = re.sub(
+        r"([\"']?(?:api[_-]?key|token|authorization|secret|password)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}]+",
+        r"\1***",
+        text,
+        flags=re.I,
+    )
+    return text[:220]
+
+headers = {"Content-Type": "application/json"}
+if key:
+    headers["Authorization"] = f"Bearer {key}"
+payload = json.dumps({"prompt": "ok", "size": "128x128", "steps": 1, "n": 1}).encode("utf-8")
+url = "http://127.0.0.1:18080/v1/images/generations"
+
+last_line = "SMOKE_FAIL code=000 detail=unknown"
+for attempt in range(3):
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read(65536)
+            if 200 <= r.status < 300:
+                print(f"SMOKE_OK code={r.status} bytes={len(body)}")
+                raise SystemExit(0)
+            body_text = body.decode("utf-8", errors="ignore")
+            last_line = f"SMOKE_FAIL code={r.status} detail={redact(body_text)}"
+            if r.status in (502, 503, 504) and attempt < 2:
+                time.sleep(5)
+                continue
+            print(last_line)
+            raise SystemExit(1)
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read(1024).decode("utf-8", errors="ignore")
+        except OSError:
+            pass
+        last_line = f"SMOKE_FAIL code={e.code} detail={redact(raw)}"
+        if e.code in (502, 503, 504) and attempt < 2:
+            time.sleep(5)
+            continue
+        print(last_line)
+        raise SystemExit(1)
+    except Exception as e:
+        last_line = f"SMOKE_FAIL code=000 detail={redact(e)}"
+        if attempt < 2:
+            time.sleep(5)
+            continue
+        print(last_line)
+        raise SystemExit(1)
+print(last_line)
+raise SystemExit(1)
+PY
+)"
+          smoke_b64="$(printf '%s' "$smoke_py" | base64 | tr -d '\r\n')"
+          smoke_out=""
+          smoke_rc=0
+          for _smoke_try in 1 2; do
+            smoke_rc=0
+            smoke_out="$(ssh_exec bash -lc "printf '%s' '${smoke_b64}' | base64 -d | python3 - '${DEPLOY_SD_SMOKE_TIMEOUT_SEC}'" 2>/dev/null)" || smoke_rc=$?
+            if [ "$smoke_rc" -eq 0 ] && printf '%s' "$smoke_out" | grep -q '^SMOKE_OK'; then
+              break
+            fi
+            if printf '%s' "$smoke_out" | grep -q '^SMOKE_FAIL'; then
+              break
+            fi
+            if [ "$_smoke_try" -eq 1 ]; then
+              sleep 3
+            fi
+          done
+          if [ "$smoke_rc" -eq 0 ] && printf '%s' "$smoke_out" | grep -q '^SMOKE_OK'; then
+            sd_smoke_passed=1
+            note "sd.cpp 轻量真推理冒烟预热通过（${smoke_out}）"
+          else
+            note "sd.cpp 上线前轻量真推理冒烟失败（${smoke_out:-rc=${smoke_rc}}），已拦截假上线并拉取远端诊断"
+            dump_remote_diag "sd.cpp 真推理冒烟失败：${smoke_out:-rc=${smoke_rc}}"
+            exit 1
+          fi
+        fi
         if [ "$ACCESS_MODE" = "vps_frp" ]; then
           note "新批次后端已就绪（${DEPLOY_ID}），验证本节点 frpc 与公网健康"
           frpc_ok=0

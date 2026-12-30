@@ -1,5 +1,26 @@
 # 更新日志（Changelog）
 
+## [6.7.0] - 2026-12-30
+
+### 新功能与架构升级
+
+- **Hugging Face 模型「部署即直接可用」统一准入与引擎能力契约索引**：
+  - 新增上游能力同步脚本 `scripts/sync_engine_capabilities.py` 与随仓索引 `app/engine_capabilities.json`（收录 106 个 `vLLM-Omni` Diffusers Pipeline `_class_name` 与 108 份 `stable-diffusion.cpp` 官方 Recipe），替代按单模型逐个手写正则补丁。
+  - 新增零整包下载的 HTTP Range 文件头探针 `app/engine_capabilities.py`（纯 Python 标准库）：自动识别陌生 `.safetensors`（支持 `<=512KB` 完整读头防大型 SDXL 截断误杀，跨主机 3xx 重定向强制剥离 `Authorization` 防令牌泄露与私网 SSRF）及 GGUF 二进制头；精准匹配 `sd.cpp` 官方 Recipe 与核心组件槽位。
+- **全入口统一守门与历史旧配置一键自动升级**：
+  - 搜索页、仓库展开页、`evaluate_strict_match` 与 `render_unified_config.py` 共享同一套完整性守门逻辑，强拦截历史单文件拆分 DiT 或半残 `sd.cpp` 配置绕过部署后在运行期报 `500`。
+  - 新增 `POST /api/model/upgrade` 接口与前端「一键自动升级为全套组件」按钮，可将历史单文件拆分 DiT 配置一键补齐为完整多组件条目。
+- **不可用模型三态清晰分层与移动端体验精修（`web/index.html`）**：
+  - Hugging Face 搜索结果顶部新增三态统计条（`🟢 可一键部署` / `🟡 需补条件` / `🔴 不可部署`），按原因分类标签与操作建议清晰分层，展开仓库展示组件清单（`🧩 DiT + llm + vae`）与文件头校验徽章（`✓ 文件头已验`）。
+  - 精修移动端窄屏（`<=640px`）旧配置告警纵向堆叠布局、抽屉顶栏防折行、展开组件行防横向溢出，并将浅色模式「🎨 图片生成」胶囊对比度提升至 WCAG AA 达标。
+- **`sd.cpp` 上线前轻量真推理冒烟预热与 `--attn-type` 升级**：
+  - `supervise.py` 将已弃用的 `--diffusion-fa` 升级为官方推荐的 `--attn-type off,diffusion=flash`。
+  - `deploy-unified.sh` 在 `sd.cpp` `/health` 返回 `200` 后新增 `128x128` 1 步真推理冒烟预热（base64 安全传参、瞬时 `502/503/504` 自动重试与全量脱敏，可由 `DEPLOY_SD_SMOKE_CHECK=0` 关闭），上线前拦截组件缺失导致的假在线并提前预热权重进内存。
+
+### 质量与测试
+
+- 新增 `tests/test_engine_capabilities.py` 与 `scripts/ninfer/tests/test_media_deploy.py` 回归测试，覆盖大型 150KB+/560KB+ SDXL 文件头、跨主机重定向防 Token 泄露与 SSRF、Recipe 防单泛词误杀、半残配置强拦截、内联冒烟脚本 AST 与回环真执行及 Node `vm` 前端三态渲染；将 `app/engine_capabilities.py` 纳入纯标准库契约守卫，全量单测与本地双视口真机视觉验收 7/7 通过。
+
 ## [6.6.0] - 2026-12-30
 
 ### 新功能与架构增强

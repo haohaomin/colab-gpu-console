@@ -580,7 +580,8 @@ class SuperviseAndDeployScriptTest(unittest.TestCase):
         self.assertEqual(key_file.read_text(encoding="utf-8").strip(), "sk-sd-secret")
         self.assertIn("--vae-tiling", cmd)
         self.assertIn("--offload-to-cpu", cmd)
-        self.assertIn("--diffusion-fa", cmd)
+        self.assertIn("--attn-type", cmd)
+        self.assertIn("off,diffusion=flash", cmd)
         self.assertNotIn("HF_TOKEN", env)
         self.assertEqual(env.get("SD_API_KEY"), "sk-sd-secret")
 
@@ -1249,7 +1250,8 @@ class SuperviseAndDeployScriptTest(unittest.TestCase):
         self.assertIn("--offload-to-cpu", cmd)
         self.assertIn("--clip-on-cpu", cmd)
         self.assertIn("--vae-tiling", cmd)
-        self.assertIn("--diffusion-fa", cmd)
+        self.assertIn("--attn-type", cmd)
+        self.assertIn("off,diffusion=flash", cmd)
 
         proxy_res = sup_mod.resolve_compat_proxy_command(str(out_dir))
         self.assertIsNotNone(proxy_res)
@@ -1356,6 +1358,198 @@ class SuperviseAndDeployScriptTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, log_txt)
         self.assertIn("连续 2 次返回 HTTP 401", log_txt)
         self.assertIn("mock sd-server 401 diag", log_txt)
+
+    def test_render_sd_cpp_rejects_incomplete_diffusion_model(self):
+        """验证 render_unified_config.py 拒绝仅有 diffusion_model 缺编码器/VAE 的残缺规格。"""
+        out_dir = self.root / "sd_incomplete_render"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        bad_spec = {
+            "schema_version": 2,
+            "gpu_id": "l4",
+            "engine": "sd.cpp",
+            "modality": "image",
+            "model_id": "bad-dit",
+            "assets": [{"role": "diffusion_model", "name": "dit_only.safetensors", "size": 1000}],
+        }
+        sp = out_dir / "deploy-spec.json"
+        sp.write_text(json.dumps(bad_spec), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(NINFER_DIR / "render_unified_config.py"), str(sp), str(out_dir)],
+            env={**os.environ, "API_TOKEN": "tok-1"},
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("缺少必需组件", proc.stderr)
+
+    def test_deploy_unified_sd_cpp_smoke_check_blocks_fake_online(self):
+        """验证 deploy-unified.sh 对 sd.cpp 在 /health 200 后执行真推理冒烟，冒烟返回 500 必须拦截假上线。"""
+        fake_bin = self.root / "fake_bin_smoke"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        priv_dir = self.root / "priv_smoke"
+        (priv_dir / "logs").mkdir(parents=True, exist_ok=True)
+        (priv_dir / "credentials").mkdir(parents=True, exist_ok=True)
+        (priv_dir / "credentials" / "ninfer.env").write_text("API_TOKEN=tok-smoke-1\n", encoding="utf-8")
+
+        spec_file = priv_dir / "slot-spec.json"
+        spec_file.write_text(
+            json.dumps({
+                "schema_version": 2,
+                "gpu_id": "l4",
+                "engine": "sd.cpp",
+                "modality": "image",
+                "model_id": "test-sd-smoke",
+                "model_name": "Test SD Smoke",
+                "assets": [{"role": "model", "name": "sdxl_turbo.safetensors", "size": 100}],
+            }),
+            encoding="utf-8",
+        )
+        deploy_id_file = self.root / "deploy_id_smoke.txt"
+
+        fake_colab = fake_bin / "colab"
+        fake_colab.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                sub="${{1:-}}"
+                shift || true
+                case "$sub" in
+                  sessions) echo "[l4-ninfer] m-s-fake | Hardware: L4"; exit 0 ;;
+                  upload) echo "[colab] uploaded $*"; exit 0 ;;
+                  ssh)
+                    cmd="$*"
+                    if [[ "$cmd" == *"pgrep -f '[p]ython3 /content/supervise"* ]]; then exit 1; fi
+                    if [[ "$cmd" == *"started deploy-"* ]]; then
+                      did="$(printf '%s' "$cmd" | sed -n "s/.*started \\(deploy-[0-9-]*\\).*/\\1/p" | head -n 1)"
+                      printf '%s' "$did" > {str(deploy_id_file)!r}
+                      echo "started $did"
+                      exit 0
+                    fi
+                    if [[ "$cmd" == *"__HEALTH_CODE__"* ]]; then
+                      did="$(cat {str(deploy_id_file)!r} 2>/dev/null || echo deploy-0-0)"
+                      printf '__STATE__=SUPERVISING:%s\\n__ALIVE__=1\\n__HEALTH__=1\\n__HEALTH_CODE__=200\\n__SERVE_RESTARTS__=0\\n__PROXY_RESTARTS__=0\\n__TAIL_START__\\n03:00:00 serve True compat_proxy True restarts=0\\n' "$did"
+                      exit 0
+                    fi
+                    if [[ "$cmd" == *"base64 -d | python3 -"* ]]; then
+                      echo "SMOKE_FAIL code=500 detail=missing text encoder"
+                      exit 1
+                    fi
+                    if [[ "$cmd" == *"REMOTE /content/logs/serve.log"* ]]; then
+                      echo "=== REMOTE /content/logs/serve.log ==="
+                      echo "failed to build model runners: missing text encoder"
+                      exit 0
+                    fi
+                    exit 0
+                    ;;
+                  *) exit 0 ;;
+                esac
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+
+        log_file = priv_dir / "logs" / "deploy-smoke.log"
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["COLAB_PRIVATE_DIR"] = str(priv_dir)
+        env["NINFER_SESSION"] = "l4-ninfer"
+        env["NINFER_GPU_ID"] = "l4"
+        env["NINFER_DEPLOY_SPEC"] = str(spec_file)
+        env["NINFER_DEPLOY_LOG"] = str(log_file)
+        env["DEPLOY_POLL_INTERVAL"] = "0"
+        env["DEPLOY_TIMEOUT_SECONDS"] = "60"
+        env["DEPLOY_SD_SMOKE_CHECK"] = "1"
+
+        proc = subprocess.run(
+            ["/bin/bash", str(NINFER_DIR / "deploy-unified.sh")],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        log_txt = log_file.read_text(encoding="utf-8") if log_file.is_file() else ""
+        self.assertNotEqual(proc.returncode, 0, log_txt)
+        self.assertIn("真推理冒烟失败", log_txt)
+        self.assertIn("SMOKE_FAIL code=500", log_txt)
+        self.assertIn("failed to build model runners", log_txt)
+
+    def test_deploy_unified_sd_cpp_inline_smoke_script_ast_and_live_execution(self):
+        """提取 deploy-unified.sh 中真实内联 sd.cpp 冒烟脚本做 AST 语法真检 + 回环 HTTP 真执行与脱敏校验。"""
+        import ast
+        import http.server
+        import re
+        import threading
+
+        sh_text = (NINFER_DIR / "deploy-unified.sh").read_text(encoding="utf-8")
+        m = re.search(r"smoke_py=\"\$\(cat <<'PY'\n([\s\S]*?)\nPY\n\)\"", sh_text)
+        self.assertIsNotNone(m, "未找到 deploy-unified.sh 内联 smoke_py 脚本")
+        smoke_src = m.group(1)
+
+        # 1) 必须 100% 通过 Python AST 语法解析（防止单引号转义 SyntaxError 回归）
+        ast.parse(smoke_src)
+
+        state = {"responses": [(200, b'{"data":[{"b64_json":"AAAA"}]}')]}
+
+        class FakeSdHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                code, body = state["responses"].pop(0)
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeSdHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        try:
+            patched_src = smoke_src.replace(
+                "http://127.0.0.1:18080/v1/images/generations",
+                f"http://127.0.0.1:{port}/v1/images/generations",
+            ).replace("time.sleep(5)", "time.sleep(0.01)")
+
+            # 2) 首次 503 瞬时忙 + 二次 200 必须自动重试并通过
+            state["responses"] = [
+                (503, b"service warming up"),
+                (200, b'{"data":[{"b64_json":"AAAA"}]}'),
+            ]
+            p_ok = subprocess.run(
+                [sys.executable, "-", "15"],
+                input=patched_src,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertIn("SMOKE_OK code=200", p_ok.stdout)
+
+            # 3) 确定性 500 立即失败且对 Bearer / api_key / hf_token 完整脱敏
+            state["responses"] = [
+                (500, b'err Bearer secretBearer999 api_key=sk_demo_123456 hf_AbCdEfGhIjKlMnOpQr'),
+            ]
+            p_fail = subprocess.run(
+                [sys.executable, "-", "15"],
+                input=patched_src,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertNotEqual(p_fail.returncode, 0)
+            self.assertIn("SMOKE_FAIL code=500", p_fail.stdout)
+            self.assertNotIn("secretBearer999", p_fail.stdout)
+            self.assertNotIn("sk_demo_123456", p_fail.stdout)
+            self.assertNotIn("hf_AbCdEfGhIjKlMnOpQr", p_fail.stdout)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

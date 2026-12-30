@@ -933,7 +933,7 @@ body.log-expanded .terminal-body {
   background: var(--accent-bg);
   box-shadow: 0 0 0 1px var(--accent-border);
 }
-.pill.mod-image { color: #b45309; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
+.pill.mod-image { color: #92400e; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
 .pill.mod-video { color: #7c3aed; background: rgba(139, 92, 246, 0.14); border-color: rgba(139, 92, 246, 0.35); }
 .pill.mod-vision { color: #0f766e; background: rgba(20, 184, 166, 0.14); border-color: rgba(20, 184, 166, 0.35); }
 .pill.mod-text { color: var(--accent-text); background: var(--accent-bg); border-color: var(--accent-border); }
@@ -1035,6 +1035,18 @@ body.log-expanded .terminal-body {
   border-radius: 9px;
   background: var(--surface);
   border: 1px solid var(--border);
+}
+.hf-file-row .badge-row {
+  min-width: 0;
+  max-width: 100%;
+}
+.hf-file-row .badge-row .pill {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 .hf-file-row.selected {
   border-color: var(--accent);
@@ -2431,6 +2443,8 @@ body.island-mounted .toast { bottom: 76px; }
   .env-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .gpu-grid, .facts-grid, .time-row { grid-template-columns: minmax(0, 1fr); }
   body.log-expanded #stepGpuPanel .gpu-grid { grid-template-columns: minmax(0, 1fr); }
+  .legacy-upgrade-bar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .legacy-upgrade-bar .btn { width: 100%; justify-content: center; }
 }
 @media (max-width: 520px) {
   .orb-backdrop { bottom: 10px; padding: 0 8px; }
@@ -3026,11 +3040,27 @@ body.config-drawer-open {
   gap: 10px;
   flex-shrink: 0;
 }
-.config-drawer-head-top {
+.legacy-upgrade-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.legacy-upgrade-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.config-drawer-head-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.config-drawer-head-top > .btn {
+  flex-shrink: 0;
 }
 .config-drawer-title {
   font-size: 15px;
@@ -3038,8 +3068,13 @@ body.config-drawer-open {
   color: var(--fg);
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
+}
+.config-drawer-title > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .config-drawer-tabs {
   display: grid;
@@ -8901,7 +8936,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.6.0</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.7.0</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -9205,7 +9240,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.6.0 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.7.0 ›</span>
             </button>
             <a class="ios-mob-row" id="btnIosPrefGithub" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer">
               <div class="ios-mob-row-body">
@@ -10900,7 +10935,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.6.0",
+  version: "6.7.0",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -13828,9 +13863,36 @@ function renderHfRepos() {
   const curFile = App.draftModel?.file;
   const quota = getDriveQuota();
 
-  listEl.innerHTML = repos.map(r => {
+  const resolveAvail = (obj, fallbackUsable) => {
+    const a = String(obj?.availability || "").trim();
+    if (a === "ready" || a === "needs_action" || a === "unsupported") return a;
+    if (fallbackUsable) return "ready";
+    if (obj?.requires_hf_token || obj?.trap_type === "gated" || obj?.trap_type === "incomplete_diffusion") return "needs_action";
+    return "unsupported";
+  };
+
+  let readyCnt = 0, needsCnt = 0, unsupCnt = 0;
+  repos.forEach(r => {
+    const u = r.usable !== undefined ? Boolean(r.usable) : !r.blocked;
+    const av = resolveAvail(r, u);
+    if (av === "ready") readyCnt++;
+    else if (av === "needs_action") needsCnt++;
+    else unsupCnt++;
+  });
+  const summaryBar = `
+    <div class="badge-row" style="margin-bottom:8px; padding:6px 10px; border-radius:10px; background:var(--surface-subtle);">
+      <span style="font-size:11.5px; color:var(--dim); font-weight:600;">共 ${repos.length} 个仓库：</span>
+      <span class="pill ok">🟢 可一键部署 ${readyCnt}</span>
+      ${needsCnt > 0 ? `<span class="pill warn">🟡 需补条件 ${needsCnt}</span>` : ""}
+      ${unsupCnt > 0 ? `<span class="pill danger">🔴 不可部署 ${unsupCnt}</span>` : ""}
+    </div>`;
+
+  listEl.innerHTML = summaryBar + repos.map(r => {
     const repoUsable = r.usable !== undefined ? Boolean(r.usable) : !r.blocked;
+    const repoAvail = resolveAvail(r, repoUsable);
     const repoReason = r.unusable_reason || r.blocked_reason || "暂不支持该仓库";
+    const repoCat = r.reason_category || (repoAvail === "needs_action" ? "需补条件" : "不可部署");
+    const repoHint = r.action_hint || "";
     const exp = App.hfExpandedRepo === r.repo;
     const fs = App.hfFilesByRepo[r.repo];
     const modBadge = modalityBadgeHtml(r.modality, r.modality_icon, r.modality_label);
@@ -13838,6 +13900,7 @@ function renderHfRepos() {
       ? r.engine_candidates
       : (r.engine ? [r.engine] : []);
     const engTags = engList.map(e => `<span class="pill mono">${escapeHtml(e)}</span>`).join("");
+    const pipeTag = r.pipeline_class ? `<span class="pill mono">${escapeHtml(r.pipeline_class)}</span>` : "";
     const fmtTags = (r.formats || []).map(f => `<span class="pill mono">.${escapeHtml(f)}</span>`).join("");
     const driveHitsNum = Number(r.drive_hits || 0);
     const hitTag = driveHitsNum > 0 ? `<span class="pill ok">⚡ 云盘已有 ${driveHitsNum} 个</span>` : "";
@@ -13845,41 +13908,61 @@ function renderHfRepos() {
       ? '<button type="button" class="btn btn-sm btn-primary" data-hf-open-token="1">配置 HF_TOKEN</button>'
       : "";
     const availCountNum = Number(r.usable_file_count ?? r.file_count ?? 0);
-    const availTag = repoUsable
-      ? `<span class="pill ok">✓ 可用</span><span class="pill">${availCountNum} 个可选项 · 下载 ${Number(r.downloads || 0).toLocaleString()}</span>`
-      : `<span class="pill">✗ 不可用</span><span class="pill danger">${escapeHtml(repoReason)}</span>`;
+    const availTag = repoAvail === "ready"
+      ? `<span class="pill ok">✓ 可一键部署</span><span class="pill">${availCountNum} 个可选项 · 下载 ${Number(r.downloads || 0).toLocaleString()}</span>`
+      : (repoAvail === "needs_action"
+        ? `<span class="pill warn">⚠ 需补条件 · ${escapeHtml(repoCat)}</span>`
+        : `<span class="pill danger">✗ 不可部署 · ${escapeHtml(repoCat)}</span>`);
+    const reasonBlock = repoUsable
+      ? ""
+      : `<div style="font-size:11.5px; color:var(--dim); margin-top:6px; line-height:1.5; word-break:break-word;">` +
+          `<span>原因：${escapeHtml(repoReason)}</span>` +
+          (repoHint ? `<div style="color:var(--muted); margin-top:2px;">建议：${escapeHtml(repoHint)}</div>` : "") +
+        `</div>`;
 
     let filesHtml = "";
     if (exp && repoUsable) {
       if (!fs || fs.loading) {
-        filesHtml = '<div class="hf-files-box"><div class="note-box">正在加载权重变体体积、显卡兼容性与云盘比对…</div></div>';
+        filesHtml = '<div class="hf-files-box"><div class="note-box">正在加载权重变体体积、文件头核验与云盘比对…</div></div>';
       } else if (!fs.ok) {
         filesHtml = `<div class="hf-files-box"><div class="note-box err">${escapeHtml(fs.msg || "加载失败")}</div></div>`;
       } else if (!fs.files.length) {
-        filesHtml = `<div class="hf-files-box"><div class="note-box">${escapeHtml(fs.msg || "无可用权重")}</div></div>`;
+        filesHtml = `<div class="hf-files-box"><div class="note-box">${escapeHtml(fs.msg || "无可用权重")}${fs.action_hint ? `<div style="margin-top:4px; color:var(--muted);">建议：${escapeHtml(fs.action_hint)}</div>` : ""}</div></div>`;
       } else {
         filesHtml = '<div class="hf-files-box">' + fs.files.map((f, fi) => {
           const isSel = curRepo === r.repo && curFile === f.file;
           const canUse = f.usable !== undefined ? Boolean(f.usable) : ((f.compatible_gpus || []).length > 0 && !f.sharded);
+          const fAvail = resolveAvail(f, canUse);
+          const fCat = f.reason_category || (fAvail === "needs_action" ? "需补条件" : "不可部署");
           const whyNot = f.unusable_reason || (f.sharded ? "多分片权重暂不支持" : "显存超出最大显卡 96G");
+          const fHint = f.action_hint || "";
           const compatTxt = (f.compatible_gpus || []).map(gpuShort).join(" / ") || "超出所有显卡显存";
           const overQuota = canUse && f.drive_status !== "hit" && App.draftAutoCache && quota.known && quota.free < ((Number(f.size_bytes) || 0) + 512 * 1024 * 1024);
+          const compTag = f.component_summary ? `<span class="pill accent">🧩 ${escapeHtml(f.component_summary)}</span>` : "";
+          const hdrTag = f.header_verified ? '<span class="pill ok">✓ 文件头已验</span>' : "";
+          const fStatePill = canUse
+            ? '<span class="pill ok">✓ 可一键部署</span>'
+            : (fAvail === "needs_action"
+              ? `<span class="pill warn">⚠ ${escapeHtml(fCat)}</span>`
+              : `<span class="pill danger">✗ ${escapeHtml(fCat)}</span>`);
           return `
             <div class="hf-file-row ${!canUse ? "unusable" : (isSel ? "selected" : "")}">
               <div style="min-width:0; flex:1;">
-                <div style="font-size:12.5px; font-weight:700; word-break:break-all;">${escapeHtml(f.file)}</div>
+                <div style="font-size:12.5px; font-weight:700; word-break:break-all;">${escapeHtml(f.name || f.file)}</div>
                 <div class="badge-row" style="margin-top:5px;">
                   ${modalityBadgeHtml(f.modality || r.modality, f.modality_icon || r.modality_icon, f.modality_label || r.modality_label)}
-                  ${canUse ? '<span class="pill ok">✓ 可用</span>' : `<span class="pill danger">✗ 不可用 · ${escapeHtml(whyNot)}</span>`}
+                  ${fStatePill}
+                  ${compTag}
+                  ${hdrTag}
                   ${canUse ? drivePillHtml(f.drive_status, f.drive_label) : ""}
                   <span class="pill mono">${escapeHtml(f.size_gb)} GiB · 需 ≥${escapeHtml(f.min_vram_gb)}G</span>
                   <span class="pill mono">${escapeHtml(f.engine)}</span>
                   ${overQuota ? '<span class="pill warn">⚠ 云盘剩余空间不足（关回传可用）</span>' : ""}
                 </div>
-                <div style="font-size:11px; color:var(--dim); margin-top:4px;">${canUse ? `兼容显卡：${escapeHtml(compatTxt)}` : `不可用原因：${escapeHtml(whyNot)}`}</div>
+                <div style="font-size:11px; color:var(--dim); margin-top:4px; line-height:1.45; overflow-wrap:anywhere; word-break:break-word;">${canUse ? `兼容显卡：${escapeHtml(compatTxt)}${f.note ? ` · ${escapeHtml(f.note)}` : ""}` : `不可用原因：${escapeHtml(whyNot)}${fHint ? `（建议：${escapeHtml(fHint)}）` : ""}`}</div>
               </div>
               <button type="button" class="btn btn-sm ${!canUse ? "" : (isSel ? "btn-ok" : "btn-primary")}" data-hf-pick-repo="${escapeHtml(r.repo)}" data-hf-pick-idx="${fi}" ${canUse ? "" : "disabled"}>
-                ${!canUse ? "不可用" : (isSel ? "已选用" : "选用")}
+                ${!canUse ? (fAvail === "needs_action" ? "缺条件" : "不可用") : (isSel ? "已选用" : "选用")}
               </button>
             </div>`;
         }).join("") + "</div>";
@@ -13890,14 +13973,15 @@ function renderHfRepos() {
       <div class="model-card ${repoUsable ? "" : "unusable"}">
         <div class="mc-top">
           <div class="mc-title">${escapeHtml(r.repo)}</div>
-          <div style="display:flex; gap:6px; align-items:center;">
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
             ${needTokenBtn}
             ${repoUsable
               ? `<button type="button" class="btn btn-sm" data-hf-expand="${escapeHtml(r.repo)}">${exp ? "收起变体" : "查看权重/变体"}</button>`
-              : '<button type="button" class="btn btn-sm" disabled>不可用</button>'}
+              : `<button type="button" class="btn btn-sm" disabled>${repoAvail === "needs_action" ? "需补条件" : "不可部署"}</button>`}
           </div>
         </div>
-        <div class="badge-row">${modBadge}${availTag}${engTags}${fmtTags}${hitTag}</div>
+        <div class="badge-row">${modBadge}${availTag}${engTags}${pipeTag}${fmtTags}${hitTag}</div>
+        ${reasonBlock}
         ${filesHtml}
       </div>`;
   }).join("");
@@ -14105,7 +14189,7 @@ function renderGpuStage() {
     model.id || "", model.name || "", model.engine || "", minVram,
     (m.gpu_pool || []).join(","),
     matrix.map(r => `${r.id}:${r.compatible ? 1 : 0}:${r.selected ? 1 : 0}:${r.vram_gb}:${r.headroom_gb}`).join(";"),
-    m.valid ? 1 : 0, m.rate_limit_note || "", (m.errors || []).join("|"),
+    m.valid ? 1 : 0, m.legacy_needs_upgrade ? 1 : 0, m.rate_limit_note || "", (m.errors || []).join("|"),
   ].join("||");
   if (gpuSig === App.gpuStageRenderSig) return;
   App.gpuStageRenderSig = gpuSig;
@@ -14205,10 +14289,48 @@ function renderGpuStage() {
   }
 
   if (!m.valid && m.errors?.length) {
-    errBox.textContent = "✗ " + m.errors.join("；");
+    if (m.legacy_needs_upgrade) {
+      errBox.innerHTML =
+        `<div class="legacy-upgrade-bar">` +
+          `<span class="legacy-upgrade-text">⚠ ${escapeHtml(m.errors.join("；"))}</span>` +
+          `<button type="button" class="btn btn-sm btn-primary" id="btnUpgradeLegacyModel">一键自动升级为全套组件</button>` +
+        `</div>`;
+      const upBtn = errBox.querySelector("#btnUpgradeLegacyModel");
+      if (upBtn) {
+        upBtn.onclick = async () => {
+          upBtn.disabled = true;
+          upBtn.textContent = "正在拉取全套组件…";
+          try {
+            const res = await apiRequest("/api/model/upgrade", {
+              method: "POST",
+              body: JSON.stringify({
+                selectedModel: App.draftModel,
+                gpuPool: App.draftPool,
+              }),
+            });
+            if (res && res.ok && res.model) {
+              App.gpuStageRenderSig = "";
+              await chooseDraftModel(res.model, true);
+              showToast(res.msg || "已自动升级为完整多组件配置");
+            } else {
+              showToast((res && res.msg) || "自动升级失败，请在 HF 搜索中重选");
+              upBtn.disabled = false;
+              upBtn.textContent = "一键自动升级为全套组件";
+            }
+          } catch (err) {
+            showToast(`自动升级失败：${err.message || err}`);
+            upBtn.disabled = false;
+            upBtn.textContent = "一键自动升级为全套组件";
+          }
+        };
+      }
+    } else {
+      errBox.textContent = "✗ " + m.errors.join("；");
+    }
     errBox.style.display = "block";
   } else {
     errBox.style.display = "none";
+    errBox.innerHTML = "";
   }
 }
 

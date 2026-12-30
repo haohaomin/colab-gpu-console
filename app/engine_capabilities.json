@@ -1,0 +1,2707 @@
+{
+  "schema_version": 1,
+  "synced_at": "2026-12-30",
+  "vllm_omni": {
+    "source_ref": "main",
+    "supported_pipelines": [
+      "ABotWorldCausalPipeline",
+      "Alpamayo2EdgePipeline",
+      "Alpamayo2SuperPipeline",
+      "AnimaPipeline",
+      "AuKPipeline",
+      "BagelPipeline",
+      "BooguImagePipeline",
+      "BooguImageTurboPipeline",
+      "CausVidWanPipeline",
+      "Cosmos3MultiviewPipeline",
+      "Cosmos3NanoSimAutoPipeline",
+      "Cosmos3NanoSimBimanualPipeline",
+      "Cosmos3NanoSimTransferPipeline",
+      "Cosmos3OmniDiffusersPipeline",
+      "Cosmos3OmniPipeline",
+      "DepthAnything3Pipeline",
+      "DiffusersAdapterPipeline",
+      "DreamZeroPipeline",
+      "ErnieImagePipeline",
+      "Flux2KleinPipeline",
+      "Flux2Pipeline",
+      "Flux3Pipeline",
+      "FluxDMD2Pipeline",
+      "FluxKontextPipeline",
+      "FluxPipeline",
+      "GlmImagePipeline",
+      "Gr00tN1d7Pipeline",
+      "HeliosPipeline",
+      "HeliosPyramidPipeline",
+      "HiDreamO1ImagePipeline",
+      "HunyuanImage3Pipeline",
+      "HunyuanVideo15ImageToVideoPipeline",
+      "HunyuanVideo15Pipeline",
+      "HyNomasModularPipeline",
+      "HyNomasPipeline",
+      "InternVLAA1Pipeline",
+      "InvokerRenderPipeline",
+      "Kandinsky6TI2VAPipeline",
+      "Krea2Pipeline",
+      "KyutaiAuraPipeline",
+      "LTX2DistilledOneStagePipeline",
+      "LTX2DistilledPipeline",
+      "LTX2DistilledTwoStagePipeline",
+      "LTX2I2VDMD2Pipeline",
+      "LTX2Pipeline",
+      "LTX2T2VDMD2Pipeline",
+      "LTX2TextToAudioPipeline",
+      "LTX2TwoStagePipeline",
+      "LancePipeline",
+      "LingBotVideoPipeline",
+      "LingBotWorldCausalDMDPipeline",
+      "LongCatImageEditPipeline",
+      "LongCatImagePipeline",
+      "LongCatVideoAvatarPipeline",
+      "MOSSImagePipeline",
+      "Magi2Pipeline",
+      "Magi2VideoPipeline",
+      "MammothModa2DiTPipeline",
+      "MingImageDiffusionPipeline",
+      "MingImagePipeline",
+      "MiniMaxH3DecoderPipeline",
+      "MiniMaxH3ImagePipeline",
+      "MiniMaxH3ModularPipeline",
+      "MiniMaxH3Pipeline",
+      "Motubrain2Pipeline",
+      "NextStep11Pipeline",
+      "OmniGen2Pipeline",
+      "OmniVoicePipeline",
+      "OvisImagePipeline",
+      "PAN2ModularPipeline",
+      "PH3ImageModularPipeline",
+      "PhysisH3Pipeline",
+      "PhysisLTXPipeline",
+      "PhysisWanPipeline",
+      "Pi05Pipeline",
+      "Pi0Pipeline",
+      "Praxis1Pipeline",
+      "QwenImage21Pipeline",
+      "QwenImageDMD2Pipeline",
+      "QwenImageEditPipeline",
+      "QwenImageEditPlusPipeline",
+      "QwenImageLayeredPipeline",
+      "QwenImagePipeline",
+      "RegenerateH3Pipeline",
+      "Sam3DBodyPipeline",
+      "SanaImageToVideoPipeline",
+      "SanaVideoPipeline",
+      "SanaWmPipeline",
+      "SeedVR2Pipeline",
+      "SenseNovaU1Pipeline",
+      "StableAudio3Pipeline",
+      "StableAudioPipeline",
+      "StableDiffusion3Pipeline",
+      "StableDiffusionXLPipeline",
+      "TaoMateH3Pipeline",
+      "TaoMateR1Pipeline",
+      "VideoDepthAnythingPipeline",
+      "ViduS3Pipeline",
+      "WanDMDPipeline",
+      "WanI2VDMD2Pipeline",
+      "WanImageToVideoPipeline",
+      "WanPipeline",
+      "WanS2VPipeline",
+      "WanT2VDMD2Pipeline",
+      "WanVACEPipeline",
+      "ZImagePipeline"
+    ],
+    "supported_architectures": [
+      "Qwen2_5OmniForConditionalGeneration",
+      "Qwen3OmniMoeForConditionalGeneration",
+      "BagelForConditionalGeneration",
+      "HunyuanImage3ForCausalMM",
+      "Lfm3OmniForConditionalGeneration",
+      "Lfm3AudioForConditionalGeneration",
+      "MingFlashOmniForConditionalGeneration"
+    ]
+  },
+  "sd_cpp": {
+    "source_ref": "400a530",
+    "recipes": [
+      {
+        "id": "anima",
+        "name": "Anima",
+        "repo": "circlestone-labs/Anima",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "anima-edit",
+        "name": "Anima Edit (LoRA)",
+        "repo": "circlestone-labs/Anima",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "boogu-image",
+        "name": "Boogu Image Base",
+        "repo": "Boogu/Boogu-Image-0.1-Base",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "boogu-image-edit",
+        "name": "Boogu Image Edit",
+        "repo": "Boogu/Boogu-Image-0.1-Edit",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "chroma",
+        "name": "Chroma",
+        "repo": "lodestones/Chroma1-HD",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "chroma-radiance",
+        "name": "Chroma Radiance",
+        "repo": "lodestones/Chroma1-Radiance",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "cosxl-edit",
+        "name": "CosXL Edit",
+        "repo": "stabilityai/cosxl",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "sampling_method": "euler_a"
+        }
+      },
+      {
+        "id": "ernie-image",
+        "name": "ERNIE Image",
+        "repo": "baidu/ERNIE-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "ernie-image-turbo",
+        "name": "ERNIE Image Turbo",
+        "repo": "baidu/ERNIE-Image-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 8,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "fibo2-dev",
+        "name": "Fibo 2.0 Dev",
+        "repo": "briaai/Fibo-2.0-dev",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "llm_vision"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "fibo2-edit-turbo",
+        "name": "Fibo 2.0 Edit Turbo",
+        "repo": "briaai/Fibo-2.0-edit-turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "llm_vision"
+        ],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flex2",
+        "name": "Flex.2 Preview",
+        "repo": "ostris/Flex.2-preview",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 3.5,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux1-canny",
+        "name": "FLUX.1 Canny dev",
+        "repo": "black-forest-labs/FLUX.1-Canny-dev",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 30,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux1-depth",
+        "name": "FLUX.1 Depth dev",
+        "repo": "black-forest-labs/FLUX.1-Depth-dev",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 10,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux1-dev",
+        "name": "FLUX.1 dev",
+        "repo": "black-forest-labs/FLUX.1-dev",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 3.5,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux1-fill",
+        "name": "FLUX.1 Fill dev",
+        "repo": "black-forest-labs/FLUX.1-Fill-dev",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 30,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux1-kontext",
+        "name": "FLUX.1 Kontext dev",
+        "repo": "black-forest-labs/FLUX.1-Kontext-dev",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 2.5
+        }
+      },
+      {
+        "id": "flux1-schnell",
+        "name": "FLUX.1 schnell",
+        "repo": "black-forest-labs/FLUX.1-schnell",
+        "required_slots": [
+          "diffusion_model",
+          "clip_l",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux2-dev",
+        "name": "FLUX.2 dev",
+        "repo": "black-forest-labs/FLUX.2-dev",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "distilled_guidance": 4,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux2-klein-4b",
+        "name": "FLUX.2 Klein 4B",
+        "repo": "black-forest-labs/FLUX.2-klein-4B",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux2-klein-9b",
+        "name": "FLUX.2 Klein 9B",
+        "repo": "black-forest-labs/FLUX.2-klein-9B",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux2-klein-base-4b",
+        "name": "FLUX.2 Klein Base 4B",
+        "repo": "black-forest-labs/FLUX.2-klein-base-4B",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux2-klein-base-9b",
+        "name": "FLUX.2 Klein Base 9B",
+        "repo": "black-forest-labs/FLUX.2-klein-base-9B",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux3-klein",
+        "name": "FLUX.3 Image Klein",
+        "repo": "black-forest-labs/flux-3-image-klein",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 16,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "flux3-klein-base",
+        "name": "FLUX.3 Image Klein Base",
+        "repo": "black-forest-labs/flux-3-image-klein-base",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "hidream-o1-dev",
+        "name": "HiDream O1 Image dev",
+        "repo": "HiDream-ai/HiDream-O1-Image-Dev",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "hunyuan-video-15-i2v",
+        "name": "HunyuanVideo 1.5 I2V",
+        "repo": "tencent/HunyuanVideo-1.5",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 6,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 720
+        }
+      },
+      {
+        "id": "hunyuan-video-15-t2v",
+        "name": "HunyuanVideo 1.5 T2V",
+        "repo": "tencent/HunyuanVideo-1.5",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 6,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 720
+        }
+      },
+      {
+        "id": "hyperflow-h3-flash-fl2va",
+        "name": "HyperFlow H3 Flash FL2VA",
+        "repo": "VideoRebirthAI/hyperflow-h3-flash",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "embeddings_connectors",
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "steps": 6,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1344,
+          "height": 768
+        }
+      },
+      {
+        "id": "hyperflow-h3-flash-ref2va",
+        "name": "HyperFlow H3 Flash Ref2VA",
+        "repo": "VideoRebirthAI/hyperflow-h3-flash",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "embeddings_connectors",
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "steps": 6,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1344,
+          "height": 768
+        }
+      },
+      {
+        "id": "ideogram4",
+        "name": "Ideogram 4",
+        "repo": "ideogram-ai/ideogram-4-fp8",
+        "required_slots": [
+          "diffusion_model",
+          "uncond_diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "ideogram4-6",
+        "name": "Ideogram 4.6 dev",
+        "repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 12,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "instruct-pix2pix",
+        "name": "Instruct-Pix2Pix",
+        "repo": "timbrooks/instruct-pix2pix",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 10,
+          "sampling_method": "euler_a"
+        }
+      },
+      {
+        "id": "iris-3b",
+        "name": "Iris 3B",
+        "repo": "speridlabs/iris-3b",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "krea2-raw",
+        "name": "Krea 2 Raw",
+        "repo": "krea/Krea-2-Raw",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "krea2-raw-edit",
+        "name": "Krea 2 Raw Edit (LoRA)",
+        "repo": "krea/Krea-2-Raw",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "krea2-turbo",
+        "name": "Krea 2 Turbo",
+        "repo": "krea/Krea-2-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 8,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "krea2-turbo-edit",
+        "name": "Krea 2 Turbo Edit (LoRA)",
+        "repo": "krea/Krea-2-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 8,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "lens",
+        "name": "LENS",
+        "repo": "microsoft/Lens",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "lens-turbo",
+        "name": "LENS Turbo",
+        "repo": "microsoft/Lens-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "lingbot-video-dense",
+        "name": "LingBot Video Dense 1.3B",
+        "repo": "robbyant/lingbot-video-dense-1.3b",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 832,
+          "height": 480
+        }
+      },
+      {
+        "id": "lingbot-video-moe",
+        "name": "LingBot Video MoE 30B A3B",
+        "repo": "robbyant/lingbot-video-moe-30b-a3b",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 832,
+          "height": 480
+        }
+      },
+      {
+        "id": "llada-image",
+        "name": "LLaDA Image (base)",
+        "repo": "inclusionAI/LLaDA-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "embeddings_connectors"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "llada-image-turbo",
+        "name": "LLaDA Image Turbo",
+        "repo": "inclusionAI/LLaDA-Image-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "embeddings_connectors"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "longcat-image",
+        "name": "LongCat Image",
+        "repo": "meituan-longcat/LongCat-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1344,
+          "height": 768
+        }
+      },
+      {
+        "id": "longcat-image-edit",
+        "name": "LongCat Image Edit",
+        "repo": "meituan-longcat/LongCat-Image-Edit",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "ltx23-dev",
+        "name": "LTX 2.3 dev",
+        "repo": "Lightricks/LTX-2.3",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "embeddings_connectors"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 768,
+          "height": 512
+        }
+      },
+      {
+        "id": "ltx23-distilled",
+        "name": "LTX 2.3 Distilled 1.1",
+        "repo": "Lightricks/LTX-2.3",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "embeddings_connectors"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "steps": 8,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 768,
+          "height": 512
+        }
+      },
+      {
+        "id": "ltx25-dev",
+        "name": "LTX 2.5 dev",
+        "repo": "Lightricks/LTX-2.5",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 768,
+          "height": 512
+        }
+      },
+      {
+        "id": "mage-flow",
+        "name": "Mage Flow",
+        "repo": "microsoft/Mage-Flow",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "mage-flow-edit",
+        "name": "Mage Flow Edit",
+        "repo": "microsoft/Mage-Flow-Edit",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "llm_vision"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "mage-flow-turbo",
+        "name": "Mage Flow Turbo",
+        "repo": "microsoft/Mage-Flow-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "ming-image",
+        "name": "Ming Image 0.1",
+        "repo": "inclusionAI/Ming-Image-0.1-Design",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 12,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "minimax-h3-fl2va",
+        "name": "MiniMax H3 FL2VA",
+        "repo": "MiniMaxAI/MiniMax-H3",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "embeddings_connectors",
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1344,
+          "height": 768
+        }
+      },
+      {
+        "id": "minimax-h3-image",
+        "name": "MiniMax H3 Image",
+        "repo": "MiniMaxAI/MiniMax-H3-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "llm_vision",
+          "embeddings_connectors"
+        ],
+        "defaults": {
+          "steps": 6,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "minimax-h3-ref2va",
+        "name": "MiniMax H3 Ref2VA",
+        "repo": "MiniMaxAI/MiniMax-H3",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "embeddings_connectors",
+          "vae",
+          "tae",
+          "audio_vae"
+        ],
+        "defaults": {
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1344,
+          "height": 768
+        }
+      },
+      {
+        "id": "minit2i",
+        "name": "MiniT2I",
+        "repo": "MiniT2I/MiniT2I",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 2.5,
+          "sampling_method": "euler",
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "moss-image-base",
+        "name": "MOSS Image Base",
+        "repo": "OpenMOSS-Team/MOSS-Image-Base",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "moss-image-sft",
+        "name": "MOSS Image SFT",
+        "repo": "OpenMOSS-Team/MOSS-Image-SFT",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "nucleus-image",
+        "name": "Nucleus Image (Sparse MoE)",
+        "repo": "NucleusAI/Nucleus-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 24,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler",
+          "width": 768,
+          "height": 768
+        }
+      },
+      {
+        "id": "ovis-image",
+        "name": "Ovis Image",
+        "repo": "ATH-MaaS/Ovis-Image-7B",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "p-h3-image",
+        "name": "P-H3-Image",
+        "repo": "PrunaAI/P-H3-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "llm_vision",
+          "embeddings_connectors"
+        ],
+        "defaults": {
+          "steps": 8,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "pid",
+        "name": "PiD (Flux / Z-Image VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-15",
+        "name": "PiD 1.5 (Flux / Z-Image VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-15-flux2",
+        "name": "PiD 1.5 (Flux.2 VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-15-qwen-image",
+        "name": "PiD 1.5 (Qwen Image VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-15-sd3",
+        "name": "PiD 1.5 (SD3 VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-flux2",
+        "name": "PiD (Flux.2 VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-qwen-image",
+        "name": "PiD (Qwen Image VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pid-sd3",
+        "name": "PiD (SD3 VAE)",
+        "repo": "nvidia/PiD",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "tokenizer",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 4,
+          "cfg_scale": 1,
+          "sampling_method": "lcm",
+          "width": 2048,
+          "height": 2048
+        }
+      },
+      {
+        "id": "pixart-alpha-1024",
+        "name": "PixArt Alpha XL 1024",
+        "repo": "PixArt-alpha/PixArt-XL-2-1024-MS",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "pixart-alpha-512",
+        "name": "PixArt Alpha XL 512",
+        "repo": "PixArt-alpha/PixArt-XL-2-512x512",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler",
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "pixart-sigma",
+        "name": "PixArt Sigma XL 1024",
+        "repo": "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "qwen-image",
+        "name": "Qwen Image",
+        "repo": "Qwen/Qwen-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "qwen-image-21",
+        "name": "Qwen Image 2.1",
+        "repo": "Qwen/Qwen-Image-2.1",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "qwen-image-21-turbo",
+        "name": "Qwen Image 2.1 Turbo",
+        "repo": "Qwen/Qwen-Image-2.1-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 8,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "qwen-image-edit",
+        "name": "Qwen Image Edit",
+        "repo": "Qwen/Qwen-Image-Edit",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "qwen-image-edit-2509",
+        "name": "Qwen Image Edit 2509",
+        "repo": "Qwen/Qwen-Image-Edit-2509",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "qwen-image-edit-2511",
+        "name": "Qwen Image Edit 2511",
+        "repo": "Qwen/Qwen-Image-Edit-2511",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "llm_vision",
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "qwen-image-layered",
+        "name": "Qwen Image Layered",
+        "repo": "Qwen/Qwen-Image-Layered",
+        "required_slots": [
+          "diffusion_model",
+          "llm",
+          "vae"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 640,
+          "height": 640
+        }
+      },
+      {
+        "id": "sd-turbo",
+        "name": "SD Turbo",
+        "repo": "stabilityai/sd-turbo",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 1,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sd1-checkpoint",
+        "name": "SD 1.x",
+        "repo": "CompVis/stable-diffusion-v1-4",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7.5,
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sd1-controlnet",
+        "name": "SD 1.5 ControlNet",
+        "repo": "lllyasviel/control_v11p_sd15_canny",
+        "required_slots": [
+          "model",
+          "control_net"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7.5,
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sd1-inpainting",
+        "name": "SD 1.5 Inpainting",
+        "repo": "",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7.5,
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sd2-512-checkpoint",
+        "name": "SD 2.1 512",
+        "repo": "",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7.5,
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sd2-768-checkpoint",
+        "name": "SD 2.1 768",
+        "repo": "",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7.5,
+          "width": 768,
+          "height": 768
+        }
+      },
+      {
+        "id": "sd2-inpainting",
+        "name": "SD 2 Inpainting",
+        "repo": "",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7.5,
+          "sampling_method": "euler_a",
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sd3-medium",
+        "name": "SD 3 Medium",
+        "repo": "stabilityai/stable-diffusion-3-medium-diffusers",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 7,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "sd35-large",
+        "name": "SD 3.5 Large",
+        "repo": "stabilityai/stable-diffusion-3.5-large",
+        "required_slots": [
+          "model",
+          "clip_l",
+          "clip_g",
+          "t5xxl"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "sd35-medium",
+        "name": "SD 3.5 Medium",
+        "repo": "stabilityai/stable-diffusion-3.5-medium",
+        "required_slots": [
+          "model",
+          "clip_l",
+          "clip_g",
+          "t5xxl"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "sdxl-checkpoint",
+        "name": "SDXL",
+        "repo": "stabilityai/stable-diffusion-xl-base-1.0",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "sdxl-controlnet",
+        "name": "SDXL ControlNet",
+        "repo": "diffusers/controlnet-canny-sdxl-1.0",
+        "required_slots": [
+          "model",
+          "control_net"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler_a",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "sdxl-inpainting",
+        "name": "SDXL Inpainting",
+        "repo": "diffusers/stable-diffusion-xl-1.0-inpainting-0.1",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 8,
+          "sampling_method": "euler_a",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "sdxl-turbo",
+        "name": "SDXL Turbo",
+        "repo": "stabilityai/sdxl-turbo",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 1,
+          "cfg_scale": 1,
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sdxs",
+        "name": "SDXS",
+        "repo": "IDKiro/sdxs-512-dreamshaper",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [
+          "vae"
+        ],
+        "defaults": {
+          "steps": 1,
+          "cfg_scale": 1,
+          "width": 512,
+          "height": 512
+        }
+      },
+      {
+        "id": "sefi-image",
+        "name": "SeFi Image 5B RL",
+        "repo": "SeFi-Image/SeFi-Image-5B-Base",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "sensenova-u15",
+        "name": "SenseNova U1.5",
+        "repo": "sensenova/SenseNova-U1.5-8B-MoT",
+        "required_slots": [
+          "model"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      },
+      {
+        "id": "wan21-flf2v",
+        "name": "Wan 2.1 FLF2V 14B",
+        "repo": "Wan-AI/Wan2.1-FLF2V-14B-720P",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl",
+          "clip_vision"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 720
+        }
+      },
+      {
+        "id": "wan21-i2v",
+        "name": "Wan 2.1 I2V",
+        "repo": "Wan-AI/Wan2.1-I2V-14B-480P",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae",
+          "clip_vision"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 832,
+          "height": 480
+        }
+      },
+      {
+        "id": "wan21-t2v",
+        "name": "Wan 2.1 T2V",
+        "repo": "Wan-AI/Wan2.1-T2V-14B",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 720
+        }
+      },
+      {
+        "id": "wan21-vace",
+        "name": "Wan 2.1 VACE 1.3B / 14B",
+        "repo": "Wan-AI/Wan2.1-VACE-14B",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 832,
+          "height": 480
+        }
+      },
+      {
+        "id": "wan22-i2v",
+        "name": "Wan 2.2 I2V A14B",
+        "repo": "Wan-AI/Wan2.2-I2V-A14B",
+        "required_slots": [
+          "diffusion_model",
+          "high_noise_diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3.5,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 720
+        }
+      },
+      {
+        "id": "wan22-s2v",
+        "name": "Wan 2.2 S2V 14B",
+        "repo": "Wan-AI/Wan2.2-S2V-14B",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl",
+          "audio_encoder"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4.5,
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "wan22-t2v",
+        "name": "Wan 2.2 T2V A14B",
+        "repo": "Wan-AI/Wan2.2-T2V-A14B",
+        "required_slots": [
+          "diffusion_model",
+          "high_noise_diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 3,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 720
+        }
+      },
+      {
+        "id": "wan22-ti2v-5b",
+        "name": "Wan 2.2 TI2V 5B",
+        "repo": "Wan-AI/Wan2.2-TI2V-5B",
+        "required_slots": [
+          "diffusion_model",
+          "t5xxl"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 5,
+          "sampling_method": "euler",
+          "width": 1280,
+          "height": 704
+        }
+      },
+      {
+        "id": "z-image",
+        "name": "Z-Image",
+        "repo": "Tongyi-MAI/Z-Image",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 20,
+          "cfg_scale": 4,
+          "sampling_method": "euler",
+          "width": 720,
+          "height": 1280
+        }
+      },
+      {
+        "id": "z-image-l2p",
+        "name": "Z-Image L2P",
+        "repo": "zhen-nan/L2P",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [],
+        "optional_slots": [],
+        "defaults": {
+          "sampling_method": "euler"
+        }
+      },
+      {
+        "id": "z-image-turbo",
+        "name": "Z-Image Turbo",
+        "repo": "Tongyi-MAI/Z-Image-Turbo",
+        "required_slots": [
+          "diffusion_model",
+          "llm"
+        ],
+        "required_any": [
+          [
+            "vae",
+            "tae"
+          ]
+        ],
+        "optional_slots": [
+          "vae",
+          "tae"
+        ],
+        "defaults": {
+          "steps": 9,
+          "cfg_scale": 1,
+          "sampling_method": "euler",
+          "width": 1024,
+          "height": 1024
+        }
+      }
+    ]
+  }
+}

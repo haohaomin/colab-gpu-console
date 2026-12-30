@@ -2549,6 +2549,8 @@ class TestV5ModelCatalogAndMatching(ConsoleServerTestBase):
         (fake_root / "private" / "logs").mkdir(parents=True, exist_ok=True)
         (fake_root / "private" / "credentials").mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo_root / "app" / "model_catalog.py", fake_root / "app" / "model_catalog.py")
+        shutil.copy2(repo_root / "app" / "engine_capabilities.py", fake_root / "app" / "engine_capabilities.py")
+        shutil.copy2(repo_root / "app" / "engine_capabilities.json", fake_root / "app" / "engine_capabilities.json")
         for fn in (
             "deploy-unified.sh",
             "render_unified_config.py",

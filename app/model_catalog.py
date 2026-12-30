@@ -25,6 +25,11 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+try:
+    from . import engine_capabilities as _eng_cap
+except ImportError:
+    import engine_capabilities as _eng_cap
+
 GIB = 1024 ** 3
 HF_API_BASE = "https://huggingface.co"
 HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -882,15 +887,13 @@ def _select_comfy_companions(repo_id, encoder_nodes, vae_nodes, drive_map):
     return selected
 
 
-def _repo_has_comfy_multicomponent_sd(sibling_paths):
-    """判断生图仓库是否同时具备可组装的 DiT 主干 + 文本编码器 + VAE（不要求 model_index.json）。"""
+def _collect_comfy_multicomponent_roles(sibling_paths):
+    """提取生图仓库中可组装的 ComfyUI 多组件角色集合。"""
     has_explicit_dit_dir = any(
         bool(set(_path_parent_segments(p)) & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"})
         for p in (sibling_paths or ())
     )
-    has_dit = False
-    has_enc = False
-    has_vae = False
+    roles = set()
     for p in (sibling_paths or ()):
         fname = Path(str(p or "")).name
         fmt = detect_model_format(fname)
@@ -899,13 +902,19 @@ def _repo_has_comfy_multicomponent_sd(sibling_paths):
         if is_sharded_gguf(fname) or is_sharded_safetensors(fname):
             continue
         role = _classify_comfy_component_role(p, has_explicit_dit_dir=has_explicit_dit_dir)
-        if role == "diffusion_model":
-            has_dit = True
-        elif role in ("clip_l", "clip_g", "t5xxl", "llm"):
-            has_enc = True
-        elif role == "vae":
-            has_vae = True
-    return has_dit and has_enc and has_vae
+        if role:
+            roles.add(role)
+    return roles
+
+
+def _repo_has_comfy_multicomponent_sd(sibling_paths):
+    """判断生图仓库是否同时具备可组装的 DiT 主干 + 文本编码器 + VAE（不要求 model_index.json）。"""
+    roles = _collect_comfy_multicomponent_roles(sibling_paths)
+    return (
+        "diffusion_model" in roles
+        and bool(roles & {"clip_l", "clip_g", "t5xxl", "llm"})
+        and "vae" in roles
+    )
 
 
 def _is_standalone_sd_checkpoint(repo_id, filename, modality, remote_path="", sibling_paths=None):
@@ -1339,6 +1348,7 @@ def clear_hf_meta_cache():
     """在 HF_TOKEN 变更或清空时立即失效元数据短期缓存，防止门控仓权限被旧缓存绕过。"""
     with HF_META_LOCK:
         HF_META_CACHE.clear()
+    _eng_cap.clear_header_probe_cache()
 
 
 def _get_cached_hf_asset_meta(repo, remote_path):
@@ -2383,12 +2393,15 @@ def _build_diffusers_variant_entries(repo, meta, tree, modality, drive_map):
         if not compat:
             usable = False
             unusable_reason = f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
+            avail = _eng_cap.build_availability_meta("EXCEEDS_MAX_VRAM", unusable_reason)
         else:
             usable = True
             unusable_reason = ""
+            avail = _eng_cap.build_availability_meta("READY")
 
+        pipeline_cls = _eng_cap.extract_diffusers_pipeline_class(meta)
         vlabel = _variant_display_label(vkey)
-        entries.append({
+        entry_obj = {
             "id": f"hf-{slugify_repo_variant(repo)}-{vkey}",
             "name": f"{repo.split('/')[-1]} · {vlabel}",
             "model_id": slug,
@@ -2411,6 +2424,11 @@ def _build_diffusers_variant_entries(repo, meta, tree, modality, drive_map):
             "compatible_gpus": compat,
             "usable": usable,
             "unusable_reason": unusable_reason,
+            "availability": avail["availability"],
+            "reason_code": avail["reason_code"],
+            "reason_category": avail["reason_category"],
+            "action_hint": avail["action_hint"],
+            "pipeline_class": pipeline_cls,
             "drive_status": d_status,
             "drive_label": drive_label,
             "drive_size": int(d_entry.get("size") or 0) if d_entry else 0,
@@ -2419,7 +2437,8 @@ def _build_diffusers_variant_entries(repo, meta, tree, modality, drive_map):
             "engine_args": engine_args,
             "assets": [asset],
             "max_context": 32768,
-        })
+        }
+        entries.append(entry_obj)
     return entries
 
 
@@ -2470,11 +2489,32 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
                 standalone_safetensors.append(rname)
 
     has_diffusers = has_model_index and modality in ("image", "video")
-    has_comfy_multicomponent = (
-        (not has_diffusers)
-        and modality == "image"
-        and _repo_has_comfy_multicomponent_sd(sibling_paths)
+    pipeline_class = _eng_cap.extract_diffusers_pipeline_class(repo) if has_diffusers else ""
+    pipeline_unsupported = False
+    if has_diffusers and pipeline_class:
+        pipe_ok, _ = _eng_cap.is_vllm_omni_pipeline_supported(pipeline_class)
+        if not pipe_ok:
+            pipeline_unsupported = True
+    comfy_roles = (
+        _collect_comfy_multicomponent_roles(sibling_paths)
+        if (not has_diffusers) and modality == "image"
+        else set()
     )
+    has_comfy_multicomponent = (
+        "diffusion_model" in comfy_roles
+        and bool(comfy_roles & {"clip_l", "clip_g", "t5xxl", "llm"})
+        and "vae" in comfy_roles
+    )
+    comfy_recipe_missing_reason = ""
+    if has_comfy_multicomponent:
+        matched_search_recipe = _eng_cap.match_sd_recipe(repo_id)
+        if matched_search_recipe:
+            missing_search_slots = _eng_cap.check_sd_recipe_slots(matched_search_recipe, comfy_roles)
+            if missing_search_slots:
+                has_comfy_multicomponent = False
+                comfy_recipe_missing_reason = (
+                    f"缺少 {matched_search_recipe['name']} Recipe 必选组件：{', '.join(missing_search_slots)}"
+                )
     has_explicit_dit_dir = any(
         bool(set(_path_parent_segments(p)) & {"diffusion_models", "diffusion_model", "unet", "transformer", "transformers"})
         for p in sibling_paths
@@ -2546,47 +2586,73 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
 
     trap_type = ""
     requires_hf_token = bool(is_gated or is_private)
+    reason_code = "READY"
+    custom_hint = ""
 
     if (is_gated or is_private) and not has_token:
         blocked = True
         usable = False
         trap_type = "gated"
+        reason_code = "GATED_NO_TOKEN"
         reason = "受限/门控模型：可在账号与云盘配置可选 HF_TOKEN 并同意协议后解锁"
     elif lora_trap:
         blocked = True
         usable = False
         trap_type = "lora"
+        reason_code = "LORA_OR_ADAPTER"
         reason = "检测到为 LoRA 补丁权重，无法单独部署"
+    elif has_diffusers and fmt in ("all", "diffusers") and pipeline_unsupported:
+        blocked = True
+        usable = False
+        trap_type = "unsupported_pipeline"
+        reason_code = "UNSUPPORTED_PIPELINE"
+        reason = f"Diffusers Pipeline「{pipeline_class}」暂不在当前 vLLM-Omni 支持清单中"
+        custom_hint = "请搜索 vLLM-Omni 支持的 Diffusers 仓库，或改选 sd.cpp 支持的 Comfy-Org 生图仓库"
     elif has_diffusers and fmt in ("all", "diffusers"):
         blocked = False
         usable = True
+        reason_code = "READY"
         reason = ""
     elif modality in ("image", "video") and (gguf_files or safetensors_files) and not has_diffusers and not (usable_formats & {"gguf", "safetensors"}):
         blocked = True
         usable = False
         trap_type = "incomplete_diffusion"
+        reason_code = "MISSING_COMPANION_IN_REPO"
         if modality == "video":
             reason = "缺少配套文本编码器/VAE 组件（视频模型需官方 Diffusers 仓库以 vLLM-Omni 运行）"
+        elif comfy_recipe_missing_reason:
+            reason = comfy_recipe_missing_reason
         else:
             reason = "属于多组件拆分 DiT 主干且缺少配套文本编码器/VAE，暂无法单独使用 sd.cpp 一键部署"
     elif not detected_formats:
         blocked = True
         usable = False
         if fmt == "diffusers":
+            reason_code = "NO_DEPLOYABLE_WEIGHTS"
             reason = "未包含 model_index.json，非官方 Diffusers 仓库"
         elif fmt == "safetensors":
+            reason_code = "NO_DEPLOYABLE_WEIGHTS"
             reason = "无独立可部署的生图单文件 .safetensors 权重"
+        elif safetensors_files and modality in ("text", "vision"):
+            reason_code = "RAW_TRANSFORMERS_WEIGHTS"
+            reason = "仅含原始未量化 Transformers .safetensors 权重，暂不支持直接部署"
+            custom_hint = "请加关键词 GGUF 或 NInfer 搜索同模型的量化仓库"
         else:
+            reason_code = "NO_DEPLOYABLE_WEIGHTS"
             reason = "无 .gguf/.ninfer 权重（暂不支持原始 safetensors）"
     elif usable_file_count <= 0:
         blocked = True
         usable = False
         trap_type = "sharded"
+        reason_code = "SHARDED_WEIGHTS"
         reason = "仅含多分片权重，暂不支持单机直接加载"
     else:
         blocked = False
         usable = True
+        reason_code = "READY"
         reason = ""
+
+    avail = _eng_cap.build_availability_meta(reason_code, reason, custom_hint)
 
     return {
         "repo": repo_id,
@@ -2601,11 +2667,16 @@ def _evaluate_hf_search_repo(repo, fmt, drive_map, hf_token=""):
         "modality_label": mod_meta["label"],
         "modality_short": mod_meta["short"],
         "engine": rec_engine,
+        "pipeline_class": pipeline_class,
         "trap_type": trap_type,
         "usable": usable,
         "blocked": blocked,
         "blocked_reason": reason,
         "unusable_reason": reason,
+        "availability": avail["availability"],
+        "reason_code": avail["reason_code"],
+        "reason_category": avail["reason_category"],
+        "action_hint": avail["action_hint"],
         "formats": sorted(detected_formats),
         "file_count": len(matched_file_names),
         "usable_file_count": usable_file_count,
@@ -2828,8 +2899,24 @@ def _build_comfy_multicomponent_sd_entries(repo, meta, tree, modality, drive_map
             d_status = "miss"
             drive_label = "Drive 未缓存 · 首次从 HF 下载全套组件"
 
-        usable = bool(compat)
-        unusable_reason = "" if usable else f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
+        matched_recipe = _eng_cap.match_sd_recipe(repo, dit["name"])
+        present_roles = {str(a.get("role") or "") for a in bundle_assets}
+        missing_recipe_slots = _eng_cap.check_sd_recipe_slots(matched_recipe, present_roles) if matched_recipe else []
+        comp_summary = "DiT + " + " + ".join(c["role"] for c in companions)
+
+        if missing_recipe_slots:
+            usable = False
+            unusable_reason = f"缺少 {matched_recipe['name']} Recipe 必选组件：{', '.join(missing_recipe_slots)}"
+            avail = _eng_cap.build_availability_meta("MISSING_COMPANION_IN_REPO", unusable_reason)
+        elif not compat:
+            usable = False
+            unusable_reason = f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
+            avail = _eng_cap.build_availability_meta("EXCEEDS_MAX_VRAM", unusable_reason)
+        else:
+            usable = True
+            unusable_reason = ""
+            avail = _eng_cap.build_availability_meta("READY")
+
         entries.append({
             "id": f"hf-{slugify_model_id(repo)}-{slugify_model_id(dit['name'])}",
             "name": f"{repo.split('/')[-1]} / {dit['name']}（全套组件）",
@@ -2850,6 +2937,12 @@ def _build_comfy_multicomponent_sd_entries(repo, meta, tree, modality, drive_map
             "compatible_gpus": compat,
             "usable": usable,
             "unusable_reason": unusable_reason,
+            "availability": avail["availability"],
+            "reason_code": avail["reason_code"],
+            "reason_category": avail["reason_category"],
+            "action_hint": avail["action_hint"],
+            "recipe_id": matched_recipe["id"] if matched_recipe else "",
+            "component_summary": comp_summary,
             "drive_status": d_status,
             "drive_label": drive_label,
             "drive_size": drive_total,
@@ -2980,8 +3073,35 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
         }
 
     entries = []
-    # 2. 官方 Diffusers 图片/视频仓：按精度变体聚合为独立 vllm-omni 条目
+    # 2. 官方 Diffusers 图片/视频仓：先校验 Pipeline _class_name 是否受当前 vLLM-Omni 支持，再按精度变体聚合
     if has_model_index and modality in ("image", "video"):
+        diff_pipe_cls = _eng_cap.extract_diffusers_pipeline_class(meta)
+        pipe_supported = True
+        if diff_pipe_cls:
+            pipe_supported, _ = _eng_cap.is_vllm_omni_pipeline_supported(diff_pipe_cls)
+        if not pipe_supported:
+            avail_unsup = _eng_cap.build_availability_meta(
+                "UNSUPPORTED_PIPELINE",
+                f"Diffusers Pipeline「{diff_pipe_cls}」暂不在当前 vLLM-Omni 支持清单中",
+            )
+            return {
+                "ok": True,
+                "repo": repo,
+                "gated": is_gated,
+                "requires_hf_token": bool(is_gated or is_private),
+                "modality": mod_meta["id"],
+                "modality_icon": mod_meta["icon"],
+                "modality_label": mod_meta["label"],
+                "modality_short": mod_meta["short"],
+                "pipeline_class": diff_pipe_cls,
+                "trap_type": "unsupported_pipeline",
+                "availability": avail_unsup["availability"],
+                "reason_code": avail_unsup["reason_code"],
+                "reason_category": avail_unsup["reason_category"],
+                "action_hint": avail_unsup["action_hint"],
+                "files": [],
+                "msg": f"Diffusers Pipeline「{diff_pipe_cls}」暂不在当前 vLLM-Omni 支持清单中",
+            }
         entries.extend(_build_diffusers_variant_entries(repo, meta, tree, modality, drive_map))
 
     # 2.5 ComfyUI 拆分多组件生图仓（diffusion_models/ + text_encoders/ + vae/）：自动组装为完整 sd.cpp 多资产条目
@@ -3042,12 +3162,27 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
 
         is_sharded = is_sharded_gguf(fname) or is_sharded_safetensors(fname)
         incomplete_diffusion_reason = ""
+        header_lora_reason = ""
+        header_verified = False
         if fmt in ("gguf", "safetensors") and modality in ("image", "video") and not has_model_index:
             if modality == "video":
                 incomplete_diffusion_reason = "缺少配套文本编码器/VAE 组件（视频模型需官方 Diffusers 仓库以 vLLM-Omni 运行）"
             elif not _is_standalone_sd_checkpoint(repo, fname, modality, remote_path=rpath, sibling_paths=tree_paths):
                 # 未进入 comfy_bundled_paths 且非单文件完整 Checkpoint：统一标为缺伴生组件禁选
                 incomplete_diffusion_reason = "属于多组件拆分 DiT 主干且缺少配套文本编码器/VAE，暂无法单独使用 sd.cpp 一键部署"
+            elif fmt == "safetensors" and not (_SD_STANDALONE_CKPT_RE.search(fname.lower()) or _SD_STANDALONE_CKPT_RE.search(repo.lower())):
+                # 对未命中传统 SDXL/SD1.5 名称的陌生单文件 .safetensors，执行毫秒级 64KB Range 头探测
+                probe = _eng_cap.probe_safetensors_header(repo, rpath, hf_token=token)
+                if probe.get("ok"):
+                    pkind = probe.get("kind")
+                    if pkind in ("vae", "text_encoder"):
+                        continue
+                    if pkind == "lora":
+                        header_lora_reason = "文件头检测到为 LoRA 补丁权重，无法单独部署"
+                    elif pkind == "dit_backbone":
+                        incomplete_diffusion_reason = "文件头检测到为裸 DiT 主干（缺内置 VAE/文本编码器），暂无法单文件部署"
+                    elif pkind == "standalone_checkpoint":
+                        header_verified = True
 
         engine = infer_engine(fmt, fname, modality=modality)
         min_vram = estimate_min_vram_gb(size, fmt, modality=modality, engine=engine)
@@ -3070,15 +3205,23 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
         if is_sharded:
             usable = False
             unusable_reason = "多分片权重，暂不支持单机直接加载"
+            avail = _eng_cap.build_availability_meta("SHARDED_WEIGHTS", unusable_reason)
+        elif header_lora_reason:
+            usable = False
+            unusable_reason = header_lora_reason
+            avail = _eng_cap.build_availability_meta("LORA_OR_ADAPTER", unusable_reason)
         elif incomplete_diffusion_reason:
             usable = False
             unusable_reason = incomplete_diffusion_reason
+            avail = _eng_cap.build_availability_meta("MISSING_COMPANION_IN_REPO", unusable_reason)
         elif not compat:
             usable = False
             unusable_reason = f"需 ≥{min_vram}G 显存，超出最大显卡 96G"
+            avail = _eng_cap.build_availability_meta("EXCEEDS_MAX_VRAM", unusable_reason)
         else:
             usable = True
             unusable_reason = ""
+            avail = _eng_cap.build_availability_meta("READY")
 
         entries.append({
             "id": f"hf-{slugify_model_id(repo)}-{slugify_model_id(fname)}",
@@ -3100,6 +3243,11 @@ def list_hf_model_files(repo_id, drive_files_by_name=None, hf_token=""):
             "compatible_gpus": compat,
             "usable": usable,
             "unusable_reason": unusable_reason,
+            "availability": avail["availability"],
+            "reason_code": avail["reason_code"],
+            "reason_category": avail["reason_category"],
+            "action_hint": avail["action_hint"],
+            "header_verified": header_verified,
             "drive_status": d_status,
             "drive_label": drive_label,
             "drive_size": int(d_entry.get("size") or 0) if d_entry else 0,
@@ -3226,16 +3374,31 @@ def evaluate_strict_match(selected_model, gpu_pool, drive_files_by_name=None, st
         })
 
     errors = []
+    legacy_needs_upgrade = False
+    match_reason_code = "READY"
+    completeness = validate_sd_cpp_model_completeness(model)
+    if not completeness["complete"]:
+        errors.append(completeness["error"])
+        legacy_needs_upgrade = bool(completeness.get("legacy_needs_upgrade"))
+        match_reason_code = completeness.get("reason_code") or "MISSING_COMPANION_IN_REPO"
     if int(model.get("size_bytes") or 0) <= 0:
         errors.append("模型缺少精确字节大小，无法进行严格显存校验")
     if any(is_sharded_gguf(a.get("name")) for a in (model.get("assets") or [])):
         errors.append("暂不支持多文件分片 GGUF，请选择单文件量化权重")
+        if match_reason_code == "READY":
+            match_reason_code = "SHARDED_WEIGHTS"
     if not compatible_ids:
         errors.append(f"当前模型需要 {min_vram} GB 显存（引擎 {engine}），超出所有可用 Colab GPU 规格")
+        if match_reason_code == "READY":
+            match_reason_code = "EXCEEDS_MAX_VRAM"
     if not ordered_pool:
         errors.append("请至少勾选 1 种兼容的目标 GPU 机型")
     if incompatible_selected:
         errors.append("已勾选不兼容机型（严格不降级）：" + "；".join(incompatible_selected))
+        if match_reason_code == "READY":
+            match_reason_code = "VRAM_NEED_HIGHER_GPU"
+
+    avail = _eng_cap.build_availability_meta(match_reason_code, errors[0] if errors else "")
 
     rate_limit_note = ""
     if len(ordered_pool) >= 3:
@@ -3247,11 +3410,109 @@ def evaluate_strict_match(selected_model, gpu_pool, drive_files_by_name=None, st
     return {
         "valid": len(errors) == 0,
         "errors": errors,
+        "legacy_needs_upgrade": legacy_needs_upgrade,
+        "availability": avail["availability"],
+        "reason_code": avail["reason_code"],
+        "reason_category": avail["reason_category"],
+        "action_hint": avail["action_hint"],
         "model": model,
         "gpu_pool": ordered_pool,
         "recommended_gpus": compatible_ids,
         "gpu_matrix": matrix,
         "rate_limit_note": rate_limit_note,
+    }
+
+
+def validate_sd_cpp_model_completeness(model):
+    """统一校验 sd.cpp 模型的组件完整性，防止存量旧单文件拆分 DiT 配置绕过搜索页直接部署导致运行期 500。"""
+    if not isinstance(model, dict) or model.get("engine") != "sd.cpp":
+        return {"complete": True, "legacy_needs_upgrade": False, "reason_code": "READY", "error": ""}
+    assets = [a for a in (model.get("assets") or []) if isinstance(a, dict)]
+    if not assets:
+        return {
+            "complete": False,
+            "legacy_needs_upgrade": False,
+            "reason_code": "NO_DEPLOYABLE_WEIGHTS",
+            "error": "sd.cpp 模型缺少有效资产文件",
+        }
+    roles = {str(a.get("role") or "model").strip().lower() for a in assets}
+    enc_roles = {"clip", "clip_l", "clip_g", "t5", "t5xxl", "llm"}
+    repo = str(model.get("repo") or "").strip()
+    primary = assets[0]
+    pname = str(primary.get("name") or model.get("file") or "")
+    prpath = str(primary.get("remote_path") or pname)
+    modality = str(model.get("modality") or "image")
+
+    if "diffusion_model" in roles:
+        missing = []
+        if not (roles & enc_roles):
+            missing.append("文本编码器（llm/clip/t5）")
+        if "vae" not in roles:
+            missing.append("VAE")
+        recipe = _eng_cap.match_sd_recipe(repo, pname)
+        if recipe:
+            for mslot in _eng_cap.check_sd_recipe_slots(recipe, roles):
+                if mslot not in missing:
+                    missing.append(mslot)
+        if missing:
+            return {
+                "complete": False,
+                "legacy_needs_upgrade": bool(repo),
+                "reason_code": "LEGACY_CONFIG_NEEDS_UPGRADE" if repo else "MISSING_COMPANION_IN_REPO",
+                "error": f"sd.cpp 多组件模型缺少必需组件（{', '.join(missing)}），无法正常出图；请重新选择带「全套组件」的条目",
+            }
+        return {"complete": True, "legacy_needs_upgrade": False, "reason_code": "READY", "error": ""}
+
+    # 单文件 model 角色：若缺乏任一伴生组件（缺编码器或缺 VAE）且属于拆分 DiT 主干，强拦截
+    if not (roles & enc_roles) or "vae" not in roles:
+        if not _is_standalone_sd_checkpoint(repo, pname, modality, remote_path=prpath):
+            return {
+                "complete": False,
+                "legacy_needs_upgrade": bool(repo),
+                "reason_code": "LEGACY_CONFIG_NEEDS_UPGRADE" if repo else "MISSING_COMPANION_IN_REPO",
+                "error": (
+                    f"检测到「{pname}」属于多组件拆分 DiT 主干，但当前配置缺少配套文本编码器或 VAE（直接部署会出图报 500）；"
+                    + ("请点击「一键自动升级为全套组件」或在 HF 搜索中重新选择带「全套组件」的条目" if repo else "请选用完整单文件 Checkpoint 或带全套组件的仓库")
+                ),
+            }
+    return {"complete": True, "legacy_needs_upgrade": False, "reason_code": "READY", "error": ""}
+
+
+def upgrade_legacy_selected_model(raw_model, drive_files_by_name=None, hf_token=""):
+    """将历史遗留的单文件拆分 DiT 配置（含 repo）自动升级为最新组装的完整多组件条目。"""
+    norm = normalize_selected_model(raw_model, drive_files_by_name=drive_files_by_name, strict=False)
+    if not norm:
+        return {"ok": False, "msg": "当前未选择可升级的模型"}
+    comp = validate_sd_cpp_model_completeness(norm)
+    if comp["complete"]:
+        return {"ok": True, "upgraded": False, "model": norm, "msg": "当前模型组件已齐全，无需升级"}
+    repo = str(norm.get("repo") or "").strip()
+    if not repo or not HF_REPO_RE.match(repo):
+        return {"ok": False, "msg": "当前模型缺少有效的 Hugging Face 仓库来源，请在搜索中重新选择带「全套组件」的模型"}
+    listed = list_hf_model_files(repo, drive_files_by_name=drive_files_by_name, hf_token=hf_token)
+    if not listed.get("ok"):
+        return {"ok": False, "msg": listed.get("msg") or f"拉取仓库 {repo} 失败"}
+    target_file = str(norm.get("file") or "").strip()
+    candidates = [f for f in (listed.get("files") or []) if f.get("usable")]
+    matched = next((f for f in candidates if str(f.get("file") or "") == target_file), None)
+    if matched is None and len(candidates) == 1:
+        matched = candidates[0]
+    if not matched:
+        return {
+            "ok": False,
+            "msg": f"仓库 {repo} 中未找到与「{target_file}」匹配的可一键部署全套组件，请手动更换模型仓库",
+        }
+    upgraded = dict(matched)
+    if norm.get("model_id"):
+        upgraded["model_id"] = norm["model_id"]
+    if norm.get("aliases"):
+        upgraded["aliases"] = list(norm["aliases"])
+    final_model = normalize_selected_model(upgraded, drive_files_by_name=drive_files_by_name, strict=True)
+    return {
+        "ok": True,
+        "upgraded": True,
+        "model": final_model,
+        "msg": f"已自动升级为完整多组件配置：{final_model['name']}（共 {len(final_model.get('assets') or [])} 个组件）",
     }
 
 

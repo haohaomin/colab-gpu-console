@@ -48,7 +48,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.6.0"
+APP_VERSION = "6.7.0"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -10990,6 +10990,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_match_preview(data)
             return
 
+        if url.path == "/api/model/upgrade":
+            self.handle_api_model_upgrade(data)
+            return
+
         if url.path == "/api/update/apply":
             if is_dev_test_mode():
                 self.send_json(
@@ -12287,6 +12291,43 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         self.send_json({
             **res,
             "msg": (f"预演完成：预计清理 {res['matched']} 条终态记录" if dry_run else f"清理完成：已删除 {res['deleted']} 条终态记录"),
+        })
+
+    def handle_api_model_upgrade(self, data):
+        cfg = load_config()
+        drive = _build_drive_catalog(force=False, nonblocking=True)
+        selected_model = data.get("selectedModel") if isinstance(data.get("selectedModel"), dict) else cfg.get("selectedModel")
+        gpu_pool = data.get("gpuPool") if isinstance(data.get("gpuPool"), list) else cfg.get("gpuPool")
+        hf_token = _resolve_hf_token()
+        try:
+            res = model_catalog.upgrade_legacy_selected_model(
+                selected_model,
+                drive_files_by_name=drive["files_by_name"],
+                hf_token=hf_token,
+            )
+        except ValueError as exc:
+            self.send_json({"ok": False, "msg": str(exc)}, status=400)
+            return
+        if not res.get("ok"):
+            self.send_json(res, status=400)
+            return
+        upgraded_model = res["model"]
+        try:
+            match = model_catalog.evaluate_strict_match(
+                upgraded_model,
+                gpu_pool,
+                drive_files_by_name=drive["files_by_name"],
+                strict=True,
+            )
+        except ValueError as exc:
+            self.send_json({"ok": False, "msg": str(exc)}, status=400)
+            return
+        self.send_json({
+            "ok": True,
+            "upgraded": bool(res.get("upgraded")),
+            "msg": res.get("msg") or "",
+            "model": upgraded_model,
+            "match": match,
         })
 
     def handle_api_remote_logs(self, query):

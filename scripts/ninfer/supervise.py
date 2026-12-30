@@ -134,7 +134,7 @@ def resolve_serve_command(content_dir="/content"):
         if ea.get("vae_on_cpu"):
             cmd.append("--vae-on-cpu")
         if ea.get("diffusion_fa"):
-            cmd.append("--diffusion-fa")
+            cmd += ["--attn-type", "off,diffusion=flash"]
         if ea.get("threads") is not None:
             cmd += ["-t", str(ea["threads"])]
         return cmd, env

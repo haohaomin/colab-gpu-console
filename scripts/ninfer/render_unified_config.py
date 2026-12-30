@@ -389,6 +389,15 @@ def _render_sd_cpp(spec: dict, out_dir: Path, api_token: str, model_id: str) -> 
 
     if not model_path and not diffusion_model_path:
         sys.exit("sd.cpp 至少需要 model 或 diffusion_model 角色资产")
+    if diffusion_model_path and not model_path:
+        has_enc = bool(clip_l_path or clip_g_path or t5_path or llm_path)
+        if not has_enc or not vae_path:
+            missing_parts = []
+            if not has_enc:
+                missing_parts.append("文本编码器（llm/clip/t5）")
+            if not vae_path:
+                missing_parts.append("VAE")
+            sys.exit(f"sd.cpp 多组件 diffusion_model 缺少必需组件：{'、'.join(missing_parts)}（已拦截防止假上线）")
 
     sd_cfg = {
         "model_path": model_path,
