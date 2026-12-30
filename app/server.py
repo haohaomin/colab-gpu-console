@@ -47,7 +47,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.5.0"
+APP_VERSION = "6.5.1"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -1501,6 +1501,43 @@ def list_active_slot_workers():
         if p:
             active[sid] = p
     return active
+
+
+def _configured_slot_ids(cfg):
+    """返回当前配置中有效的槽位编号集合（1..MAX_MACHINES）。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    machines = cfg.get("machines")
+    if isinstance(machines, list) and machines:
+        ids = set()
+        for idx, item in enumerate(machines[:MAX_MACHINES], start=1):
+            raw_sid = item.get("slot_id", idx) if isinstance(item, dict) else idx
+            ids.add(clamp_int(raw_sid, 1, MAX_MACHINES, idx))
+        return ids
+    n = clamp_int(cfg.get("targetMachines", 1), 1, MAX_MACHINES, 1)
+    return set(range(1, n + 1))
+
+
+def _cleanup_orphan_slot_files(cfg=None, assume_locked=False):
+    """缩减机器或删除账号后，安全清理已移出配置且无存活进程的残留槽位文件。"""
+    def _do():
+        # 在 SLOT_OP_LOCK 内优先重读最新落盘配置（锁序 SLOT_OP_LOCK -> _CONFIG_LOCK），避免锁外过期快照 TOCTOU 误删刚扩容槽位
+        effective_cfg = load_config() if CONFIG_FILE.is_file() else cfg
+        configured_ids = _configured_slot_ids(effective_cfg)
+        active_workers = list_active_slot_workers()
+        for sid in range(1, MAX_MACHINES + 1):
+            if sid in configured_ids or sid in active_workers:
+                continue
+            for fname in (f"slot-{sid}.status.json", f"slot-{sid}.plan.json", f"slot-{sid}.paused"):
+                try:
+                    (PRIVATE_DIR / fname).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if assume_locked:
+        _do()
+    else:
+        with SLOT_OP_LOCK:
+            _do()
 
 
 def _get_running_slot_account_id(slot_id):
@@ -4372,6 +4409,7 @@ def delete_colab_account_safe(account_id, abort_if_bound=False):
                     cur_cfg["machines"] = kept_ms
                     cur_cfg["targetMachines"] = len(kept_ms)
                     save_config(cur_cfg)
+                    _cleanup_orphan_slot_files(cur_cfg, assume_locked=True)
                 _append_window_log(msg)
     return {"ok": ok, "msg": msg, "accounts": get_accounts_overview(load_config())}
 
@@ -7693,11 +7731,14 @@ def stop_orphan_session(endpoint, account_id="default"):
 def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, keepalive_info, phase_raw="", pos=0, deploy_substage=""):
     """构建统一的多机集群槽位视图（优先聚合独立单槽 slot-*.status.json，其次兼容 cluster-slots.json 与单机视图）。"""
     active_workers = list_active_slot_workers()
+    configured_ids = _configured_slot_ids(cfg)
     indep_slots = []
     has_indep_files = False
     for sid in range(1, MAX_MACHINES + 1):
         st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
         wpid = active_workers.get(sid)
+        if not wpid and sid not in configured_ids:
+            continue
         if st_path.is_file() or wpid:
             has_indep_files = True
             sdata = {}
@@ -7735,8 +7776,8 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
             indep_slots.append(item)
 
     if has_indep_files and (active_workers or any(x.get("state") in ("online", "deploying", "acquiring", "paused", "quota_cap", "circuit_open", "blocked") for x in indep_slots)):
-        cfg_n = len(cfg.get("machines") or []) if isinstance(cfg.get("machines"), list) and cfg.get("machines") else int(cfg.get("targetMachines") or 1)
-        total_n = max(cfg_n, max((x["slot_id"] for x in indep_slots), default=1))
+        total_ids = configured_ids | {x["slot_id"] for x in indep_slots}
+        total_n = max(1, min(MAX_MACHINES, len(total_ids)))
         return {
             "mode": "independent_slots",
             "target_machines": total_n,
@@ -10404,6 +10445,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(candidate.get("machines"), list) and len(candidate["machines"]) == 1 and not candidate["machines"][0].get("keepaliveOnly"):
                 candidate["machines"][0]["selectedModel"] = match["model"]
             saved = save_config(candidate)
+            _cleanup_orphan_slot_files(saved)
             id_warnings = detect_model_id_conflicts(saved.get("machines"))
             save_msg = (
                 f"策略配置已保存（注意：{'；'.join(id_warnings)}）"
@@ -10754,6 +10796,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         self.send_json({"ok": False, "msg": str(exc)}, status=400)
                         return
                     cfg = save_config(candidate)
+                    _cleanup_orphan_slot_files(cfg)
                 else:
                     match = model_catalog.evaluate_strict_match(
                         cfg.get("selectedModel"),
@@ -10948,6 +10991,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "msg": str(exc)}, status=400)
                     return
                 cfg = save_config(candidate)
+                _cleanup_orphan_slot_files(cfg)
                 pid, _ = get_running_process()
                 cloud_now = get_cloud_sessions(force=False)
                 usage_now = get_colab_usage(force=False)
@@ -11367,13 +11411,16 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 return
             if ok and isinstance(data.get("config"), dict):
                 cand_ms = candidate_cfg.get("machines") if isinstance(candidate_cfg.get("machines"), list) else []
+                saved_slot_cfg = None
                 if _uses_multi_account_or_hetero(cand_ms):
                     drive_files_v = _get_drive_scan(force=False, nonblocking=True).get("files") or []
                     all_ok_v, _, _ = evaluate_machines_config(cand_ms, {f["name"]: f for f in drive_files_v}, strict=False, verify_remote_hf=False)
                     if all_ok_v:
-                        save_config(candidate_cfg)
+                        saved_slot_cfg = save_config(candidate_cfg)
                 else:
-                    save_config(candidate_cfg)
+                    saved_slot_cfg = save_config(candidate_cfg)
+                if saved_slot_cfg is not None:
+                    _cleanup_orphan_slot_files(saved_slot_cfg)
             self.send_json({"ok": ok, "slot_id": sid, "msg": msg}, status=st_code)
             return
 
@@ -11412,13 +11459,16 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     errors.append(f"机器 #{sid}：{msg}")
             if started and isinstance(data.get("config"), dict):
                 cand_ms = candidate_cfg.get("machines") if isinstance(candidate_cfg.get("machines"), list) else []
+                saved_slots_cfg = None
                 if _uses_multi_account_or_hetero(cand_ms):
                     drive_files_v = _get_drive_scan(force=False, nonblocking=True).get("files") or []
                     all_ok_v, _, _ = evaluate_machines_config(cand_ms, {f["name"]: f for f in drive_files_v}, strict=False, verify_remote_hf=False)
                     if all_ok_v:
-                        save_config(candidate_cfg)
+                        saved_slots_cfg = save_config(candidate_cfg)
                 else:
-                    save_config(candidate_cfg)
+                    saved_slots_cfg = save_config(candidate_cfg)
+                if saved_slots_cfg is not None:
+                    _cleanup_orphan_slot_files(saved_slots_cfg)
             if not started and errors:
                 self.send_json({"ok": False, "started": started, "skipped": skipped, "errors": errors, "msg": "；".join(errors)}, status=400)
                 return
@@ -11483,6 +11533,8 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         ]
                         candidate_cfg["targetMachines"] = len(candidate_cfg["machines"])
                     candidate_cfg = save_config(candidate_cfg)
+                # 在释放 _CONFIG_LOCK 之后清理过期槽位文件，严守 SLOT_OP_LOCK -> _CONFIG_LOCK 锁序防死锁
+                _cleanup_orphan_slot_files(candidate_cfg)
             else:
                 candidate_cfg = load_config()
             slot_override = data.get("slot_config") if isinstance(data.get("slot_config"), dict) else None

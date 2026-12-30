@@ -268,6 +268,212 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
         self.assertEqual(slot1["session"], "g4-ninfer")
         self.assertEqual(slot1["gpu_short"], "G4 96G")
 
+    def test_read_cluster_slots_filters_deleted_slot_and_cleanup_orphan_files(self):
+        """已删机器残留的 slot-2.status.json 不得污染槽位视图与 target_machines，且缩减配置应清理过期文件。"""
+        cfg_one = server.normalize_config({
+            "machines": [{
+                "slot_id": 1,
+                "label": "机器 #1",
+                "accountId": "default",
+                "gpuPool": ["g4", "h100", "a100"],
+                "keepaliveOnly": True,
+            }],
+        })
+        (self.private_dir / "slot-1.status.json").write_text(
+            json.dumps({"slot_id": 1, "state": "acquiring", "gpu_pool": ["g4", "h100", "a100"], "model_name": "Wan2.2"}),
+            encoding="utf-8",
+        )
+        (self.private_dir / "slot-2.status.json").write_text(
+            json.dumps({"slot_id": 2, "state": "stopped", "gpu_pool": ["h100", "a100"], "model_name": "Wan2.2-old"}),
+            encoding="utf-8",
+        )
+        (self.private_dir / "slot-2.plan.json").write_text("{}", encoding="utf-8")
+        (self.private_dir / "slot-2.paused").write_text("1", encoding="utf-8")
+
+        with mock.patch.object(server, "list_active_slot_workers", return_value={1: 43210}):
+            cluster = server.read_cluster_slots(
+                pid=None,
+                cfg=cfg_one,
+                runtime_meta=None,
+                machine_items=[],
+                public_health={"known": True, "ok": False, "code": 502},
+                keepalive_info={},
+            )
+            self.assertEqual(cluster["mode"], "independent_slots")
+            self.assertEqual(cluster["target_machines"], 1)
+            self.assertEqual(cluster["acquiring_count"], 1)
+            self.assertEqual([s["slot_id"] for s in cluster["slots"]], [1])
+
+            # 已删槽位残留 quota_cap/circuit_open/blocked 且无存活进程时同样不得污染视图
+            (self.private_dir / "slot-2.status.json").write_text(
+                json.dumps({"slot_id": 2, "state": "quota_cap", "quota_cap": True, "gpu_pool": ["a100"]}),
+                encoding="utf-8",
+            )
+            cluster_drop_qc = server.read_cluster_slots(
+                pid=None,
+                cfg=cfg_one,
+                runtime_meta=None,
+                machine_items=[],
+                public_health={"known": True, "ok": False, "code": 502},
+                keepalive_info={},
+            )
+            self.assertEqual(cluster_drop_qc["target_machines"], 1)
+            self.assertEqual([s["slot_id"] for s in cluster_drop_qc["slots"]], [1])
+
+            # 配置仍是 2 台时，已停止或 quota_cap 的 slot-2 必须保留且不被误清理
+            cfg_two = server.normalize_config({
+                "machines": [
+                    {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "keepaliveOnly": True},
+                    {"slot_id": 2, "label": "机器 #2", "accountId": "acct2", "gpuPool": ["a100"], "keepaliveOnly": True},
+                ],
+            })
+            cluster_two = server.read_cluster_slots(
+                pid=None,
+                cfg=cfg_two,
+                runtime_meta=None,
+                machine_items=[],
+                public_health={"known": True, "ok": False, "code": 502},
+                keepalive_info={},
+            )
+            self.assertEqual(cluster_two["target_machines"], 2)
+            self.assertEqual([s["slot_id"] for s in cluster_two["slots"]], [1, 2])
+            self.assertEqual(cluster_two["slots"][1]["state"], "quota_cap")
+
+            # 并发 TOCTOU 保护：若落盘最新配置已扩容为 2 台，即使拿着旧的 1 台快照触发清理也不得误删 slot-2
+            server.save_config(cfg_two)
+            server._cleanup_orphan_slot_files(cfg_one)
+            self.assertTrue((self.private_dir / "slot-2.status.json").is_file())
+
+            # 反例：已移出配置但 worker 进程仍存活的槽位不得被过滤或误删
+            server.save_config(cfg_one)
+            with mock.patch.object(server, "list_active_slot_workers", return_value={1: 43210, 2: 43212}):
+                cluster_alive_unlisted = server.read_cluster_slots(
+                    pid=None,
+                    cfg=cfg_one,
+                    runtime_meta=None,
+                    machine_items=[],
+                    public_health={"known": True, "ok": False, "code": 502},
+                    keepalive_info={},
+                )
+                self.assertEqual(cluster_alive_unlisted["target_machines"], 2)
+                self.assertEqual([s["slot_id"] for s in cluster_alive_unlisted["slots"]], [1, 2])
+                server._cleanup_orphan_slot_files(cfg_one)
+                self.assertTrue((self.private_dir / "slot-2.status.json").is_file())
+
+            # 跳号单台运行（如仅保留运行中的 slot #2）target_machines 应为 1 而非按 max(slot_id)=2 误判
+            cfg_slot2_only = {"machines": [{"slot_id": 2, "label": "机器 #2", "accountId": "acct2", "gpuPool": ["a100"], "keepaliveOnly": True}]}
+            with mock.patch.object(server, "list_active_slot_workers", return_value={2: 43211}):
+                cluster_s2 = server.read_cluster_slots(
+                    pid=None,
+                    cfg=cfg_slot2_only,
+                    runtime_meta=None,
+                    machine_items=[],
+                    public_health={"known": True, "ok": False, "code": 502},
+                    keepalive_info={},
+                )
+                self.assertEqual(cluster_s2["target_machines"], 1)
+                self.assertEqual([s["slot_id"] for s in cluster_s2["slots"]], [2])
+
+            # 清理已移出配置且无存活进程的 slot-2 残留文件，但绝不误删存活的 slot-1
+            server.save_config(cfg_one)
+            server._cleanup_orphan_slot_files(cfg_one)
+            self.assertTrue((self.private_dir / "slot-1.status.json").is_file())
+            self.assertFalse((self.private_dir / "slot-2.status.json").exists())
+            self.assertFalse((self.private_dir / "slot-2.plan.json").exists())
+            self.assertFalse((self.private_dir / "slot-2.paused").exists())
+
+    def test_http_config_shrink_and_delete_account_cleanup_orphan_slot_files(self):
+        """真实接缝：通过 POST /api/config 缩容及 delete_colab_account_safe 删号均可无死锁清理已移除槽位残留文件。"""
+        # 1. HTTP POST /api/config 从 2 台缩减为 1 台，自动清理无进程的 slot-2 残留文件
+        (self.private_dir / "slot-2.status.json").write_text(json.dumps({"slot_id": 2, "state": "stopped"}), encoding="utf-8")
+        (self.private_dir / "slot-2.plan.json").write_text("{}", encoding="utf-8")
+        (self.private_dir / "slot-2.paused").write_text("1", encoding="utf-8")
+        payload_one = {
+            "machines": [{
+                "slot_id": 1,
+                "label": "机器 #1",
+                "accountId": "default",
+                "gpuPool": ["g4"],
+                "keepaliveOnly": True,
+            }],
+        }
+        with mock.patch.object(server, "list_active_slot_workers", return_value={}):
+            st, _, raw = self.request(
+                "POST",
+                "/api/config",
+                body=json.dumps(payload_one),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(st, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertFalse((self.private_dir / "slot-2.status.json").exists())
+        self.assertFalse((self.private_dir / "slot-2.plan.json").exists())
+        self.assertFalse((self.private_dir / "slot-2.paused").exists())
+
+        # 2. delete_colab_account_safe 删除绑定机器 #2 的账号时，持 SLOT_OP_LOCK -> _CONFIG_LOCK 无自死锁且同步清理 slot-2 文件
+        ok_add, _, acct2 = server.account_pool.add_account(self.private_dir, "第二账号")
+        self.assertTrue(ok_add)
+        acct2_id = acct2["id"]
+        cfg_two = server.normalize_config({
+            "machines": [
+                {"slot_id": 1, "label": "机器 #1", "accountId": "default", "gpuPool": ["g4"], "keepaliveOnly": True},
+                {"slot_id": 2, "label": "机器 #2", "accountId": acct2_id, "gpuPool": ["a100"], "keepaliveOnly": True},
+            ],
+        })
+        server.save_config(cfg_two)
+        (self.private_dir / "slot-2.status.json").write_text(json.dumps({"slot_id": 2, "state": "stopped"}), encoding="utf-8")
+        with mock.patch.object(server, "list_active_slot_workers", return_value={}), \
+             mock.patch.object(server, "get_accounts_overview", return_value=[]):
+            del_res = server.delete_colab_account_safe(acct2_id)
+        self.assertTrue(del_res["ok"])
+        self.assertFalse((self.private_dir / "slot-2.status.json").exists())
+
+    def test_frontend_orb_title_and_nodes_filter_stale_and_idle_slots(self):
+        """Node 沙盒实测灵动岛：过滤残留已删槽位，且按实际抢卡数展示标题（不把 1 抢 + 1 待命误报为同时申请 2 台）。"""
+        proc = subprocess.run(
+            ["node", "-e", _FRONTEND_ORB_SLOTS_JS, str(ROOT / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        # 场景 1：仅配置 1 台，即便后端混入残留 stopped slot #2，也应按单台排队显示且不渲染 0 / 2 在线
+        self.assertEqual(res["singleWithStaleOpen"], "正在排队抢占目标显卡…")
+        self.assertEqual(res["singleWithStaleCompact"], "排队抢卡中")
+        self.assertFalse(res["singleWithStaleShowNodes"])
+        self.assertEqual(res["singleWithStaleNodesHtml"], "")
+        # 场景 2：配置 2 台但仅启动 1 台（另一台待命），标题应为单台排队而非“正在同时申请 2 台”
+        self.assertEqual(res["twoConfiguredOneAcqOpen"], "正在排队抢占目标显卡…")
+        self.assertEqual(res["twoConfiguredOneAcqCompact"], "排队抢卡中")
+        self.assertTrue(res["twoConfiguredOneAcqShowNodes"])
+        self.assertIn("0 / 2 在线", res["twoConfiguredOneAcqNodesHtml"])
+        # 场景 3：2 台同时抢卡时才显示并发 2 台文案
+        self.assertEqual(res["twoAcqOpen"], "正在同时申请 2 台不同机器…")
+        self.assertEqual(res["twoAcqCompact"], "并发抢卡 · 2 台")
+        # 场景 4：1 台抢卡 + 1 台已暂停，标题按 1 台排队而非同时申请 2 台，且节点行显示「已暂停」
+        self.assertEqual(res["oneAcqOnePausedOpen"], "正在排队抢占目标显卡…")
+        self.assertEqual(res["oneAcqOnePausedCompact"], "排队抢卡中")
+        self.assertIn("已暂停", res["oneAcqOnePausedNodesHtml"])
+        # 场景 5：2 台均已暂停，标题明确提示暂停而非抢卡中
+        self.assertEqual(res["twoPausedOpen"], "已暂停 2 台机器排队")
+        self.assertEqual(res["twoPausedCompact"], "已暂停 · 2 台")
+        # 场景 6：熔断/受阻节点行显示准确状态标签
+        self.assertIn("熔断暂停", res["stalledNodesHtml"])
+        self.assertIn("前置受阻", res["stalledNodesHtml"])
+        self.assertEqual(res["stalledOpen"], "目标机器抢卡受阻或已熔断 · 需排查")
+        # 场景 7：刚点击暂停但 worker 尚未切换 state（state="acquiring", paused=true）时立刻排除出抢卡计数并显示「已暂停」
+        self.assertEqual(res["pausedFlagTransitionOpen"], "正在排队抢占目标显卡…")
+        self.assertEqual(res["pausedFlagTransitionCompact"], "排队抢卡中")
+        self.assertIn("已暂停", res["pausedFlagTransitionNodesHtml"])
+        # 场景 8：配置 2 台但 #2 从未启动（无 status 文件）时，节点明细自动补齐 #2 待命行与 0 / 2 在线一致
+        self.assertIn("0 / 2 在线", res["unstartedPlannedNodesHtml"])
+        self.assertIn("#1", res["unstartedPlannedNodesHtml"])
+        self.assertIn("#2", res["unstartedPlannedNodesHtml"])
+        self.assertIn("Qwen3-32B", res["unstartedPlannedNodesHtml"])
+        self.assertIn("待命", res["unstartedPlannedNodesHtml"])
+
     def test_frontend_standalone_slot_capsule_auto_expand_and_drag_clamp(self):
         """Node 沙盒实测前端逻辑：#1 独立保活占用识别、胶囊倒计时自动展开、拖拽视口夹紧与 CU 策略摘要。"""
         proc = subprocess.run(
@@ -440,6 +646,289 @@ console.log(JSON.stringify({
   savedPosRaw,
   clearedPosRaw,
   stopTxt,
+}));
+"""
+
+
+_FRONTEND_ORB_SLOTS_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+
+const elems = new Map();
+function makeEl(id) {
+  if (elems.has(id)) return elems.get(id);
+  const classes = new Set();
+  const el = {
+    id,
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    title: "",
+    style: {},
+    dataset: {},
+    classList: {
+      add: (...c) => c.forEach(x => classes.add(x)),
+      remove: (...c) => c.forEach(x => classes.delete(x)),
+      toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+      contains: c => classes.has(c),
+    },
+    setAttribute: () => {},
+    getAttribute: () => "",
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 320, height: 50, left: 0, top: 0 }),
+    focus: () => {},
+    contains: () => false,
+  };
+  elems.set(id, el);
+  return el;
+}
+
+const sandbox = {
+  console,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  Date,
+  JSON,
+  Set,
+  Map,
+  RegExp,
+  Promise,
+  URLSearchParams,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  requestAnimationFrame: fn => fn(),
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  sessionStorage: { getItem: () => "", setItem: () => {} },
+  window: {
+    location: { hostname: "127.0.0.1", protocol: "http:", port: "18888", host: "127.0.0.1:18888" },
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    addEventListener: () => {},
+  },
+  document: {
+    title: "Colab",
+    hidden: false,
+    cookie: "",
+    activeElement: null,
+    documentElement: { setAttribute: () => {}, getAttribute: () => "auto", removeAttribute: () => {}, offsetHeight: 0 },
+    body: { classList: makeEl("body").classList },
+    getElementById: id => makeEl(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  navigator: {},
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(scripts[1], sandbox);
+
+const App = vm.runInContext("App", sandbox);
+App.online = true;
+App.running = true;
+App.acquiring = true;
+App.stopping = false;
+App.hasMachine = false;
+App.hasOrphan = false;
+App.machineItems = [];
+App.activeMachineItems = [];
+App.managedMachineNames = [];
+App.orphanItems = [];
+App.publicHealth = { known: true, ok: false, code: 502 };
+App.keepalive = { process_running: false, count: 0 };
+App.endpoint = { base_url: "https://llm.example.com", model_id: "wan", access_mode: "vps_frp" };
+
+const titleEl = makeEl("orbMainTitle");
+const nodesEl = makeEl("orbNodesRow");
+
+// 场景 1：仅配置 1 台，后端仍残留已删的 stopped slot #2
+App.draftMachines = [{ slot_id: 1, label: "机器 #1", accountId: "default", gpuPool: ["g4", "h100", "a100"] }];
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 1,
+  slots: [
+    { slot_id: 1, state: "acquiring", running: true, gpu_pool: ["g4", "h100", "a100"], model_name: "Wan2.2", acquire_started_at: Math.floor(Date.now() / 1000) - 53 },
+    { slot_id: 2, state: "stopped", running: false, gpu_pool: ["h100", "a100"], model_name: "Wan2.2" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const singleWithStaleOpen = titleEl.textContent;
+const singleWithStaleShowNodes = nodesEl.classList.contains("show");
+const singleWithStaleNodesHtml = nodesEl.innerHTML;
+App.orbOpen = false;
+sandbox.updateStatusOrbContent();
+const singleWithStaleCompact = titleEl.textContent;
+
+// 场景 2：配置 2 台，仅启动 1 台抢卡（第 2 台待命）
+App.draftMachines = [
+  { slot_id: 1, label: "机器 #1", accountId: "default", gpuPool: ["g4"] },
+  { slot_id: 2, label: "机器 #2", accountId: "acct2", gpuPool: ["a100"] },
+];
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 1,
+  slots: [
+    { slot_id: 1, state: "acquiring", running: true, gpu_pool: ["g4"], model_name: "Wan2.2" },
+    { slot_id: 2, state: "stopped", running: false, gpu_pool: ["a100"], model_name: "Wan2.2" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const twoConfiguredOneAcqOpen = titleEl.textContent;
+const twoConfiguredOneAcqShowNodes = nodesEl.classList.contains("show");
+const twoConfiguredOneAcqNodesHtml = nodesEl.innerHTML;
+App.orbOpen = false;
+sandbox.updateStatusOrbContent();
+const twoConfiguredOneAcqCompact = titleEl.textContent;
+
+// 场景 3：2 台同时抢卡
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 2,
+  slots: [
+    { slot_id: 1, state: "acquiring", running: true, gpu_pool: ["g4"], model_name: "Wan2.2" },
+    { slot_id: 2, state: "acquiring", running: true, gpu_pool: ["a100"], model_name: "Qwen3" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const twoAcqOpen = titleEl.textContent;
+App.orbOpen = false;
+sandbox.updateStatusOrbContent();
+const twoAcqCompact = titleEl.textContent;
+
+// 场景 4：1 台抢卡 + 1 台已暂停
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 2,
+  slots: [
+    { slot_id: 1, state: "acquiring", running: true, gpu_pool: ["g4"], model_name: "Wan2.2" },
+    { slot_id: 2, state: "paused", running: true, paused: true, gpu_pool: ["a100"], model_name: "Qwen3" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const oneAcqOnePausedOpen = titleEl.textContent;
+const oneAcqOnePausedNodesHtml = nodesEl.innerHTML;
+App.orbOpen = false;
+sandbox.updateStatusOrbContent();
+const oneAcqOnePausedCompact = titleEl.textContent;
+
+// 场景 5：2 台均已暂停
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 2,
+  slots: [
+    { slot_id: 1, state: "paused", running: true, paused: true, gpu_pool: ["g4"], model_name: "Wan2.2" },
+    { slot_id: 2, state: "paused", running: true, paused: true, gpu_pool: ["a100"], model_name: "Qwen3" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const twoPausedOpen = titleEl.textContent;
+App.orbOpen = false;
+sandbox.updateStatusOrbContent();
+const twoPausedCompact = titleEl.textContent;
+
+// 场景 6：熔断与前置受阻节点行渲染
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 0,
+  slots: [
+    { slot_id: 1, state: "circuit_open", running: false, gpu_pool: ["g4"], model_name: "Wan2.2" },
+    { slot_id: 2, state: "blocked", running: false, gpu_pool: ["a100"], model_name: "Qwen3" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const stalledOpen = titleEl.textContent;
+const stalledNodesHtml = nodesEl.innerHTML;
+
+// 场景 7：刚点暂停的过渡态（state 仍是 acquiring 但 paused=true）
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 2,
+  slots: [
+    { slot_id: 1, state: "acquiring", running: true, paused: false, gpu_pool: ["g4"], model_name: "Wan2.2" },
+    { slot_id: 2, state: "acquiring", running: true, paused: true, gpu_pool: ["a100"], model_name: "Qwen3" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const pausedFlagTransitionOpen = titleEl.textContent;
+const pausedFlagTransitionNodesHtml = nodesEl.innerHTML;
+App.orbOpen = false;
+sandbox.updateStatusOrbContent();
+const pausedFlagTransitionCompact = titleEl.textContent;
+
+// 场景 8：配置 2 台，仅 #1 启动，#2 从未启动过（slots 中无 #2）
+App.draftMachines = [
+  { slot_id: 1, label: "机器 #1", accountId: "default", gpuPool: ["g4"], selectedModel: { name: "Wan2.2" } },
+  { slot_id: 2, label: "机器 #2", accountId: "acct2", gpuPool: ["a100"], selectedModel: { name: "Qwen3-32B" } },
+];
+App.cluster = {
+  mode: "independent_slots",
+  target_machines: 2,
+  online_count: 0,
+  acquiring_count: 1,
+  slots: [
+    { slot_id: 1, state: "acquiring", running: true, paused: false, gpu_pool: ["g4"], model_name: "Wan2.2" },
+  ],
+};
+App.orbOpen = true;
+sandbox.updateStatusOrbContent();
+const unstartedPlannedNodesHtml = nodesEl.innerHTML;
+
+console.log(JSON.stringify({
+  singleWithStaleOpen,
+  singleWithStaleCompact,
+  singleWithStaleShowNodes,
+  singleWithStaleNodesHtml,
+  twoConfiguredOneAcqOpen,
+  twoConfiguredOneAcqCompact,
+  twoConfiguredOneAcqShowNodes,
+  twoConfiguredOneAcqNodesHtml,
+  twoAcqOpen,
+  twoAcqCompact,
+  oneAcqOnePausedOpen,
+  oneAcqOnePausedCompact,
+  oneAcqOnePausedNodesHtml,
+  twoPausedOpen,
+  twoPausedCompact,
+  stalledOpen,
+  stalledNodesHtml,
+  pausedFlagTransitionOpen,
+  pausedFlagTransitionCompact,
+  pausedFlagTransitionNodesHtml,
+  unstartedPlannedNodesHtml,
 }));
 """
 
