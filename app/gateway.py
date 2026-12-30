@@ -26,6 +26,7 @@ import socketserver
 import threading
 import time
 import urllib.parse
+import uuid
 
 
 def _parse_positive_float_env(name, default):
@@ -66,7 +67,7 @@ HOP_BY_HOP_HEADERS = frozenset({
 READY_ROUTE_STATES = frozenset({"online", "ready", ""})
 
 _VIDEO_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_RESERVED_VIDEO_PATH_SEGMENTS = frozenset({"generations"})
+_RESERVED_VIDEO_PATH_SEGMENTS = frozenset({"generations", "sync"})
 _MAX_MULTIPART_HEADER_BYTES = 16 * 1024
 _MAX_MULTIPART_MODEL_VALUE_BYTES = 4096
 _MODEL_CONTEXT_SUFFIX_RE = re.compile(r"\[[0-9]+[kKmM]\]$")
@@ -383,6 +384,69 @@ def _is_video_create_path(raw_path):
         return False
     p = (urllib.parse.urlsplit(raw_path).path or "").rstrip("/")
     return p in ("/v1/videos", "/v1/videos/generations")
+
+
+def _is_vllm_omni_video_multipart_path(raw_path):
+    """vLLM-Omni 原生要求 multipart/form-data 的视频生成路径（/v1/videos 与 /v1/videos/sync）。"""
+    if _has_unsafe_path_chars(raw_path):
+        return False
+    p = (urllib.parse.urlsplit(raw_path).path or "").rstrip("/")
+    return p in ("/v1/videos", "/v1/videos/sync")
+
+
+def encode_multipart_form_fields(fields):
+    """纯标准库将键值序列编码为标准 multipart/form-data 请求体与 Content-Type。"""
+    encoded_pairs = []
+    for raw_k, raw_v in fields:
+        if raw_v is None:
+            continue
+        k = str(raw_k or "").strip()
+        if not k or any(ch in k for ch in ("\r", "\n", '"', "\\", "\x00")):
+            continue
+        if isinstance(raw_v, bool):
+            val_str = "true" if raw_v else "false"
+        elif isinstance(raw_v, (dict, list)):
+            val_str = json.dumps(raw_v, ensure_ascii=False, separators=(",", ":"))
+        else:
+            val_str = str(raw_v)
+        encoded_pairs.append((k, val_str.encode("utf-8")))
+    if not encoded_pairs:
+        return b"", ""
+
+    boundary = f"----ColabGatewayForm{uuid.uuid4().hex}"
+    b_bytes = boundary.encode("ascii")
+    while any(b_bytes in val_b for _, val_b in encoded_pairs):
+        boundary = f"----ColabGatewayForm{uuid.uuid4().hex}"
+        b_bytes = boundary.encode("ascii")
+
+    chunks = []
+    for k, val_b in encoded_pairs:
+        chunks.append(b"--" + b_bytes + b"\r\n")
+        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(val_b + b"\r\n")
+    chunks.append(b"--" + b_bytes + b"--\r\n")
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def convert_video_json_to_multipart(content_type, body, route):
+    """当客户端向 vLLM-Omni 的 /v1/videos* 发送 JSON 时，自动转为 multipart/form-data 防止上游报 400 body.prompt 缺失。"""
+    if not body or not isinstance(route, dict):
+        return body, None
+    if str(route.get("engine") or "").strip().lower() != "vllm-omni":
+        return body, None
+    ct_low = str(content_type or "").lower()
+    if "multipart/form-data" in ct_low or "application/json" not in ct_low:
+        return body, None
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body, None
+    if not isinstance(payload, dict) or not payload:
+        return body, None
+    mp_body, mp_ct = encode_multipart_form_fields(payload.items())
+    if not mp_body or not mp_ct:
+        return body, None
+    return mp_body, mp_ct
 
 
 def _extract_multipart_boundary(content_type):
@@ -963,6 +1027,7 @@ class UnifiedModelGateway:
                     timeout=UPSTREAM_STREAM_TIMEOUT_SEC,
                     capture_video_id=False,
                     delete_video_id=None,
+                    content_type_override=None,
                 ):
                     fwd_headers = {}
                     for k, v in self.headers.items():
@@ -971,7 +1036,11 @@ class UnifiedModelGateway:
                             continue
                         if capture_video_id and low == "accept-encoding":
                             continue
+                        if content_type_override and low == "content-type":
+                            continue
                         fwd_headers[k] = v
+                    if content_type_override:
+                        fwd_headers["Content-Type"] = content_type_override
                     if capture_video_id:
                         fwd_headers["Accept-Encoding"] = "identity"
                     fwd_headers["Host"] = f"{route['host']}:{route['port']}"
@@ -1414,12 +1483,20 @@ class UnifiedModelGateway:
                             requested_model,
                             route,
                         )
+                        content_type_override = None
+                        if _is_vllm_omni_video_multipart_path(self.path):
+                            forward_body, content_type_override = convert_video_json_to_multipart(
+                                self.headers.get("Content-Type"),
+                                forward_body,
+                                route,
+                            )
                         self._proxy_request(
                             "POST",
                             route,
                             body=forward_body,
                             timeout=upstream_timeout,
                             capture_video_id=_is_video_create_path(self.path),
+                            content_type_override=content_type_override,
                         )
                     finally:
                         gateway._concurrency_sem.release()

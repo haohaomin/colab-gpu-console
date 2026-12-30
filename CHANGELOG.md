@@ -1,5 +1,22 @@
 # 更新日志（Changelog）
 
+## [6.5.2] - 2026-12-30
+
+### 问题修复
+
+- **修复视频生成（`POST /v1/videos`）调用示例错误与多帧参数缺失**：
+  - 修正控制台「调用示例」中视频模态的 `curl` 命令：将错误的 `Content-Type: application/json` 改为符合 vLLM-Omni / OpenAI Videos API 规范的 `multipart/form-data`（`curl -F`），并补齐 `width=832`、`height=480`、`num_frames=33`、`fps=16` 参数与 `4k+1` 帧约束提示，避免直接复制执行报 `HTTP 400 body.prompt: Field required` 或默认仅生成 1 帧静态视频。
+  - 修复多机推理验收弹窗切换模型下拉框时示例命令、提示文案与按钮文字不联动刷新的问题。
+- **统一多模态网关兼容 `vLLM-Omni` 视频 JSON 请求自动转表单（`app/gateway.py`）**：
+  - 当客户端通过统一网关向 `vllm-omni` 槽位的 `POST /v1/videos` 或 `POST /v1/videos/sync` 发送 `application/json` 时，网关在完成模型别名重写后自动无损转换为标准 `multipart/form-data` 并转发，同时保持原生 `multipart/form-data`（含图生视频二进制底图）字节零损透传；将 `sync` 加入保留视频路径段防止被误判为 `video_id`。
+- **修复控制台一键推理验收不支持视频与生图模型的问题（`app/server.py`）**：
+  - `run_inference_selftest` 改为按模型模态自动路由验收：视频模型改用 `multipart/form-data` 验证 `POST /v1/videos` 表单入队与 `GET /v1/videos/{id}` 进度轮询，图片模型验证 `POST /v1/images/generations`，文本/视觉模型保持短对话验收。
+  - 增强 HTTP 401 诊断识别：上游返回 Nginx 原生 HTML `401 Authorization Required` 时直接提示核对 VPS Nginx 配置中的 `API_TOKEN` 并执行 `reload`，同步补充至 `README.md` 与 `docs/nginx-proxy.conf.example`。
+
+### 质量与测试
+
+- 在 `tests/test_media_gateway.py` 与 `tests/test_cu_guard_and_ui.py` 新增严格模拟 vLLM-Omni 表单校验的网关 JSON→multipart 自动转换回归测试、后端多模态真实 HTTP 验收测试（含 Nginx HTML 401 识别）及前端 Node `vm` 沙盒真执行测试。
+
 ## [6.5.1] - 2026-12-30
 
 ### 缺陷修复

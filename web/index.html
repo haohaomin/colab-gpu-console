@@ -8271,7 +8271,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.5.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.5.2</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -8570,7 +8570,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.5.1 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.5.2 ›</span>
             </button>
             <a class="ios-mob-row" id="btnIosPrefGithub" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer">
               <div class="ios-mob-row-body">
@@ -9406,7 +9406,7 @@ main.container {
         <div class="note-box info" id="selftestEndpointExplain">
           这里是给 Cursor / Cherry Studio / ChatBox 等 AI 客户端填写的 OpenAI 兼容地址；未配置 VPS 域名时，将按你当前访问控制台的地址自动展示本机直连转发入口。
         </div>
-        <div class="note-box">后端使用本机凭据校验 <code>GET /v1/models</code> 并发起一次短对话请求，密钥永不下发到浏览器。</div>
+        <div class="note-box" id="selftestModeHint">后端使用本机凭据校验 <code>GET /v1/models</code> 并发起真实推理请求，密钥永不下发到浏览器。</div>
         <div class="form-group" id="selftestModelRow">
           <label class="form-label" for="selftestModelSelect">选择待测试的目标模型（多机在线时可分别验收）</label>
           <select class="form-select mono" id="selftestModelSelect"></select>
@@ -10144,7 +10144,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.5.1",
+  version: "6.5.2",
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -12657,23 +12657,80 @@ function modalityBadgeHtml(modality, icon, label) {
   return `<span class="pill ${info.cls}">${escapeHtml(info.icon)} ${escapeHtml(info.label)}</span>`;
 }
 
+function resolveSelftestTargetModel() {
+  const selVal = String(document.getElementById("selftestModelSelect")?.value || "").trim();
+  const norm = s => String(s || "").trim().toLowerCase();
+  const targetLow = norm(selVal);
+  const pickMod = (rawMod, rawEng) => {
+    const m = norm(rawMod);
+    if (m === "text" || m === "vision" || m === "image" || m === "video") return m;
+    if (norm(rawEng) === "sd.cpp") return "image";
+    return "";
+  };
+
+  if (targetLow) {
+    let matchedId = "";
+    const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
+    for (const sl of slots) {
+      if (sl && norm(sl.model_id) === targetLow) {
+        if (!matchedId) matchedId = sl.model_id;
+        const mod = pickMod(sl.modality, sl.engine);
+        if (mod) return { model_id: sl.model_id, modality: mod };
+      }
+    }
+    const machines = Array.isArray(App.draftMachines) ? App.draftMachines : [];
+    for (const mc of machines) {
+      const sm = mc && !mc.keepaliveOnly ? mc.selectedModel : null;
+      const mid = sm ? (sm.model_id || sm.id) : "";
+      if (mid && norm(mid) === targetLow) {
+        if (!matchedId) matchedId = mid;
+        const mod = pickMod(sm.modality, sm.engine);
+        if (mod) return { model_id: mid, modality: mod };
+      }
+    }
+    for (const cand of [App.draftModel, App.matchPreview?.model]) {
+      const mid = cand ? (cand.model_id || cand.id) : "";
+      if (mid && norm(mid) === targetLow) {
+        if (!matchedId) matchedId = mid;
+        const mod = pickMod(cand.modality, cand.engine);
+        if (mod) return { model_id: mid, modality: mod };
+      }
+    }
+    return { model_id: matchedId || selVal, modality: "text" };
+  }
+
+  const m = App.draftModel || App.matchPreview?.model || {};
+  return {
+    model_id: m.model_id || App.endpoint?.model_id || "MODEL_ID",
+    modality: pickMod(m.modality, m.engine) || "text",
+  };
+}
+
 function renderSelftestCurlExample() {
   const codeEl = document.getElementById("selftestCurlCode");
   const titleEl = document.getElementById("selftestCurlTitle");
+  const runBtn = document.getElementById("btnRunSelftest");
+  const hintEl = document.getElementById("selftestModeHint");
   if (!codeEl) return;
   const base = (App.endpoint?.base_url || `${window.location.protocol}//${window.location.hostname}:${App.endpoint?.local_port || 18080}`).replace(/\/$/, "");
-  const m = App.draftModel || App.matchPreview?.model || {};
-  const modelId = m.model_id || App.endpoint?.model_id || "MODEL_ID";
-  const mod = String(m.modality || "text").toLowerCase();
+  const target = resolveSelftestTargetModel();
+  const modelId = target.model_id || "MODEL_ID";
+  const mod = String(target.modality || "text").toLowerCase();
   let cmd = "";
   if (mod === "image") {
     if (titleEl) titleEl.textContent = "🎨 图片生成调用示例（OpenAI /v1/images/generations）";
+    if (runBtn) runBtn.textContent = "立即发起生图测试";
+    if (hintEl) hintEl.innerHTML = "后端使用本机凭据校验 <code>GET /v1/models</code> 并向 <code>/v1/images/generations</code> 发起轻量生图验收，密钥永不下发到浏览器。";
     cmd = `curl -sS ${base}/v1/images/generations \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","prompt":"a cinematic sunrise over mountains","size":"1024x1024"}'`;
   } else if (mod === "video") {
-    if (titleEl) titleEl.textContent = "🎬 异步视频生成调用示例（POST /v1/videos → GET 轮询）";
-    cmd = `# 1) 提交异步视频生成任务\ncurl -sS ${base}/v1/videos \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","prompt":"a drone flight over neon cyberpunk city at night"}'\n\n# 2) 按返回的 id 轮询进度并下载 MP4\ncurl -sS ${base}/v1/videos/<VIDEO_ID> -H "Authorization: Bearer <API_TOKEN>"\ncurl -sS ${base}/v1/videos/<VIDEO_ID>/content -H "Authorization: Bearer <API_TOKEN>" -o output.mp4`;
+    if (titleEl) titleEl.textContent = "🎬 异步视频生成调用示例（POST /v1/videos · multipart/form-data → GET 轮询）";
+    if (runBtn) runBtn.textContent = "立即发起视频任务测试";
+    if (hintEl) hintEl.innerHTML = "后端使用本机凭据校验 <code>GET /v1/models</code> 并以 <code>multipart/form-data</code> 验收 <code>POST /v1/videos</code> 入队与轮询，密钥永不下发到浏览器。";
+    cmd = `# 1) 提交异步视频生成任务（vLLM-Omni 要求 multipart/form-data；num_frames 需满足 4k+1，不传默认仅 1 帧）\ncurl -sS ${base}/v1/videos \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -F "model=${modelId}" \\\n  -F "prompt=a drone flight over neon cyberpunk city at night" \\\n  -F "width=832" \\\n  -F "height=480" \\\n  -F "num_frames=33" \\\n  -F "fps=16"\n\n# 2) 按返回的 id 轮询进度（直到 status=completed）并下载 MP4\ncurl -sS ${base}/v1/videos/<VIDEO_ID> -H "Authorization: Bearer <API_TOKEN>"\ncurl -sS ${base}/v1/videos/<VIDEO_ID>/content -H "Authorization: Bearer <API_TOKEN>" -o output.mp4`;
   } else {
     if (titleEl) titleEl.textContent = "💬 文本对话调用示例（OpenAI /v1/chat/completions）";
+    if (runBtn) runBtn.textContent = "立即发起测试对话";
+    if (hintEl) hintEl.innerHTML = "后端使用本机凭据校验 <code>GET /v1/models</code> 并发起一次短对话请求，密钥永不下发到浏览器。";
     cmd = `curl -sS ${base}/v1/chat/completions \\\n  -H "Authorization: Bearer <API_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","messages":[{"role":"user","content":"你好"}]}'`;
   }
   codeEl.textContent = cmd;
@@ -17808,6 +17865,9 @@ function populateSelftestModelSelect() {
   const prev = sel.value || "";
   sel.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
   if (prev && models.some(m => m.id === prev)) sel.value = prev;
+  sel.onchange = () => {
+    if (typeof renderSelftestCurlExample === "function") renderSelftestCurlExample();
+  };
 }
 
 function populateRemoteTargetSelect() {
@@ -20538,8 +20598,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const b = ev.currentTarget; b.disabled = true;
     const box = document.getElementById("selftestResultBox");
     const chosenModel = (document.getElementById("selftestModelSelect")?.value || "").trim();
+    const targetInfo = typeof resolveSelftestTargetModel === "function" ? resolveSelftestTargetModel() : { modality: "text" };
+    const modActionLabel = targetInfo.modality === "video"
+      ? "以 multipart/form-data 发起异步视频入队与轮询测试"
+      : (targetInfo.modality === "image" ? "发起轻量生图测试" : "发起短对话请求");
     box.className = "result-box";
-    box.textContent = chosenModel ? `正在验证 /v1/models 并对「${chosenModel}」发起短对话请求…` : "正在验证 /v1/models 并发起短对话请求…";
+    box.textContent = chosenModel ? `正在验证 /v1/models 并对「${chosenModel}」${modActionLabel}…` : `正在验证 /v1/models 并${modActionLabel}…`;
     try {
       const resp = await apiFetchRaw("/api/action", {
         method: "POST",

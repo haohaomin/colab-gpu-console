@@ -1003,6 +1003,182 @@ class TestMediaGatewayIntegration(unittest.TestCase):
             gz_srv.shutdown()
             gz_srv.server_close()
 
+    def test_s27_vllm_omni_video_json_auto_converted_to_multipart_and_sync_reserved(self):
+        """S27：vLLM-Omni /v1/videos* 收到 JSON 自动转为 multipart/form-data；原生 multipart 零损透传；非 vllm-omni 保持 JSON。"""
+        # 保留路径段 sync 不得被误判为 video_id
+        self.assertIsNone(gw_mod.extract_video_task_id("/v1/videos/sync"))
+        self.assertIsNone(gw_mod.extract_video_task_id("/v1/videos/sync/content"))
+
+        captured = []
+
+        class _StrictVllmOmniHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path == "/v1/videos/vid_omni_001":
+                    raw = json.dumps({"id": "vid_omni_001", "status": "in_progress"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(cl) if cl else b""
+                ct = self.headers.get("Content-Type") or ""
+                captured.append({"path": self.path, "ct": ct, "body": raw_body})
+                if self.path in ("/v1/videos", "/v1/videos/sync"):
+                    if "multipart/form-data" not in ct.lower():
+                        err = json.dumps({
+                            "error": {
+                                "message": "1 validation error:\n  {'type': 'missing', 'loc': 'body.prompt', 'msg': 'Field required', 'input': 'None'}",
+                                "type": "Bad Request",
+                                "param": "body.prompt",
+                                "code": 400,
+                            }
+                        }).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    if self.path == "/v1/videos/sync":
+                        mp4 = b"\x00\x00\x00\x18ftypmp42SYNC"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/mp4")
+                        self.send_header("Content-Length", str(len(mp4)))
+                        self.end_headers()
+                        self.wfile.write(mp4)
+                        return
+                    resp = json.dumps({"id": "vid_omni_001", "status": "queued"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+                # /v1/images/generations 保持 JSON
+                resp = json.dumps({"ok": True, "received_ct": ct}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        omni_srv, omni_port = _start_mock_server(_StrictVllmOmniHandler)
+        gw_port = _free_port()
+        gw = gw_mod.UnifiedModelGateway(
+            route_provider=lambda: [{
+                "slot_id": 1,
+                "host": "127.0.0.1",
+                "port": omni_port,
+                "session": "g4-omni",
+                "model_id": "wan2-2-ti2v-5b-diffusers",
+                "aliases": ["wan2-2-alias"],
+                "modality": "video",
+                "engine": "vllm-omni",
+                "state": "online",
+            }],
+            port=gw_port,
+        )
+        ok, err = gw.start()
+        self.assertTrue(ok, err)
+        try:
+            # 1) 客户端误发 application/json 给 /v1/videos（含别名重写与数值/布尔/空值字段）：网关自动转 multipart 并成功
+            st1, _, raw1 = _http_req(
+                gw_port,
+                "POST",
+                "/v1/videos",
+                body=json.dumps({
+                    "model": "wan2-2-alias",
+                    "prompt": "a drone flight over neon cyberpunk city",
+                    "width": 832,
+                    "height": 480,
+                    "num_frames": 33,
+                    "fps": 16,
+                    "extra_flag": True,
+                    "ignored_none": None,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st1, 200, raw1)
+            self.assertEqual(json.loads(raw1)["id"], "vid_omni_001")
+            rec1 = captured[-1]
+            self.assertIn("multipart/form-data; boundary=", rec1["ct"])
+            self.assertIn(b'name="model"\r\n\r\nwan2-2-ti2v-5b-diffusers\r\n', rec1["body"])
+            self.assertIn(b'name="prompt"\r\n\r\na drone flight over neon cyberpunk city\r\n', rec1["body"])
+            self.assertIn(b'name="num_frames"\r\n\r\n33\r\n', rec1["body"])
+            self.assertIn(b'name="extra_flag"\r\n\r\ntrue\r\n', rec1["body"])
+            self.assertNotIn(b"ignored_none", rec1["body"])
+
+            # 紧接验证 video_id 亲和路由仍完整生效
+            st_poll, _, raw_poll = _http_req(gw_port, "GET", "/v1/videos/vid_omni_001")
+            self.assertEqual(st_poll, 200)
+            self.assertEqual(json.loads(raw_poll)["status"], "in_progress")
+
+            # 2) 客户端发 JSON 给 /v1/videos/sync 也同样转为 multipart 并流式返回 MP4
+            st_sync, h_sync, raw_sync = _http_req(
+                gw_port,
+                "POST",
+                "/v1/videos/sync",
+                body=json.dumps({"model": "wan2-2-ti2v-5b-diffusers", "prompt": "sync clip", "num_frames": 17}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_sync, 200)
+            self.assertIn("video/mp4", h_sync.get("content-type", ""))
+            self.assertEqual(raw_sync, b"\x00\x00\x00\x18ftypmp42SYNC")
+            self.assertIn("multipart/form-data; boundary=", captured[-1]["ct"])
+
+            # 3) 客户端原生 multipart（带二进制图片）零损透传，绝不二次改写
+            bin_img = b"\x89PNG\r\n\x1a\n" + b"X" * 1024
+            ct_mp, body_mp = _build_multipart([
+                {"name": "model", "value": "wan2-2-ti2v-5b-diffusers"},
+                {"name": "prompt", "value": "i2v test"},
+                {"name": "input_reference", "filename": "ref.png", "content_type": "image/png", "value": bin_img},
+            ])
+            st_mp, _, _ = _http_req(gw_port, "POST", "/v1/videos", body=body_mp, headers={"Content-Type": ct_mp})
+            self.assertEqual(st_mp, 200)
+            self.assertEqual(captured[-1]["ct"], ct_mp)
+            self.assertEqual(captured[-1]["body"], body_mp)
+
+            # 4) 反例：非 /v1/videos* 路径（如 /v1/images/generations）或非 vllm-omni 引擎保持原 JSON 不改写
+            st_img, _, raw_img = _http_req(
+                gw_port,
+                "POST",
+                "/v1/images/generations",
+                body=json.dumps({"model": "wan2-2-ti2v-5b-diffusers", "prompt": "still json"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_img, 200)
+            self.assertIn("application/json", json.loads(raw_img)["received_ct"])
+            # 单元测试：非 vllm-omni 引擎路由不转换；含非法字符键名（CRLF/引号/反斜杠）会被安全过滤
+            raw_j = b'{"model":"other","prompt":"hi"}'
+            out_b, out_ct = gw_mod.convert_video_json_to_multipart("application/json", raw_j, {"engine": "sd.cpp"})
+            self.assertEqual(out_b, raw_j)
+            self.assertIsNone(out_ct)
+            safe_mp, safe_ct = gw_mod.encode_multipart_form_fields([
+                ("bad\r\nkey", "v1"),
+                ('bad"key', "v2"),
+                ("bad\\key", "v3"),
+                ("prompt", "clean"),
+            ])
+            self.assertIn("multipart/form-data; boundary=", safe_ct)
+            self.assertIn(b'name="prompt"\r\n\r\nclean\r\n', safe_mp)
+            self.assertNotIn(b"bad", safe_mp)
+        finally:
+            gw.stop()
+            _stop_server(omni_srv)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

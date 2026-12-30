@@ -47,7 +47,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.5.1"
+APP_VERSION = "6.5.2"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -5923,8 +5923,105 @@ def format_skipped_text(skipped):
     return redact_secrets("；".join(f"{s.get('label')}：{s.get('reason')}" for s in (skipped or [])))
 
 
+def _resolve_selftest_target_modality(model_id, models_data=None, active_plan=None, cfg=None, routes=None):
+    """按 /v1/models 元数据 → 路由表 → 冻结部署计划 → 配置文件顺序解析目标模型模态，未知默认回退 text。"""
+    target = str(model_id or "").strip().lower()
+    valid_mods = {"text", "vision", "image", "video"}
+
+    def _norm_mod(raw_mod, raw_eng=""):
+        m = str(raw_mod or "").strip().lower()
+        if m in valid_mods:
+            return m
+        e = str(raw_eng or "").strip().lower()
+        if e == "sd.cpp":
+            return "image"
+        return ""
+
+    # 1) 优先匹配 /v1/models 返回的统一网关元数据（x_modality / x_engine）
+    if isinstance(models_data, list):
+        matched_entry = None
+        for item in models_data:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip().lower()
+            if target and mid == target:
+                matched_entry = item
+                break
+        if matched_entry is None and len(models_data) == 1 and isinstance(models_data[0], dict):
+            matched_entry = models_data[0]
+        if matched_entry:
+            mod = _norm_mod(matched_entry.get("x_modality") or matched_entry.get("modality"), matched_entry.get("x_engine") or matched_entry.get("engine"))
+            if mod:
+                return mod
+
+    # 2) 查在线/已注册网关槽位路由表
+    if isinstance(routes, list):
+        for r in routes:
+            if not isinstance(r, dict):
+                continue
+            rmid = str(r.get("model_id") or "").strip().lower()
+            aliases = [str(a or "").strip().lower() for a in (r.get("aliases") or [])]
+            if target and (rmid == target or target in aliases):
+                mod = _norm_mod(r.get("modality"), r.get("engine"))
+                if mod:
+                    return mod
+
+    # 3) 查冻结部署计划与当前配置中的多机/主选模型
+    for src in (active_plan, cfg):
+        if not isinstance(src, dict):
+            continue
+        candidates = []
+        machines = src.get("machines")
+        if isinstance(machines, list):
+            for m in machines:
+                if isinstance(m, dict) and isinstance(m.get("selectedModel"), dict):
+                    candidates.append(m["selectedModel"])
+        if isinstance(src.get("selectedModel"), dict):
+            candidates.append(src["selectedModel"])
+        for sel_m in candidates:
+            smid = str(sel_m.get("model_id") or sel_m.get("id") or "").strip().lower()
+            if target and smid == target:
+                mod = _norm_mod(sel_m.get("modality"), sel_m.get("engine"))
+                if mod:
+                    return mod
+        if not target and candidates:
+            mod = _norm_mod(candidates[0].get("modality"), candidates[0].get("engine"))
+            if mod:
+                return mod
+
+    # 4) 兜底：无本地配置与网关扩展字段时（如直连单机 vLLM-Omni），借模型名启发式识别视频/生图模型
+    if target:
+        inferred = model_catalog.classify_filename_modality(target)
+        if inferred in ("video", "image"):
+            return inferred
+
+    return "text"
+
+
+def _format_selftest_http_error(exc, stage_label):
+    """结合上游 HTTP 错误响应体识别 Nginx 401 拦截与表单协议错误（全量脱敏）。"""
+    snippet = ""
+    try:
+        raw = exc.read(4096)
+        if raw:
+            snippet = redact_secrets(raw.decode("utf-8", errors="ignore"))
+    except Exception:
+        snippet = ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    low = snippet.lower()
+    if exc.code == 401 and ("<center>nginx</center>" in low or ("<html" in low and "401 authorization required" in low)):
+        return f"{stage_label}被上游 Nginx 拦截（HTTP 401）：请核对 VPS Nginx 配置中的 API_TOKEN 是否与控制台一致，并执行 nginx -t && systemctl reload nginx"
+    if exc.code == 400 and "body.prompt" in low and "field required" in low:
+        return f"{stage_label}失败（HTTP 400）：上游视频接口要求 multipart/form-data 表单提交（curl -F）"
+    return f"{stage_label}失败（HTTP {exc.code}）"
+
+
 def run_inference_selftest(requested_model=""):
-    """在后端使用本机凭据执行真实 /v1/models 与极短对话验收（支持多机指定模型，自动适配 VPS 公网与本机转发）。"""
+    """在后端使用本机凭据按模型模态执行真实推理验收（文本对话 / 异步视频表单入队+轮询 / 生图）。"""
     kv = read_env_kv(PRIVATE_DIR / "credentials" / "ninfer.env")
     ep = resolve_endpoint_info()
     base_url = ep["base_url"]
@@ -5941,19 +6038,24 @@ def run_inference_selftest(requested_model=""):
     if not token:
         return {"ok": False, "msg": "缺少 API_TOKEN（请先上线模型或在 ninfer.env 中配置），无法发起带鉴权的推理验收"}
 
-    headers = {
+    base_headers = {
         "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
         "User-Agent": f"colab-gpu-console/{APP_VERSION} (inference selftest)",
+    }
+    json_headers = {
+        **base_headers,
+        "Content-Type": "application/json",
     }
 
     models_result = {"ok": False, "code": None, "models": [], "error": ""}
+    models_data = []
     t0 = time.monotonic()
     try:
-        req = urllib.request.Request(f"{base_url}/v1/models", headers=headers)
+        req = urllib.request.Request(f"{base_url}/v1/models", headers=json_headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            ids = [m.get("id") for m in body.get("data", []) if isinstance(m, dict) and m.get("id")]
+            models_data = [m for m in body.get("data", []) if isinstance(m, dict) and m.get("id")]
+            ids = [m.get("id") for m in models_data]
             models_result = {
                 "ok": resp.status == 200,
                 "code": resp.status,
@@ -5966,9 +6068,12 @@ def run_inference_selftest(requested_model=""):
     except urllib.error.HTTPError as exc:
         models_result["code"] = exc.code
         models_result["error"] = f"HTTP {exc.code}"
+        err_msg = _format_selftest_http_error(exc, "/v1/models 校验")
+        if err_msg.endswith(f"（HTTP {exc.code}）"):
+            err_msg = f"/v1/models 校验失败（HTTP {exc.code}），后端可能尚未就绪或密钥不匹配"
         return {
             "ok": False,
-            "msg": f"/v1/models 校验失败（HTTP {exc.code}），后端可能尚未就绪或密钥不匹配",
+            "msg": err_msg,
             "endpoint": base_url,
             "models_check": models_result,
         }
@@ -5981,6 +6086,145 @@ def run_inference_selftest(requested_model=""):
             "models_check": models_result,
         }
 
+    try:
+        routes_snapshot = build_gateway_routes()
+    except Exception:
+        routes_snapshot = []
+    modality = _resolve_selftest_target_modality(
+        model_id,
+        models_data=models_data,
+        active_plan=active_plan,
+        cfg=cfg,
+        routes=routes_snapshot,
+    )
+
+    if modality == "video":
+        mp_body, mp_ct = gateway.encode_multipart_form_fields([
+            ("model", model_id),
+            ("prompt", "a simple rotating geometric cube, smooth motion"),
+            ("width", "832"),
+            ("height", "480"),
+            ("num_frames", "1"),
+            ("fps", "16"),
+        ])
+        video_headers = {**base_headers, "Content-Type": mp_ct}
+        t1 = time.monotonic()
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/v1/videos",
+                data=mp_body,
+                headers=video_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                v_body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not isinstance(v_body, dict):
+                v_body = {}
+            vid = str(v_body.get("id") or "").strip()
+            v_status = redact_secrets(str(v_body.get("status") or "queued").strip())[:64] or "queued"
+            if not vid or not gateway._is_valid_video_task_id(vid):
+                return {
+                    "ok": False,
+                    "msg": "异步视频接口返回缺少合法任务 ID",
+                    "endpoint": base_url,
+                    "model": model_id,
+                    "modality": "video",
+                    "models_check": models_result,
+                }
+            # 紧接验证 GET /v1/videos/{id} 异步进度查询链路
+            poll_req = urllib.request.Request(f"{base_url}/v1/videos/{vid}", headers=base_headers)
+            with urllib.request.urlopen(poll_req, timeout=15) as poll_resp:
+                p_body = json.loads(poll_resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(p_body, dict) and p_body.get("status"):
+                    v_status = redact_secrets(str(p_body.get("status")).strip())[:64] or v_status
+            latency = round((time.monotonic() - t1) * 1000)
+            return {
+                "ok": True,
+                "msg": f"异步视频接口验收通过（模型 {model_id}，耗时 {latency} ms）",
+                "endpoint": base_url,
+                "model": model_id,
+                "modality": "video",
+                "video_id": vid,
+                "latency_ms": latency,
+                "reply": f"任务 {vid} 已入队（status={v_status}），表单提交与轮询链路均正常",
+                "models_check": models_result,
+            }
+        except urllib.error.HTTPError as exc:
+            return {
+                "ok": False,
+                "msg": _format_selftest_http_error(exc, "视频生成接口验收"),
+                "endpoint": base_url,
+                "model": model_id,
+                "modality": "video",
+                "models_check": models_result,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "msg": f"视频生成接口验收异常（{type(exc).__name__}）",
+                "endpoint": base_url,
+                "model": model_id,
+                "modality": "video",
+                "models_check": models_result,
+            }
+
+    if modality == "image":
+        img_payload = json.dumps({
+            "model": model_id,
+            "prompt": "a minimal geometric icon on plain background",
+            "size": "512x512",
+            "n": 1,
+        }).encode("utf-8")
+        t1 = time.monotonic()
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/v1/images/generations",
+                data=img_payload,
+                headers=json_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                i_body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            items = i_body.get("data") if isinstance(i_body, dict) else None
+            if not isinstance(items, list) or not items:
+                return {
+                    "ok": False,
+                    "msg": "生图接口返回缺少有效图片数据",
+                    "endpoint": base_url,
+                    "model": model_id,
+                    "modality": "image",
+                    "models_check": models_result,
+                }
+            latency = round((time.monotonic() - t1) * 1000)
+            return {
+                "ok": True,
+                "msg": f"图片生成验收通过（模型 {model_id}，耗时 {latency} ms）",
+                "endpoint": base_url,
+                "model": model_id,
+                "modality": "image",
+                "latency_ms": latency,
+                "reply": f"已成功返回 {len(items)} 张测试图片",
+                "models_check": models_result,
+            }
+        except urllib.error.HTTPError as exc:
+            return {
+                "ok": False,
+                "msg": _format_selftest_http_error(exc, "生图推理请求"),
+                "endpoint": base_url,
+                "model": model_id,
+                "modality": "image",
+                "models_check": models_result,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "msg": f"生图推理请求异常（{type(exc).__name__}）",
+                "endpoint": base_url,
+                "model": model_id,
+                "modality": "image",
+                "models_check": models_result,
+            }
+
     chat_payload = json.dumps({
         "model": model_id,
         "messages": [{"role": "user", "content": "请只回复：OK"}],
@@ -5992,7 +6236,7 @@ def run_inference_selftest(requested_model=""):
         req = urllib.request.Request(
             f"{base_url}/v1/chat/completions",
             data=chat_payload,
-            headers=headers,
+            headers=json_headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=25) as resp:
@@ -6006,6 +6250,7 @@ def run_inference_selftest(requested_model=""):
                 "msg": f"真实推理验收通过（模型 {model_id}，耗时 {latency} ms）",
                 "endpoint": base_url,
                 "model": model_id,
+                "modality": modality,
                 "latency_ms": latency,
                 "reply": reply[:200] or "(空回复)",
                 "models_check": models_result,
@@ -6013,9 +6258,10 @@ def run_inference_selftest(requested_model=""):
     except urllib.error.HTTPError as exc:
         return {
             "ok": False,
-            "msg": f"对话推理请求失败（HTTP {exc.code}）",
+            "msg": _format_selftest_http_error(exc, "对话推理请求"),
             "endpoint": base_url,
             "model": model_id,
+            "modality": modality,
             "models_check": models_result,
         }
     except Exception as exc:
@@ -6024,6 +6270,7 @@ def run_inference_selftest(requested_model=""):
             "msg": f"对话推理请求异常（{type(exc).__name__}）",
             "endpoint": base_url,
             "model": model_id,
+            "modality": modality,
             "models_check": models_result,
         }
 

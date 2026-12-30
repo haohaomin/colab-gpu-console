@@ -506,6 +506,298 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
         self.assertIn('id="updateModal"', html)
         self.assertIn("function formatReleaseNotesHtml", html)
 
+    def test_run_inference_selftest_video_image_and_nginx_401(self):
+        """真实 HTTP 接缝实测：视频模型用 multipart/form-data 入队+轮询、生图模型走 /v1/images/generations、Nginx HTML 401 精准识别。"""
+        import http.server
+        import threading
+
+        mode_state = {"mode": "video", "hits": []}
+
+        class _SelftestBackend(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                mode_state["hits"].append(("GET", self.path, self.headers.get("Content-Type") or ""))
+                if mode_state["mode"] == "nginx_401":
+                    html_401 = b"<html>\n<head><title>401 Authorization Required</title></head>\n<body>\n<center><h1>401 Authorization Required</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>"
+                    self.send_response(401)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(html_401)))
+                    self.end_headers()
+                    self.wfile.write(html_401)
+                    return
+                if self.path == "/v1/models":
+                    if mode_state["mode"] == "video":
+                        data = [{"id": "wan2-2-ti2v-5b-diffusers", "object": "model", "owned_by": "vllm"}]
+                    elif mode_state["mode"] == "image":
+                        data = [{"id": "flux-1-schnell", "object": "model", "x_modality": "image", "x_engine": "sd.cpp"}]
+                    else:
+                        data = [{"id": "qwen3-8b", "object": "model", "x_modality": "text"}]
+                    raw = json.dumps({"object": "list", "data": data}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/v1/videos/video_gen_selftest_01":
+                    raw = json.dumps({"id": "video_gen_selftest_01", "status": "in_progress"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(cl) if cl else b""
+                ct = self.headers.get("Content-Type") or ""
+                mode_state["hits"].append(("POST", self.path, ct, raw_body))
+                if self.path == "/v1/videos":
+                    # 严格模拟 vLLM-Omni：仅接受 multipart/form-data 且必须含 prompt
+                    if "multipart/form-data" not in ct.lower() or b'name="prompt"' not in raw_body:
+                        err = json.dumps({"error": {"message": "body.prompt Field required"}}).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    raw = json.dumps({"id": "video_gen_selftest_01", "status": "queued"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/v1/images/generations":
+                    raw = json.dumps({"created": 1, "data": [{"b64_json": "AAAA"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/v1/chat/completions":
+                    raw = json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SelftestBackend)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 写入隔离环境下的测试 API_TOKEN 与完整合法视频模型配置
+            cred_dir = self.private_dir / "credentials"
+            cred_dir.mkdir(parents=True, exist_ok=True)
+            (cred_dir / "ninfer.env").write_text("API_TOKEN=test-selftest-token\n", encoding="utf-8")
+            cfg = server.load_config()
+            cfg["selectedModel"] = {
+                "source": "huggingface",
+                "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                "name": "Wan2.2-TI2V-5B-Diffusers",
+                "model_id": "wan2-2-ti2v-5b-diffusers",
+                "format": "diffusers",
+                "modality": "video",
+                "engine": "vllm-omni",
+                "size_bytes": 12 * (1024 ** 3),
+                "assets": [
+                    {
+                        "role": "diffusers_repo",
+                        "name": "wan2-2-ti2v-5b-diffusers.diffusers",
+                        "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                        "size": 12 * (1024 ** 3),
+                    }
+                ],
+            }
+            server.save_config(cfg)
+
+            orig_ep = server.resolve_endpoint_info
+            orig_routes = server.build_gateway_routes
+            try:
+                server.resolve_endpoint_info = lambda *a, **kw: {"base_url": f"http://127.0.0.1:{port}"}
+                server.build_gateway_routes = lambda: []
+
+                # 1) 视频模型：/v1/models 不含 x_modality 时自动从 cfg 识别为 video，发 multipart /v1/videos + 轮询 GET /v1/videos/{id}
+                mode_state["mode"] = "video"
+                res_v = server.run_inference_selftest("wan2-2-ti2v-5b-diffusers")
+                self.assertTrue(res_v["ok"], res_v)
+                self.assertEqual(res_v["modality"], "video")
+                self.assertEqual(res_v["video_id"], "video_gen_selftest_01")
+                self.assertIn("in_progress", res_v["reply"])
+                post_hits = [h for h in mode_state["hits"] if h[0] == "POST" and h[1] == "/v1/videos"]
+                self.assertEqual(len(post_hits), 1)
+                self.assertIn("multipart/form-data; boundary=", post_hits[0][2])
+                self.assertIn(b'name="num_frames"\r\n\r\n1\r\n', post_hits[0][3])
+
+                # 2) 图片模型：按 /v1/models 元数据识别为 image，走 /v1/images/generations
+                mode_state["mode"] = "image"
+                res_i = server.run_inference_selftest("flux-1-schnell")
+                self.assertTrue(res_i["ok"], res_i)
+                self.assertEqual(res_i["modality"], "image")
+                self.assertIn("1 张测试图片", res_i["reply"])
+
+                # 3) Nginx 原生 HTML 401：明确指出被上游 Nginx 拦截并给出 reload 排查指引
+                mode_state["mode"] = "nginx_401"
+                res_401 = server.run_inference_selftest("wan2-2-ti2v-5b-diffusers")
+                self.assertFalse(res_401["ok"])
+                self.assertIn("Nginx", res_401["msg"])
+                self.assertIn("reload", res_401["msg"])
+            finally:
+                server.resolve_endpoint_info = orig_ep
+                server.build_gateway_routes = orig_routes
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_frontend_video_selftest_curl_multipart_and_model_select_sync(self):
+        """Node 沙盒真执行：视频调用示例必须为 multipart/form-data（含 num_frames），且切换多机下拉框实时联动。"""
+        proc = subprocess.run(
+            ["node", "-e", _FRONTEND_SELFTEST_CURL_SANDBOX_JS, str(ROOT / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        # 视频模型：必须是 curl -F（multipart/form-data），禁止 Content-Type: application/json，且含帧数示例参数
+        self.assertIn('-F "model=wan2-2-ti2v-5b-diffusers"', res["videoCode"])
+        self.assertIn('-F "prompt=', res["videoCode"])
+        self.assertIn('-F "num_frames=33"', res["videoCode"])
+        self.assertIn('-F "fps=16"', res["videoCode"])
+        self.assertNotIn("Content-Type: application/json", res["videoCode"])
+        self.assertIn("multipart/form-data", res["videoTitle"])
+        self.assertIn("视频", res["videoBtn"])
+        # 切换下拉框到文本模型后自动联动回 /v1/chat/completions
+        self.assertIn("/v1/chat/completions", res["textCode"])
+        self.assertIn("Content-Type: application/json", res["textCode"])
+        self.assertIn("测试对话", res["textBtn"])
+        # 切换下拉框到图片模型后自动联动为 /v1/images/generations
+        self.assertIn("/v1/images/generations", res["imageCode"])
+        self.assertIn("生图测试", res["imageBtn"])
+        # 老格式 slot 缺失 modality 时不得提前短路成 text，应回退命中 draftMachines 中的 video
+        self.assertIn('-F "model=wan2-2-fallback"', res["fallbackVideoCode"])
+        self.assertNotIn("Content-Type: application/json", res["fallbackVideoCode"])
+
+
+_FRONTEND_SELFTEST_CURL_SANDBOX_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+
+const elems = new Map();
+function makeEl(id) {
+  if (elems.has(id)) return elems.get(id);
+  const el = {
+    id,
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    style: {},
+    dataset: {},
+    onchange: null,
+    classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false },
+    setAttribute: () => {},
+    getAttribute: () => "",
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  elems.set(id, el);
+  return el;
+}
+
+const sandbox = {
+  console,
+  Math,
+  Date,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  Promise,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  requestAnimationFrame: fn => fn(),
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  window: {
+    location: { protocol: "https:", hostname: "llm.example.test", origin: "https://llm.example.test" },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+  },
+  document: {
+    getElementById: id => makeEl(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    documentElement: { setAttribute: () => {}, dataset: {} },
+    body: { classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false }, dataset: {} },
+  },
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+for (const code of scripts) vm.runInContext(code, sandbox);
+
+const App = vm.runInContext("App", sandbox);
+App.endpoint = { base_url: "https://llm.example.test", local_port: 18080, model_id: "wan2-2-ti2v-5b-diffusers" };
+App.draftModel = { model_id: "qwen3-32b", modality: "text" };
+App.cluster = {
+  slots: [
+    { slot_id: 1, state: "online", label: "机器 #1", model_id: "wan2-2-ti2v-5b-diffusers", modality: "video", engine: "vllm-omni" },
+    { slot_id: 2, state: "online", label: "机器 #2", model_id: "qwen3-32b", modality: "text", engine: "llama.cpp" },
+    { slot_id: 3, state: "online", label: "机器 #3", model_id: "flux-1-schnell", modality: "image", engine: "sd.cpp" },
+  ],
+};
+
+sandbox.populateSelftestModelSelect();
+const sel = makeEl("selftestModelSelect");
+sel.value = "wan2-2-ti2v-5b-diffusers";
+sel.onchange();
+const videoCode = makeEl("selftestCurlCode").textContent;
+const videoTitle = makeEl("selftestCurlTitle").textContent;
+const videoBtn = makeEl("btnRunSelftest").textContent;
+
+sel.value = "qwen3-32b";
+sel.onchange();
+const textCode = makeEl("selftestCurlCode").textContent;
+const textBtn = makeEl("btnRunSelftest").textContent;
+
+sel.value = "flux-1-schnell";
+sel.onchange();
+const imageCode = makeEl("selftestCurlCode").textContent;
+const imageBtn = makeEl("btnRunSelftest").textContent;
+
+// 兼容老状态：slot 缺失 modality 时自动回退到 draftMachines 中正确的 video 模态
+App.cluster.slots.push({ slot_id: 4, state: "online", label: "机器 #4", model_id: "wan2-2-fallback" });
+App.draftMachines = [{ slot_id: 4, selectedModel: { model_id: "wan2-2-fallback", modality: "video", engine: "vllm-omni" } }];
+sandbox.populateSelftestModelSelect();
+sel.value = "wan2-2-fallback";
+sel.onchange();
+const fallbackVideoCode = makeEl("selftestCurlCode").textContent;
+
+console.log(JSON.stringify({ videoCode, videoTitle, videoBtn, textCode, textBtn, imageCode, imageBtn, fallbackVideoCode }));
+"""
+
 
 _FRONTEND_SANDBOX_JS = r"""
 const fs = require("fs");

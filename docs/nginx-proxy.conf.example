@@ -114,6 +114,10 @@ server {
     }
 
     location / {
+        # 注意：YOUR_API_TOKEN 必须与控制台 private/credentials/ninfer.env 中的 API_TOKEN 完全一致，
+        # 修改后须执行 nginx -t && systemctl reload nginx；否则客户端会直接收到 Nginx 原生 HTML 401。
+        # 如希望改密钥时免两头同步，也可移除下方 4 行改由后端统一网关 / 推理引擎按 API_TOKEN 鉴权。
+        # 另：调用 vLLM-Omni 视频生成（POST /v1/videos）须使用 multipart/form-data（curl -F），不可直接发 JSON。
         set $api_authed 0;
         if ($http_authorization = "Bearer YOUR_API_TOKEN") { set $api_authed 1; }
         if ($http_x_api_key = "YOUR_API_TOKEN") { set $api_authed 1; }

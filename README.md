@@ -234,9 +234,13 @@ COLAB_TRUST_PROXY_HEADERS=1
 3. **抢卡一直提示 `NO_RUNTIMES` 或 `HTTP 429`？**
    `NO_RUNTIMES` 表示所选 GPU 机型当前区域暂时缺货，建议在机型池多勾选兼容机型（如同时勾选 `G4`、`H100`、`A100-80GB`）；出现 `429` 时调度器会自动触发进程间限流与指数退避，无需手动狂点重启。
 4. **反代控制台后访问 `https://<域名>/v1/models` 返回 `401` 或地址仍显示 `:18080`？**
-   - 返回 `401`：确认请求头携带 `Authorization: Bearer <API_TOKEN>`，且已在网页向导或 `ninfer.env` 中配置 `API_TOKEN`；
+   - 返回 **JSON `401`**：确认请求头携带真实 `Authorization: Bearer <API_TOKEN>`（注意替换 `<API_TOKEN>` 占位符），且已在网页向导或 `ninfer.env` 中配置 `API_TOKEN`；
+   - 返回 **Nginx 原生 HTML `401 Authorization Required`**：说明请求在到达后端前就被 VPS 的 Nginx `if ($api_authed = 0)` 拦截，请核对 VPS Nginx 站点配置中的 `YOUR_API_TOKEN` 是否与控制台 `API_TOKEN` 完全一致，并执行 `sudo nginx -t && sudo systemctl reload nginx`；
    - 地址仍显示 `:18080`：确认 Nginx 已传递 `X-Forwarded-Proto` 与 `X-Forwarded-Host`，并在 `.env` 中开启 `COLAB_TRUST_PROXY_HEADERS=1`。
-5. **如何复用已经在 Colab 运行中的机器，避免重新抢卡？**
+5. **调用 `POST /v1/videos` 报 `400 body.prompt: Field required` 或生成的视频只有 1 帧？**
+   - vLLM-Omni 按 OpenAI Videos API 规范要求使用 `multipart/form-data`（`curl -F`），不能直接发送 `Content-Type: application/json`（通过控制台统一多模态网关 `:18080` 转发时已自动兼容 JSON 转表单，直连 VPS 单机隧道时请使用 `curl -F`）；
+   - Wan2.2 等视频模型默认不传帧数参数时可能仅输出 `1` 帧，请显式传入 `-F "width=832" -F "height=480" -F "num_frames=33" -F "fps=16"`（`num_frames` 需满足 `4k+1`，如 `33` / `49` / `81`）。
+6. **如何复用已经在 Colab 运行中的机器，避免重新抢卡？**
    只要云端存在运行中的 Colab 实例，控制台会自动弹出 **「云端已有实例」** 面板，可直接对单台实例执行 **接管保活**、**复用部署新模型** 或 **一键释放止损**。
 
 ---
