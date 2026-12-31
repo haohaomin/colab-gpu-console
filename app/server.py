@@ -1924,6 +1924,24 @@ def stop_independent_slot(slot_id):
                     pass
             return res
 
+        if isinstance(sdata, dict) and sdata.get("state") == "blocked" and st_path.is_file():
+            sdata["state"] = "stopped"
+            sdata["pid"] = 0
+            sdata["session"] = ""
+            sdata["blocker_code"] = ""
+            sdata["blocker_title"] = ""
+            sdata["blocker_action"] = ""
+            sdata["blocker_gpu"] = ""
+            sdata["last_error"] = ""
+            sdata["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                tmp_st = st_path.with_suffix(".status.json.tmp")
+                tmp_st.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp_st.replace(st_path)
+            except OSError:
+                pass
+            return {"ok": True, "slot_id": sid, "msg": f"已清除机器 #{sid} 的历史阻断状态"}
+
         return {"ok": True, "slot_id": sid, "msg": f"机器 #{sid} 当前未在运行"}
 
 
@@ -3890,9 +3908,122 @@ def clear_deferred_orphans_for_account(account_id):
             _save_deferred_orphans_unlocked(kept)
 
 
-def _find_slot_blocked_state_for_account(account_id):
-    """从独立槽位状态文件中读取目标账号最新一次 Fail-Fast 阻断记录（如有）。"""
+def _extract_slot_blocked_gpu(sdata):
+    """提取槽位触发 GPU_TIER_INELIGIBLE 阻断时的目标显卡标识（兼容旧版 status.json）。"""
+    if not isinstance(sdata, dict):
+        return ""
+    for key in ("blocker_gpu", "preferred_gpu"):
+        val = str(sdata.get(key) or "").strip().lower()
+        if val:
+            return val
+    last_err = str(sdata.get("last_error") or "")
+    m = re.search(r"\ballocating\s+([a-z0-9_]+)\b", last_err, flags=re.I)
+    if m:
+        return str(m.group(1) or "").strip().lower()
+    return ""
+
+
+def _configured_slot_spec_for_blocker_check(sid, cfg):
+    if not isinstance(cfg, dict):
+        return None
+    machines = cfg.get("machines")
+    if isinstance(machines, list) and machines:
+        for m in machines:
+            if not isinstance(m, dict):
+                continue
+            try:
+                m_sid = int(m.get("slot_id") or 0)
+            except (TypeError, ValueError):
+                m_sid = 0
+            if m_sid == sid:
+                return m
+        return None
+    if sid == 1 and isinstance(cfg.get("gpuPool"), list):
+        return {
+            "slot_id": 1,
+            "accountId": account_pool.DEFAULT_ACCOUNT_ID,
+            "gpuPool": list(cfg.get("gpuPool") or []),
+        }
+    return None
+
+
+def _is_slot_blocker_stale_for_config(sid, sdata, cfg):
+    """判断已停止槽位的历史 blocked 记录是否已因改配（移除不兼容卡型/改绑账号/删槽）而过期。"""
+    if not isinstance(sdata, dict) or sdata.get("state") != "blocked":
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    spec = _configured_slot_spec_for_blocker_check(sid, cfg)
+    if spec is None:
+        return bool(isinstance(cfg.get("machines"), list) and cfg.get("machines"))
+    slot_aid = str(sdata.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    cfg_aid = str(spec.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    if cfg_aid != slot_aid:
+        return True
+    if str(sdata.get("blocker_code") or "").strip() == "GPU_TIER_INELIGIBLE":
+        cur_pool = {str(g).strip().lower() for g in (spec.get("gpuPool") or []) if str(g).strip()}
+        blocked_gpu = _extract_slot_blocked_gpu(sdata)
+        if blocked_gpu:
+            return blocked_gpu not in cur_pool
+        prev_pool = {str(g).strip().lower() for g in (sdata.get("gpu_pool") or []) if str(g).strip()}
+        if prev_pool and cur_pool != prev_pool:
+            return True
+    return False
+
+
+def _clear_slot_blocked_status_files(*, slot_ids=None, account_id=None, only_stale_for_cfg=None):
+    """原子清理已退出槽位状态文件中的过期/已修复 Fail-Fast 阻断，防止账号与槽位永久死锁。"""
+    target_aid = None
+    if account_id is not None:
+        target_aid = str(account_id or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+    sids = list(slot_ids) if slot_ids is not None else list(range(1, MAX_MACHINES + 1))
+    cleared = []
+    with SLOT_OP_LOCK:
+        for sid in sids:
+            if get_slot_worker_pid(sid):
+                continue
+            st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+            if not st_path.is_file():
+                continue
+            try:
+                sdata = json.loads(st_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(sdata, dict) or sdata.get("state") != "blocked":
+                continue
+            s_aid = str(sdata.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+            if target_aid is not None and s_aid != target_aid:
+                continue
+            if only_stale_for_cfg is not None and not _is_slot_blocker_stale_for_config(sid, sdata, only_stale_for_cfg):
+                continue
+            sdata["state"] = "stopped"
+            sdata["pid"] = 0
+            sdata["session"] = ""
+            sdata["blocker_code"] = ""
+            sdata["blocker_title"] = ""
+            sdata["blocker_action"] = ""
+            sdata["blocker_gpu"] = ""
+            sdata["last_error"] = ""
+            sdata["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                tmp_st = st_path.with_suffix(".status.json.tmp")
+                tmp_st.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp_st.replace(st_path)
+                cleared.append(sid)
+            except OSError:
+                continue
+    return cleared
+
+
+def _find_slot_blocked_state_for_account(account_id, cfg=None):
+    """从独立槽位状态文件中读取目标账号最新一次仍有效的 Fail-Fast 阻断记录（自动忽略已改配过期的阻断）。"""
     aid = str(account_id or "default").strip().lower() or "default"
+    eff_cfg = cfg if isinstance(cfg, dict) else None
+    if eff_cfg is None:
+        try:
+            eff_cfg = load_config()
+        except Exception:
+            eff_cfg = None
     for sid in range(1, MAX_MACHINES + 1):
         st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
         if not st_path.is_file():
@@ -3905,6 +4036,8 @@ def _find_slot_blocked_state_for_account(account_id):
             continue
         s_aid = str(sdata.get("account_id") or "default").strip().lower() or "default"
         if s_aid == aid and sdata.get("state") == "blocked" and sdata.get("blocker_code"):
+            if not get_slot_worker_pid(sid) and eff_cfg is not None and _is_slot_blocker_stale_for_config(sid, sdata, eff_cfg):
+                continue
             return {
                 "blocker_code": str(sdata.get("blocker_code") or ""),
                 "blocker_title": str(sdata.get("blocker_title") or ""),
@@ -3980,7 +4113,7 @@ def build_account_readiness(account_id, usage_snap, cloud_snap, token_present, c
         blocker_code = str(saved.get("blocker_code") or "")
         blocker_detail = str(saved.get("blocker_detail") or "")
     else:
-        slot_blk = _find_slot_blocked_state_for_account(aid)
+        slot_blk = _find_slot_blocked_state_for_account(aid, cfg=cfg)
         if slot_blk:
             blocker_code = slot_blk["blocker_code"]
             blocker_detail = slot_blk["blocker_detail"]
@@ -4225,6 +4358,8 @@ def run_account_readiness_probe(account_id="default", project_override="", run_c
                     snap["last_probe_msg"] = fail_msg
 
         _save_account_readiness_if_exists(aid, snap)
+        if not snap.get("blocker_code"):
+            _clear_slot_blocked_status_files(account_id=aid)
         final_msg = snap.get("last_probe_msg") or snap["cpu_check"].get("msg") or probe_res.get("detail") or "账号准入检测完成"
         _append_window_log(f"账号「{acct['label']}」准入检测完成：{final_msg[:140]}")
         return {
@@ -4291,6 +4426,7 @@ def set_account_gcp_project(account_id, project_id, verify=True, run_cpu_check=F
         return {"ok": False, "msg": str(exc)}
     if not clean_pid:
         account_pool.clear_account_readiness(PRIVATE_DIR, aid)
+        _clear_slot_blocked_status_files(account_id=aid)
         return {"ok": True, "msg": f"已清除账号 {aid} 的手动 GCP 项目设置，下次将重新自动发现", "accounts": get_accounts_overview(load_config())}
     if verify:
         res = run_account_readiness_probe(aid, project_override=clean_pid, run_cpu_check=bool(run_cpu_check))
@@ -8104,6 +8240,14 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
                 item["state"] = "stopped"
                 item["session"] = ""
                 item["online_since"] = 0
+            elif not wpid and item.get("state") == "blocked" and _is_slot_blocker_stale_for_config(sid, item, cfg):
+                item["state"] = "stopped"
+                item["session"] = ""
+                item["blocker_code"] = ""
+                item["blocker_title"] = ""
+                item["blocker_action"] = ""
+                item["blocker_gpu"] = ""
+                item["last_error"] = ""
             sn = str(item.get("session") or "")
             slot_aid_item = str(item.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
             if sn and sn != "?":
@@ -8772,6 +8916,7 @@ def setup_colab_finish(flow_id, raw_code):
 
     email_tag = f"（{detected_email}）" if detected_email else ""
     account_pool.clear_account_readiness(PRIVATE_DIR, aid)
+    _clear_slot_blocked_status_files(account_id=aid)
     onboarding_started = trigger_account_onboarding_check(aid, run_cpu_check=True)
     _append_window_log(f"已通过网页配置中心完成 Colab 账号「{acct['label']}」{email_tag} OAuth 授权绑定")
     if usage.get("known"):
@@ -10824,6 +10969,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 candidate["machines"][0]["selectedModel"] = match["model"]
             saved = save_config(candidate)
             _cleanup_orphan_slot_files(saved)
+            _clear_slot_blocked_status_files(only_stale_for_cfg=saved)
             id_warnings = detect_model_id_conflicts(saved.get("machines"))
             save_msg = (
                 f"策略配置已保存（注意：{'；'.join(id_warnings)}）"
