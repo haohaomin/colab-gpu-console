@@ -1,5 +1,21 @@
 # 更新日志（Changelog）
 
+## [6.8.3] - 2026-12-31
+
+### 协议兼容修复与网关加固
+
+- **双协议严格白名单规约，根治 `tool_result` `document` 400（`scripts/ninfer/compat_proxy.py`）**：
+  - **Claude (`/v1/messages*`)**：`tools[]` 仅保留有效自定义工具并同步校正 `tool_choice` 与迁移 `cache_control`；`system[]` 仅放行 `text`；`messages[]` 与 `tool_result.content` 仅放行合法白名单块并规范 base64 图片（仅 `user` 角色允许图片），将 `document`、`search_result`、服务端工具/结果块及未来未知/畸形块安全降级为脱敏 `text` 块，白名单内零复制且严格幂等。
+  - **OpenAI (`/v1/chat/completions*`、`/v1/responses*`)**：`tools[]` 仅保留 `function` 工具并按协议校验 `tool_choice`；对 `file` / `input_file`（支持 RFC 2397 非 base64 `data:` URI、纯文本无损解码、图片转标准图像块、PDF 等二进制零复制估长省略）、`input_audio`、`refusal` 及未知块统一规约。
+  - **安全与诊断加固**：`redact_sensitive` 改用线性正则消除 ReDoS 回溯；收敛元数据脱敏/截断并净化 `data:` URI MIME；400 非超限透传输出零正文、零密钥、零 base64 的结构骨架诊断日志。
+- **本地统一网关单一真相源复用（`app/gateway.py`）**：
+  - 复用 `scripts/ninfer/compat_proxy.py` 在 `do_POST` 单次解析并幂等规约（纯净请求原字节零改写透传），通过控制台「一键在线热更新」升级后，经本地统一网关转发的请求即可无感生效（零依赖变更，不释放运行中 GPU；若直连 Colab FRP 不经本地网关，对旧机重部署一次即可同步容器内 `compat_proxy.py`）。
+  - 修复 `_estimate_json_text_chars` 区分纯文本附件与二进制 base64，并补齐 `/v1/responses` 会话亲和路由提示。
+
+### 质量与测试
+
+- `tests/test_context_compat.py` 补齐三协议严格白名单校验、幂等与零原地修改验证、ReDoS 线性压测、边界反例回归与本地网关单/双跳真实 HTTP 接缝测试。
+
 ## [6.8.2] - 2026-12-30
 
 ### UI 精简与防挤压优化
