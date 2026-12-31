@@ -144,6 +144,11 @@
   - 清理逻辑必须跳过存活工作进程（`get_slot_worker_pid(sid) > 0`），严守 `SLOT_OP_LOCK -> _CONFIG_LOCK` 锁序且仅清理目标账号或过期槽位。
   - `stop_independent_slot` 与批量清理共用统一原子重置辅助函数：使用同目录 `st_path.with_name(f"{st_path.name}.tmp")` 以 `0600` 权限写入、`fsync` 后 `os.replace`，写失败时清理残留 `.tmp` 文件。
 
+### 5.9 Token 用量、前缀缓存命中与双源防重契约（`app/token_usage.py` + `app/gateway.py` + `compat_proxy.py`）
+- **纯标准库与隐私零原文底线**：`app/token_usage.py` 100% 仅用 Python 3.12 标准库，复用 `${COLAB_PRIVATE_DIR}/acquire-history.db`（`WAL`、`0600`）新增 `usage_events`、`usage_rollups` 与 `usage_remote_sync` 表；严格仅落盘数值统计与路由元数据，**严禁记录任何提示词、回答正文或密钥**，库锁冲突/只读异常降级跳过绝不阻塞推理转发。
+- **零缓冲旁路嗅探与透明注入**：`UsageStreamTap` 在流式透传循环内按行增量解析（单行缓冲上限 `1 MiB`，跳过媒体 `b64_json` 行）；OpenAI 流式 `stream_options.include_usage` 默认透明注入并在提取后剥离额外空 `choices` 尾块（可配置关闭）；Anthropic `/v1/messages` 输入总量按 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` 归一。
+- **双源防重与重启防回退**：本地网关转发时附加 `X-Colab-Gateway-Tracked: 1`，远端 `compat_proxy.py` 剥离该头并跳过远端计数；VPS+FRP 公网流量由远端计数并随 `keepalive.sh` 心跳 `usage_b64=` 回传，本地按 `(sync_key, boot_id)` 计算单调差值入账（`boot_id` 变更重置基线为 `0` 防负数）；远端 `/_compat/usage-stats` 仅限回环访问（非回环 `403`）；所有 `/api/usage/*` 端点受控制台鉴权、写接口同源校验与防 CSV 公式注入脱敏保护。
+
 ---
 
 ## 6. 远端部署、缓存与多模态网关契约
@@ -248,6 +253,7 @@
 | `tests/test_media_gateway.py` | 多模态路由网关、`multipart/form-data`、异步视频任务路由、路径防穿越与媒体端鉴权 |
 | `tests/test_cu_guard_and_ui.py` | CU 止损前置拦截与二次复核、独立保活槽位识别、前端 Node 沙盒逻辑、弹窗设计令牌守卫 |
 | `tests/test_timing_history.py` | SQLite WAL 阶段耗时持久化、多进程并发写、跨轮日志防串读、僵尸封口、TTL/条数清理与活跃保护、`/api/history/*` 鉴权/CSRF 与前端沙盒 |
+| `tests/test_token_usage.py` | Token 与前缀缓存多协议归一化、OpenAI 流式透明注入与剥离、会话亲和/降载归因、双源去重与 `boot_id` 重启防回退、`/api/usage/*` 鉴权/CSRF/脱敏导出与只读降级 |
 | `tests/test_local_isolation.py` | `scripts/dev-local.sh` 端口/目录/哨兵/进程护栏、`COLAB_DEV_TEST_MODE=1` 禁热更新 |
 | `tests/test_updater.py` | GitHub Releases 检查、ETag、白名单解压、依赖变更检测、回滚与热重启 |
 | `tests/test_github_star.py` | 开源项目极简无弹窗 Star（ETag 计数缓存、`0600` 零令牌落盘、本机 `GITHUB_TOKEN`/`gh` CLI 无感直赞、无凭据直跳、鉴权/CSRF 与 Node 前端沙盒） |
