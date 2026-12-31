@@ -1680,7 +1680,33 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host="", fo
         if min_rem_cu > 0 and cur_bal_val <= min_rem_cu + 1e-6:
             return False, f"账号「{acct_label}」当前算力余额 {cur_bal_val:.2f} CU 已低于/达到最低剩余保护线 {min_rem_cu:.2f} CU，请调低该账号保护线或充值后再启动", 400
         tok_ok_start = bool(_has_local_colab_token()[1]) if acct_id == account_pool.DEFAULT_ACCOUNT_ID else account_pool.has_account_token(PRIVATE_DIR, acct_id)
-        readiness_now = build_account_readiness(acct_id, usage_now, cloud_now, tok_ok_start, cfg=cfg, cloud_occupied=occ, occ_reason=occ_detail)
+        eff_cfg_for_readiness = cfg
+        if isinstance(slot_override, dict) and slot_override and isinstance(cfg, dict):
+            eff_cfg_for_readiness = dict(cfg)
+            cur_ms = list(cfg.get("machines") or []) if isinstance(cfg.get("machines"), list) else []
+            merged_slot_entry = {
+                "slot_id": sid,
+                "label": nm["label"],
+                "accountId": acct_id,
+                "gpuPool": list(nm["gpuPool"]),
+                "selectedModel": nm["selectedModel"],
+                "keepaliveOnly": bool(nm["keepaliveOnly"]),
+                "autoCacheDrive": bool(nm["autoCacheDrive"]),
+            }
+            replaced = False
+            new_ms = []
+            for m_item in cur_ms:
+                if isinstance(m_item, dict) and int(m_item.get("slot_id") or 0) == sid:
+                    new_ms.append(merged_slot_entry)
+                    replaced = True
+                else:
+                    new_ms.append(m_item)
+            if not replaced:
+                new_ms.append(merged_slot_entry)
+            eff_cfg_for_readiness["machines"] = new_ms
+        readiness_now = build_account_readiness(
+            acct_id, usage_now, cloud_now, tok_ok_start, cfg=eff_cfg_for_readiness, cloud_occupied=occ, occ_reason=occ_detail
+        )
         if readiness_now.get("status") == "checking":
             return False, f"账号「{acct_label}」正在执行准入与纯 CPU 连通性检测，请等待检测完成后再启动", 409
         if readiness_now.get("status") == "blocked" and readiness_now.get("blocker_code"):
@@ -1925,21 +1951,8 @@ def stop_independent_slot(slot_id):
             return res
 
         if isinstance(sdata, dict) and sdata.get("state") == "blocked" and st_path.is_file():
-            sdata["state"] = "stopped"
-            sdata["pid"] = 0
-            sdata["session"] = ""
-            sdata["blocker_code"] = ""
-            sdata["blocker_title"] = ""
-            sdata["blocker_action"] = ""
-            sdata["blocker_gpu"] = ""
-            sdata["last_error"] = ""
-            sdata["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            try:
-                tmp_st = st_path.with_suffix(".status.json.tmp")
-                tmp_st.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp_st.replace(st_path)
-            except OSError:
-                pass
+            if not _reset_slot_blocked_file_unlocked(st_path, sdata):
+                return {"ok": False, "slot_id": sid, "msg": f"清除机器 #{sid} 的历史阻断状态失败，请检查磁盘空间或文件权限"}
             return {"ok": True, "slot_id": sid, "msg": f"已清除机器 #{sid} 的历史阻断状态"}
 
         return {"ok": True, "slot_id": sid, "msg": f"机器 #{sid} 当前未在运行"}
@@ -3908,19 +3921,41 @@ def clear_deferred_orphans_for_account(account_id):
             _save_deferred_orphans_unlocked(kept)
 
 
-def _extract_slot_blocked_gpu(sdata):
-    """提取槽位触发 GPU_TIER_INELIGIBLE 阻断时的目标显卡标识（兼容旧版 status.json）。"""
+def _extract_slot_blocked_gpus(sdata):
+    """提取槽位触发 GPU_TIER_INELIGIBLE 阻断时的目标显卡集合（兼容旧版 status.json 与 a100/a100_std 映射）。
+
+    优先级：
+    1) 新版权威字段 blocker_gpu（精确到 slug，区分 a100 与 a100_std）；
+    2) last_error 中经 GPU 白名单校验的 `allocating <accel>`（绝不用多卡池首选 preferred_gpu 覆盖实际触发 403 的卡型，
+       亦绝不把 `allocating runtime/gpu/resources` 等自然语言词误当成显卡标识导致误放行）；
+    3) 仅当旧版 gpu_pool 长度 <= 1（非多卡池）且 preferred_gpu 合法时回退；多卡池无法确定具体卡型时返回空集。
+    """
     if not isinstance(sdata, dict):
-        return ""
-    for key in ("blocker_gpu", "preferred_gpu"):
-        val = str(sdata.get(key) or "").strip().lower()
-        if val:
-            return val
+        return set()
+    valid_gpus = {str(k).strip().lower() for k in model_catalog.GPU_BY_ID.keys()}
+    explicit = str(sdata.get("blocker_gpu") or "").strip().lower()
+    if explicit in valid_gpus:
+        return {explicit}
+    raw_pool = sdata.get("gpu_pool")
+    prev_pool = (
+        [str(g).strip().lower() for g in raw_pool if str(g).strip().lower() in valid_gpus]
+        if isinstance(raw_pool, list)
+        else []
+    )
     last_err = str(sdata.get("last_error") or "")
-    m = re.search(r"\ballocating\s+([a-z0-9_]+)\b", last_err, flags=re.I)
-    if m:
-        return str(m.group(1) or "").strip().lower()
-    return ""
+    for m in re.finditer(r"\ballocating\s+([a-z0-9_]+)\b", last_err, flags=re.I):
+        accel = str(m.group(1) or "").strip().lower()
+        if accel == "a100":
+            # slot_worker.py 中 a100 与 a100_std 传给 Colab API 的加速器名均为 A100
+            matched = {g for g in prev_pool if g in ("a100", "a100_std")}
+            return matched if matched else {"a100", "a100_std"}
+        if accel in valid_gpus:
+            return {accel}
+    if len(prev_pool) <= 1:
+        pref = str(sdata.get("preferred_gpu") or (prev_pool[0] if prev_pool else "")).strip().lower()
+        if pref in valid_gpus:
+            return {pref}
+    return set()
 
 
 def _configured_slot_spec_for_blocker_check(sid, cfg):
@@ -3928,13 +3963,10 @@ def _configured_slot_spec_for_blocker_check(sid, cfg):
         return None
     machines = cfg.get("machines")
     if isinstance(machines, list) and machines:
-        for m in machines:
+        for idx, m in enumerate(machines[:MAX_MACHINES], start=1):
             if not isinstance(m, dict):
                 continue
-            try:
-                m_sid = int(m.get("slot_id") or 0)
-            except (TypeError, ValueError):
-                m_sid = 0
+            m_sid = clamp_int(m.get("slot_id", idx), 1, MAX_MACHINES, idx)
             if m_sid == sid:
                 return m
         return None
@@ -3955,30 +3987,80 @@ def _is_slot_blocker_stale_for_config(sid, sdata, cfg):
         return False
     spec = _configured_slot_spec_for_blocker_check(sid, cfg)
     if spec is None:
-        return bool(isinstance(cfg.get("machines"), list) and cfg.get("machines"))
+        has_machines = bool(isinstance(cfg.get("machines"), list) and cfg.get("machines"))
+        has_single_pool = isinstance(cfg.get("gpuPool"), list)
+        return has_machines or has_single_pool
     slot_aid = str(sdata.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
     cfg_aid = str(spec.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
     if cfg_aid != slot_aid:
         return True
     if str(sdata.get("blocker_code") or "").strip() == "GPU_TIER_INELIGIBLE":
         cur_pool = {str(g).strip().lower() for g in (spec.get("gpuPool") or []) if str(g).strip()}
-        blocked_gpu = _extract_slot_blocked_gpu(sdata)
-        if blocked_gpu:
-            return blocked_gpu not in cur_pool
+        blocked_gpus = _extract_slot_blocked_gpus(sdata)
+        if blocked_gpus:
+            return blocked_gpus.isdisjoint(cur_pool)
         prev_pool = {str(g).strip().lower() for g in (sdata.get("gpu_pool") or []) if str(g).strip()}
         if prev_pool and cur_pool != prev_pool:
             return True
     return False
 
 
-def _clear_slot_blocked_status_files(*, slot_ids=None, account_id=None, only_stale_for_cfg=None):
+def _reset_slot_blocked_file_unlocked(st_path: Path, sdata: dict) -> bool:
+    """在已持有 SLOT_OP_LOCK 的前提下，以 0600 权限原子重置已退出槽位的阻断状态文件。"""
+    updated = dict(sdata)
+    updated["state"] = "stopped"
+    updated["pid"] = 0
+    updated["session"] = ""
+    updated["blocker_code"] = ""
+    updated["blocker_title"] = ""
+    updated["blocker_action"] = ""
+    updated["blocker_gpu"] = ""
+    updated["last_error"] = ""
+    updated["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload = json.dumps(updated, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp_st = st_path.with_name(f"{st_path.name}.tmp")
+    fd = None
+    try:
+        fd = os.open(str(tmp_st), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        fh = os.fdopen(fd, "wb")
+        fd = None
+        with fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_st, st_path)
+        sdata.clear()
+        sdata.update(updated)
+        return True
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_st.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def _clear_slot_blocked_status_files(*, slot_ids=None, account_id=None, only_stale_for_cfg=None, assume_locked=False):
     """原子清理已退出槽位状态文件中的过期/已修复 Fail-Fast 阻断，防止账号与槽位永久死锁。"""
     target_aid = None
     if account_id is not None:
-        target_aid = str(account_id or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
+        parsed_aid, ok_aid = account_pool.parse_account_id(account_id)
+        if not ok_aid:
+            return []
+        target_aid = parsed_aid
     sids = list(slot_ids) if slot_ids is not None else list(range(1, MAX_MACHINES + 1))
-    cleared = []
-    with SLOT_OP_LOCK:
+
+    def _do():
+        cleared = []
         for sid in sids:
             if get_slot_worker_pid(sid):
                 continue
@@ -3996,23 +4078,14 @@ def _clear_slot_blocked_status_files(*, slot_ids=None, account_id=None, only_sta
                 continue
             if only_stale_for_cfg is not None and not _is_slot_blocker_stale_for_config(sid, sdata, only_stale_for_cfg):
                 continue
-            sdata["state"] = "stopped"
-            sdata["pid"] = 0
-            sdata["session"] = ""
-            sdata["blocker_code"] = ""
-            sdata["blocker_title"] = ""
-            sdata["blocker_action"] = ""
-            sdata["blocker_gpu"] = ""
-            sdata["last_error"] = ""
-            sdata["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            try:
-                tmp_st = st_path.with_suffix(".status.json.tmp")
-                tmp_st.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp_st.replace(st_path)
+            if _reset_slot_blocked_file_unlocked(st_path, sdata):
                 cleared.append(sid)
-            except OSError:
-                continue
-    return cleared
+        return cleared
+
+    if assume_locked:
+        return _do()
+    with SLOT_OP_LOCK:
+        return _do()
 
 
 def _find_slot_blocked_state_for_account(account_id, cfg=None):
@@ -4359,6 +4432,8 @@ def run_account_readiness_probe(account_id="default", project_override="", run_c
 
         _save_account_readiness_if_exists(aid, snap)
         if not snap.get("blocker_code"):
+            # 已定契约（1B）：账号主动重检通过后一并清除该账号已退出槽位的全部历史阻断（含账号级阻断
+            # 与 GPU_TIER_INELIGIBLE），兼作用户升级 Colab 订阅套餐后的显式手动解锁入口。
             _clear_slot_blocked_status_files(account_id=aid)
         final_msg = snap.get("last_probe_msg") or snap["cpu_check"].get("msg") or probe_res.get("detail") or "账号准入检测完成"
         _append_window_log(f"账号「{acct['label']}」准入检测完成：{final_msg[:140]}")
@@ -4541,6 +4616,7 @@ def delete_colab_account_safe(account_id, abort_if_bound=False):
                 account_pool.clear_account_local_caches(PRIVATE_DIR, aid, clear_project_cache=True)
                 clear_deferred_orphans_for_account(aid)
                 _clear_cu_guard_baseline(account_id=aid)
+                _clear_slot_blocked_status_files(account_id=aid, assume_locked=True)
                 if is_bound:
                     kept_ms = [m for m in cur_ms if not (isinstance(m, dict) and str(m.get("accountId") or "").strip().lower() == aid)]
                     if not kept_ms:
@@ -4556,6 +4632,7 @@ def delete_colab_account_safe(account_id, abort_if_bound=False):
                     cur_cfg["targetMachines"] = len(kept_ms)
                     save_config(cur_cfg)
                     _cleanup_orphan_slot_files(cur_cfg, assume_locked=True)
+                    _clear_slot_blocked_status_files(only_stale_for_cfg=cur_cfg, assume_locked=True)
                 _append_window_log(msg)
     return {"ok": ok, "msg": msg, "accounts": get_accounts_overview(load_config())}
 
@@ -9157,6 +9234,7 @@ def setup_colab_logout(account_id="default", clear_project_cache=True, force=Fal
         errors.extend(cache_errs)
         clear_deferred_orphans_for_account(aid)
         _clear_cu_guard_baseline(account_id=aid)
+        _clear_slot_blocked_status_files(account_id=aid, assume_locked=True)
 
         had_email = bool((acct.get("email") or "").strip())
         ok_u, msg_u, _ = account_pool.update_account(PRIVATE_DIR, aid, email="")
@@ -11332,6 +11410,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                         return
                     cfg = save_config(candidate)
                     _cleanup_orphan_slot_files(cfg)
+                    _clear_slot_blocked_status_files(only_stale_for_cfg=cfg)
                 else:
                     match = model_catalog.evaluate_strict_match(
                         cfg.get("selectedModel"),
@@ -11527,6 +11606,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     return
                 cfg = save_config(candidate)
                 _cleanup_orphan_slot_files(cfg)
+                _clear_slot_blocked_status_files(only_stale_for_cfg=cfg)
                 pid, _ = get_running_process()
                 cloud_now = get_cloud_sessions(force=False)
                 usage_now = get_colab_usage(force=False)
@@ -11956,6 +12036,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     saved_slot_cfg = save_config(candidate_cfg)
                 if saved_slot_cfg is not None:
                     _cleanup_orphan_slot_files(saved_slot_cfg)
+                    _clear_slot_blocked_status_files(only_stale_for_cfg=saved_slot_cfg)
             self.send_json({"ok": ok, "slot_id": sid, "msg": msg}, status=st_code)
             return
 
@@ -12004,6 +12085,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     saved_slots_cfg = save_config(candidate_cfg)
                 if saved_slots_cfg is not None:
                     _cleanup_orphan_slot_files(saved_slots_cfg)
+                    _clear_slot_blocked_status_files(only_stale_for_cfg=saved_slots_cfg)
             if not started and errors:
                 self.send_json({"ok": False, "started": started, "skipped": skipped, "errors": errors, "msg": "；".join(errors)}, status=400)
                 return
@@ -12070,6 +12152,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     candidate_cfg = save_config(candidate_cfg)
                 # 在释放 _CONFIG_LOCK 之后清理过期槽位文件，严守 SLOT_OP_LOCK -> _CONFIG_LOCK 锁序防死锁
                 _cleanup_orphan_slot_files(candidate_cfg)
+                _clear_slot_blocked_status_files(only_stale_for_cfg=candidate_cfg)
             else:
                 candidate_cfg = load_config()
             slot_override = data.get("slot_config") if isinstance(data.get("slot_config"), dict) else None
