@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1461,6 +1462,77 @@ console.log(JSON.stringify({{
         self.assertEqual(slot1_path.stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.private_dir / "slot-1.status.json.tmp").exists())
         self.assertFalse((self.private_dir / "slot-1.status.status.json.tmp").exists())
+
+        # M1 回归：未规范化 cfg（machines 缺省 slot_id）配合 slot_override 移除 h100 时，也必须准确替换而非被旧项遮蔽
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        raw_cfg_missing_sid = {"machines": [{"accountId": "default", "gpuPool": ["g4", "h100"]}]}
+        with mock.patch.object(server, "get_external_runtime", return_value={"available": False, "active": False}), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value={"available": True, "files": []}), \
+             mock.patch.object(server, "get_account_usage", return_value=usage_ok), \
+             mock.patch.object(server, "get_account_cloud_sessions", return_value=cloud_ok), \
+             mock.patch.object(server, "_has_local_colab_token", return_value=("/tmp/tok", True)), \
+             mock.patch.object(server, "ensure_unified_gateway", return_value=(True, "")), \
+             mock.patch.object(server.subprocess, "Popen", return_value=fake_popen):
+            ok_raw, msg_raw, code_raw = server.start_independent_slot(
+                1, raw_cfg_missing_sid, slot_override=override_no_h100
+            )
+        self.assertTrue(ok_raw, f"无 slot_id 的原始 cfg 配合 slot_override 应放行启动，实际: ({code_raw}) {msg_raw}")
+        self.assertEqual(code_raw, 200)
+
+        # L1 回归：_clear_slot_blocked_status_files 锁内重读最新落盘配置防 TOCTOU，且过滤非法越界 slot_ids
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        server.save_config(cfg_keep_h100)
+        self.assertEqual(server._clear_slot_blocked_status_files(slot_ids=[0, 99, "../1"]), [])
+        # 即使调用方传入已过期旧快照 cfg_drop_a100_std（无 h100），但磁盘最新配置仍含 h100，锁内重读后绝不误清
+        self.assertEqual(server._clear_slot_blocked_status_files(only_stale_for_cfg=cfg_drop_a100_std), [])
+        self.assertEqual(json.loads(slot1_path.read_text(encoding="utf-8"))["state"], "blocked")
+
+        # L2 回归（1）：read_cluster_slots 读视图必须直接净化已过期的 blocked 槽位，不继续展示红框
+        cluster_view = server.read_cluster_slots(0, cfg_drop_a100_std, {}, [], {}, {})
+        slots_by_id = {int(s["slot_id"]): s for s in (cluster_view.get("slots") or [])}
+        if 1 in slots_by_id:
+            self.assertNotEqual(slots_by_id[1].get("state"), "blocked")
+            self.assertEqual(slots_by_id[1].get("blocker_code", ""), "")
+        self.assertEqual(cluster_view.get("blocked_count", 0), 0)
+
+        # L2 回归（2）：直接驱动 IndependentSlotWorker 验证命中 GPU_TIER_INELIGIBLE 时精准写入 blocker_gpu 且 reset/cleanup 清零
+        plan_path = self.private_dir / "slot-1.plan.json"
+        plan_path.write_text(json.dumps({
+            "slot_id": 1,
+            "label": "机器 #1",
+            "accountId": "default",
+            "gpuPool": ["g4", "h100"],
+            "keepaliveOnly": True,
+            "windowEnd": int(time.time()) + 3600,
+        }, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(slot_worker, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(slot_worker, "LOG_DIR", self.private_dir / "logs"), \
+             mock.patch.object(slot_worker, "WINDOW_LOG", self.private_dir / "logs" / "daily-window.log"), \
+             mock.patch.object(slot_worker, "ACQUIRE_LOG", self.private_dir / "logs" / "acquire-gpu.log"), \
+             mock.patch.object(slot_worker, "RATE_STATE", self.private_dir / ".colab-api-rate.json"):
+            worker = slot_worker.IndependentSlotWorker(1, plan_path)
+            worker.gpu_pool = ["h100"]
+            worker.state["preferred_gpu"] = "g4"
+            with mock.patch.object(slot_worker.signal, "signal"), \
+                 mock.patch.object(worker, "probe_session", return_value="OFFLINE"), \
+                 mock.patch.object(worker, "wait_rate_slot", return_value=0), \
+                 mock.patch.object(worker, "_run_cancellable", return_value=(1, "[colab-api] INELIGIBLE_RUNTIME_SPEC (allocating H100, code=403): denied")):
+                worker.run()
+            written = json.loads((self.private_dir / "slot-1.status.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["state"], "blocked")
+            self.assertEqual(written["blocker_code"], "GPU_TIER_INELIGIBLE")
+            self.assertEqual(written["blocker_gpu"], "h100")
+            worker.reset_for_reacquire()
+            self.assertEqual(worker.state["blocker_gpu"], "")
+            worker.state["blocker_gpu"] = "h100"
+            worker.cleanup_session("test")
+            self.assertEqual(worker.state["blocker_gpu"], "")
 
 
 if __name__ == "__main__":

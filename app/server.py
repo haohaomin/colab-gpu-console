@@ -1695,8 +1695,8 @@ def start_independent_slot(slot_id, cfg, slot_override=None, request_host="", fo
             }
             replaced = False
             new_ms = []
-            for m_item in cur_ms:
-                if isinstance(m_item, dict) and int(m_item.get("slot_id") or 0) == sid:
+            for idx, m_item in enumerate(cur_ms[:MAX_MACHINES], start=1):
+                if isinstance(m_item, dict) and clamp_int(m_item.get("slot_id", idx), 1, MAX_MACHINES, idx) == sid:
                     new_ms.append(merged_slot_entry)
                     replaced = True
                 else:
@@ -4057,9 +4057,27 @@ def _clear_slot_blocked_status_files(*, slot_ids=None, account_id=None, only_sta
         if not ok_aid:
             return []
         target_aid = parsed_aid
-    sids = list(slot_ids) if slot_ids is not None else list(range(1, MAX_MACHINES + 1))
+    if slot_ids is not None:
+        sids = []
+        for x in slot_ids:
+            if isinstance(x, bool):
+                continue
+            try:
+                iv = int(x)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= iv <= MAX_MACHINES and iv not in sids:
+                sids.append(iv)
+    else:
+        sids = list(range(1, MAX_MACHINES + 1))
 
     def _do():
+        eff_stale_cfg = only_stale_for_cfg
+        if eff_stale_cfg is not None and CONFIG_FILE.is_file():
+            try:
+                eff_stale_cfg = load_config()
+            except Exception:
+                eff_stale_cfg = only_stale_for_cfg
         cleared = []
         for sid in sids:
             if get_slot_worker_pid(sid):
@@ -4076,7 +4094,7 @@ def _clear_slot_blocked_status_files(*, slot_ids=None, account_id=None, only_sta
             s_aid = str(sdata.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID).strip().lower() or account_pool.DEFAULT_ACCOUNT_ID
             if target_aid is not None and s_aid != target_aid:
                 continue
-            if only_stale_for_cfg is not None and not _is_slot_blocker_stale_for_config(sid, sdata, only_stale_for_cfg):
+            if eff_stale_cfg is not None and not _is_slot_blocker_stale_for_config(sid, sdata, eff_stale_cfg):
                 continue
             if _reset_slot_blocked_file_unlocked(st_path, sdata):
                 cleared.append(sid)

@@ -135,7 +135,7 @@
 ### 5.8 槽位 Fail-Fast 阻断与过期自愈契约（`slot-*.status.json`）
 - **精确阻断卡型归因与旧版兼容优先级**：
   - `scripts/ninfer/slot_worker.py` 在命中 `GPU_TIER_INELIGIBLE` 写入 `state="blocked"` 时，必须持久化记录精确触发卡型 `blocker_gpu`（如 `h100`、`a100_std`），并在重置、停机或清理阻断时同步清零。
-  - 控制面解析历史 `slot-*.status.json` 时，**严禁将多卡池首选卡 `preferred_gpu`（即 `gpu_pool[0]`）排在 `last_error` 正则提取之前**；提取优先级必须为：`blocker_gpu` → `last_error` 中 `allocating <accel>`（兼容 `a100` 同时匹配 `a100`/`a100_std`）→ 仅单卡池（`len(gpu_pool) == 1`）回退 `preferred_gpu` → 多卡池兜底比较 `cur_pool != prev_pool`。
+  - 控制面解析历史 `slot-*.status.json` 时，**严禁将多卡池首选卡 `preferred_gpu`（即 `gpu_pool[0]`）排在 `last_error` 正则提取之前**；提取优先级必须为：`blocker_gpu` → `last_error` 中 `allocating <accel>`（兼容 `a100` 同时匹配 `a100`/`a100_std`）→ 仅非多卡池（`len(gpu_pool) <= 1`）回退 `preferred_gpu` → 多卡池兜底比较 `cur_pool != prev_pool`。
 - **账号重检与全路径生命周期清理**：
   - `run_account_readiness_probe` 仅校验账号级 L1–L6 与纯 CPU 连通性，通过（无 `blocker_code`）后同步清理该账号已退出槽位的全部历史 `blocked` 状态（含 `VERIFICATION_REQUIRED`、`NO_GCP_PROJECT`、`API_NOT_ENABLED`、`BILLING_PENDING`、`AUTH_EXPIRED` 以及 `GPU_TIER_INELIGIBLE`，明确将「重检/验机」作为用户升级订阅套餐后的显式手动解锁入口；代码注释与单测须显式声明该语义）。
   - 所有配置写盘入口（`POST /api/config`、`/api/action` 的 `start`/`save_and_restart`/`start_slot`/`start_slots`/`restart_slot`）在 `save_config` 与 `_cleanup_orphan_slot_files` 后，必须同步清理相对新配置已过期的非运行态 `blocked` 槽位文件；`start_independent_slot` 在携带 `slot_override` 时必须先合并临时配置视图再调用 `build_account_readiness`。
