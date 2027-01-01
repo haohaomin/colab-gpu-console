@@ -26,7 +26,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_UPDATE_REPO = "panda-z519/colab-gpu-console"
+DEFAULT_UPDATE_REPO = "haohaomin/colab-gpu-console"
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}/[A-Za-z0-9._-]{1,100}$")
 SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 

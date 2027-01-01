@@ -1,5 +1,23 @@
 # 更新日志（Changelog）
 
+## [6.10.4] - 2027-01-01
+
+### llama-server 云盘架构缓存、高吞吐参数贯通与个人分支自动发版
+
+- **冷启动加速与按 CUDA/SM 架构隔离的 Google Drive 缓存（`scripts/ninfer/deploy-unified-remote.sh`、`scripts/ninfer/restore_cache.py`）**：
+  - 按当前 GPU 架构（A100 `sm80` / L4 `sm89` / H100 `sm90` / G4 `sm120` / T4 `sm75`）单架构编译 `llama-server`，并在 `/health 200` 后低优先级自动回传 `llama-server-ubuntu-x64-cu{major}-{arch}.tar.gz` 至 Google Drive（兼容旧缓存只读回退），再次开机数秒恢复。
+  - 强化 `--version` + `--list-devices` 编号 `CUDA[0-9]+:` 真设备校验、临时目录验真后原子替换与 `EXIT/TERM/INT` 信号回滚；确定性坏缓存修复要求匹配快照 `file_id` 并在上传后二次核验重复项；移除无 SHA-256 校验的 GitHub `releases/latest` 二进制直拉（对齐开发契约 §2.2）。
+- **`llama.cpp` 高吞吐控制与单槽上下文全链路一致（`app/model_catalog.py`、`scripts/ninfer/render_unified_config.py`、`scripts/ninfer/supervise.py`、`scripts/ninfer/compat_proxy.py`、`app/gateway.py`、`scripts/ninfer/slot_worker.py`、`app/server.py`、`web/index.html`）**：
+  - 贯通 `parallel`（1–32）、`cache_type_k` / `cache_type_v`（`f16`/`bf16`/`q8_0`/`q4_0`）、`flash_attn`、`cache_reuse`（默认 `256`，显式 `0` 清空 `LLAMA_ARG_CACHE_REUSE`）、`batch_size`、`ubatch_size` 前后端配置与校验。
+  - 统一按单槽可用上下文（`agg_ctx // parallel` 并与实时上游 `meta.n_ctx` 取小）汇报与路由，修复多机/单机重启停机前的未缓存 HF 体积解析与并发探测竞态。
+- **独立 Fork 在线更新源与自动发版流水线（`app/updater.py`、`.github/workflows/release.yml`）**：
+  - 默认在线检查与一键热更新源切换为 `haohaomin/colab-gpu-console`（仍支持通过 `COLAB_UPDATE_REPO` 环境变量覆盖）。
+  - 新增 GitHub Actions 自动发版流水线：推送 `main`（检测到 `APP_VERSION` 新版本）或 `v*.*.*` 标签时自动执行全量 `scripts/check.sh` 门禁、打包源码与 SHA-256 校验文件并自动发布 GitHub Release。
+
+### 升级说明
+
+- **零依赖变更，支持一键页面在线热更新**：在控制台点击顶栏版本号或「设置 → 检查更新 → 一键在线热更新」即可直接从 `haohaomin/colab-gpu-console` 升级至 `v6.10.4`。
+
 ## [6.10.3] - 2027-01-01
 
 ### 手机端悬浮圆点表盘、胶囊日志单行省略与非默认账号 SSH 身份透传修复

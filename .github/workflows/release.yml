@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional SemVer tag override (e.g. v6.10.4); defaults to v<APP_VERSION> from app/server.py"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release target version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          text = Path("app/server.py").read_text(encoding="utf-8")
+          m = re.search(r'^APP_VERSION\s*=\s*"(\d+\.\d+\.\d+)"', text, re.M)
+          if not m:
+              sys.exit("Unable to parse APP_VERSION from app/server.py")
+          app_ver = m.group(1)
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_tag = (os.environ.get("INPUT_TAG") or "").strip()
+
+          if ref_type == "tag":
+              tag = ref_name
+          elif input_tag:
+              tag = input_tag if input_tag.startswith("v") else f"v{input_tag}"
+          else:
+              tag = f"v{app_ver}"
+
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              sys.exit(f"Invalid stable SemVer tag: {tag!r}")
+
+          ver = tag[1:]
+          if ref_type == "tag" and ver != app_ver:
+              sys.exit(f"Tag {tag} does not match app/server.py APP_VERSION={app_ver}")
+
+          # Check if release already exists for this tag
+          rc = subprocess.run(
+              ["gh", "release", "view", tag],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          ).returncode
+          should_release = "false" if rc == 0 else "true"
+
+          # Extract matching CHANGELOG section and headline if present
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.M | re.S,
+          )
+          cm = pat.search(changelog)
+          notes_path = Path("/tmp/release-notes.md")
+          title = tag
+          if cm:
+              body = cm.group(1).strip()
+              hm = re.search(r"^###\s+(.+)$", body, re.M)
+              if hm:
+                  title = f"{tag} — {hm.group(1).strip()}"
+              notes_path.write_text(body + "\n", encoding="utf-8")
+          else:
+              notes_path.write_text("", encoding="utf-8")
+
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={ver}\n")
+              fh.write(f"title={title}\n")
+              fh.write(f"should_release={should_release}\n")
+              fh.write(f"has_notes={'true' if notes_path.stat().st_size > 0 else 'false'}\n")
+          print(f"Resolved tag={tag} title={title!r} should_release={should_release}")
+          PY
+
+      - name: Set up Python 3.12
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install system test dependencies (zstd)
+        if: steps.meta.outputs.should_release == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+
+      - name: Run full verification gate before publishing
+        if: steps.meta.outputs.should_release == 'true'
+        run: bash scripts/check.sh
+
+      - name: Build release archive and SHA-256 checksum
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist
+          ARCHIVE="dist/colab-gpu-console-${RELEASE_TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="colab-gpu-console-${RELEASE_TAG#v}/" -o "$ARCHIVE" HEAD
+          (cd dist && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.meta.outputs.title }}
+          HAS_NOTES: ${{ steps.meta.outputs.has_notes }}
+        run: |
+          ARCHIVE="dist/colab-gpu-console-${RELEASE_TAG}.tar.gz"
+          CHECKSUM="${ARCHIVE}.sha256"
+          if [ "$HAS_NOTES" = "true" ]; then
+            gh release create "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUM" \
+              --target "${GITHUB_SHA}" \
+              --title "$RELEASE_TITLE" \
+              --notes-file /tmp/release-notes.md \
+              --latest
+          else
+            gh release create "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUM" \
+              --target "${GITHUB_SHA}" \
+              --title "$RELEASE_TITLE" \
+              --generate-notes \
+              --latest
+          fi

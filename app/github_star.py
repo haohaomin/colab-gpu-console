@@ -86,7 +86,7 @@ def resolve_private_dir(private_dir=None):
 
 
 def get_star_repo():
-    """与更新模块共用仓库配置（默认 panda-z519/colab-gpu-console，支持 COLAB_UPDATE_REPO）。"""
+    """与更新模块共用仓库配置（默认 haohaomin/colab-gpu-console，支持 COLAB_UPDATE_REPO）。"""
     return updater.get_update_repo()
 
 

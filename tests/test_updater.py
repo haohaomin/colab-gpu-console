@@ -25,7 +25,7 @@ import server  # noqa: E402
 import updater  # noqa: E402
 
 
-def _make_release_tarball(dest_path, files_map, top_dir="panda-z519-colab-gpu-console-abc1234", extra_members=None):
+def _make_release_tarball(dest_path, files_map, top_dir="haohaomin-colab-gpu-console-abc1234", extra_members=None):
     """构造真实 .tar.gz 源码归档用于端到端安全解压与替换测试。"""
     with tarfile.open(dest_path, "w:gz") as tf:
         for rel, content in files_map.items():
@@ -67,7 +67,7 @@ class UpdaterUnitTests(unittest.TestCase):
         self.assertFalse(updater.is_newer_version("invalid-tag", "6.2.0"))
 
     def test_trusted_download_url_and_managed_paths(self):
-        repo = "panda-z519/colab-gpu-console"
+        repo = "haohaomin/colab-gpu-console"
         self.assertTrue(updater.is_trusted_download_url(f"https://api.github.com/repos/{repo}/tarball/v6.3.0", repo))
         self.assertTrue(updater.is_trusted_download_url(f"https://codeload.github.com/{repo}/legacy.tar.gz/v6.3.0", repo))
         self.assertFalse(updater.is_trusted_download_url(f"http://api.github.com/repos/{repo}/tarball/v6.3.0", repo))
@@ -195,8 +195,8 @@ class UpdaterUnitTests(unittest.TestCase):
             "tag_name": "v6.3.0",
             "name": "v6.3.0 正式版",
             "body": "新增在线更新功能",
-            "html_url": "https://github.com/panda-z519/colab-gpu-console/releases/tag/v6.3.0",
-            "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.3.0",
+            "html_url": "https://github.com/haohaomin/colab-gpu-console/releases/tag/v6.3.0",
+            "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v6.3.0",
             "published_at": "2026-12-28T10:00:00Z",
         }
 
@@ -247,7 +247,7 @@ class UpdaterUnitTests(unittest.TestCase):
         )
         fake_release = {
             "tag_name": "v7.0.0",
-            "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v7.0.0",
+            "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v7.0.0",
         }
         def fake_dl(_url, repo, user_agent, dest_path, **_kw):
             shutil.copy2(release_tar, dest_path)
@@ -302,9 +302,9 @@ class UpdaterUnitTests(unittest.TestCase):
             if url.endswith("/releases/latest"):
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
             return [
-                {"name": "v6.9.0-alpha.1", "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.9.0-alpha.1"},
-                {"name": "v6.2.5", "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.2.5"},
-                {"name": "v6.1.0", "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.1.0"},
+                {"name": "v6.9.0-alpha.1", "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v6.9.0-alpha.1"},
+                {"name": "v6.2.5", "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v6.2.5"},
+                {"name": "v6.1.0", "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v6.1.0"},
             ]
 
         with mock.patch.object(updater, "_http_get_json", side_effect=fake_get):
@@ -316,7 +316,7 @@ class UpdaterUnitTests(unittest.TestCase):
         mgr = updater.UpdateManager(root_dir=self.root, private_dir=self.private, current_version="6.2.0")
         fake_rel = {
             "tag_name": "v6.4.0",
-            "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.4.0",
+            "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v6.4.0",
         }
         with mock.patch.object(updater, "_http_get_json", return_value=fake_rel), \
              mock.patch.object(updater, "_download_tarball", side_effect=RuntimeError("network broken")):
@@ -338,8 +338,8 @@ class UpdaterUnitTests(unittest.TestCase):
                         "tag_name": "v6.8.0",
                         "name": "v6.8.0 正式版",
                         "body": "定时检测测试说明",
-                        "html_url": "https://github.com/panda-z519/colab-gpu-console/releases/tag/v6.8.0",
-                        "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.8.0",
+                        "html_url": "https://github.com/haohaomin/colab-gpu-console/releases/tag/v6.8.0",
+                        "tarball_url": "https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/v6.8.0",
                     },
                     'W/"etag-v680"',
                     False,
@@ -443,8 +443,8 @@ class UpdaterServerIntegrationTests(unittest.TestCase):
             "tag_name": next_tag,
             "name": next_tag,
             "body": "远程新版本说明",
-            "html_url": f"https://github.com/panda-z519/colab-gpu-console/releases/tag/{next_tag}",
-            "tarball_url": f"https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/{next_tag}",
+            "html_url": f"https://github.com/haohaomin/colab-gpu-console/releases/tag/{next_tag}",
+            "tarball_url": f"https://api.github.com/repos/haohaomin/colab-gpu-console/tarball/{next_tag}",
         }
         with mock.patch.object(updater, "_http_get_json", return_value=fake_rel):
             st, data = self._req("GET", "/api/update/status?force=1")

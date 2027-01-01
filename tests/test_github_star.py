@@ -311,7 +311,7 @@ class GitHubStarHttpIntegrationTests(unittest.TestCase):
             st_go, data_go = self._req("POST", "/api/github/star/instant", body=b"{}", headers=auth_hdrs)
             self.assertEqual(st_go, 200)
             self.assertEqual(data_go["status"], "open_repo")
-            self.assertEqual(data_go["repo_url"], "https://github.com/panda-z519/colab-gpu-console")
+            self.assertEqual(data_go["repo_url"], "https://github.com/haohaomin/colab-gpu-console")
 
     def test_frontend_no_modal_and_instant_or_direct_open_behavior(self):
         html = (ROOT_DIR / "web" / "index.html").read_text(encoding="utf-8")
