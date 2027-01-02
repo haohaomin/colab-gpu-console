@@ -1,5 +1,17 @@
 # 更新日志（Changelog）
 
+## [6.10.5] - 2027-01-02
+
+### 修复远端 CUDA PATH、自动发版门禁与 Fork 前端仓库链接
+
+- **非交互 SSH 下补齐 `/usr/local/cuda/bin`（`scripts/ninfer/deploy-unified-remote.sh`）**：
+  - 当 `/usr/local/cuda/bin` 存在且不在 `PATH` 中时自动追加至 `PATH` 末尾，修复 `colab ssh` 精简环境下找不到 `nvcc` 导致 `llama.cpp` 架构缓存查找与健康后自动回传静默跳过的问题（同时不覆盖测试前置的模拟 `nvcc`）。
+- **加固 GitHub Actions 自动发版流水线（`.github/workflows/release.yml`）**：
+  - 统一对 `tag` 推送与 `workflow_dispatch` 手动传参执行 `APP_VERSION` 一致性校验，防止版本号错配导致热更新死循环。
+  - 将并发组升级为仓库级 `release-${{ github.repository }}`，消除同时推送 `main` 与标签时的并发竞态。
+- **修正前端残留的上游仓库链接（`web/index.html`）**：
+  - 将顶栏/菜单/移动端仓库入口、更新弹窗初始文案与两处 JS fallback 统一指向 `haohaomin/colab-gpu-console`。
+
 ## [6.10.4] - 2027-01-01
 
 ### llama-server 云盘架构缓存、高吞吐参数贯通与个人分支自动发版
