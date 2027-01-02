@@ -5,6 +5,7 @@ set -euo pipefail
 umask 077
 
 export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+[ -d /usr/local/cuda/bin ] && case ":${PATH}:" in *":/usr/local/cuda/bin:"*) ;; *) export PATH="${PATH}:/usr/local/cuda/bin" ;; esac
 
 CONTENT_ROOT="${COLAB_CONTENT_ROOT:-/content}"
 DRIVE_API_DIR="${COLAB_DRIVE_API_DIR:-/root/.config/colab-drive}"

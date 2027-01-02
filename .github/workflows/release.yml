@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -58,8 +58,8 @@ jobs:
               sys.exit(f"Invalid stable SemVer tag: {tag!r}")
 
           ver = tag[1:]
-          if ref_type == "tag" and ver != app_ver:
-              sys.exit(f"Tag {tag} does not match app/server.py APP_VERSION={app_ver}")
+          if ver != app_ver:
+              sys.exit(f"Release tag {tag} does not match app/server.py APP_VERSION={app_ver}")
 
           # Check if release already exists for this tag
           rc = subprocess.run(
